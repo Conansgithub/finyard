@@ -1,0 +1,299 @@
+// 插件管理（设计说明 E10）。样子照 style-samples-8.html 的 ①。
+// 只用元件库的元件；颜色、字号、间距都从 Theme 取，彩色只经元件库里带种类的元件出现（E9）。
+import { Theme, Label, LabelKind, StatusMark, Status, Button, ButtonKind, ListView, ListRow, GroupLabel, Tone,
+    Card, LogView, LogLine } from "@finyard";
+
+// 列表的一行。组名也占一行（ListView 的行高是固定的）：组名那一行的高和插件行一样，组名贴着下沿画。
+export struct Row {
+    key: string,
+    group: bool,
+    gtext: string,
+    gcount: string,
+    // 组名的颜色：0 平常、1 等你、2 出了问题
+    tone: int,
+    // 0 在跑、1 启动中、2 已停、3 做完（正在用的主题的对勾）、4 等你、5 没响应、6 出错、7 不能用
+    status: int,
+    since: string,
+    title: string,
+    version: string,
+    sub: string,
+    hl: string,
+    hlend: bool,
+    sw: bool,
+    on: bool,
+    button: string,
+    sel: bool,
+}
+
+// 选中那个插件的详情。card：0 没有、1 等你、2 出了问题；b1kind：0 普通、2 回应、3 处理
+export struct Detail {
+    has: bool,
+    name: string,
+    meta: string,
+    desc: string,
+    card: int,
+    ctitle: string,
+    csince: string,
+    ctext: string,
+    // 该怎么办那一句（清单有错、重名、不在了），单独占一行
+    cfix: string,
+    b1: string,
+    b1kind: int,
+    b2: string,
+    path: string,
+    mem: string,
+    proc: string,
+    haslog: bool,
+}
+
+export struct HealthRow { since: string, text: string }
+
+export global Bridge {
+    in property <string> counts;
+    in property <[HealthRow]> health;
+    in property <[Row]> rows;
+    in property <Detail> d;
+    in property <[LogLine]> log;
+    in property <int> log-first;
+    callback select(string);
+    callback toggle(string, bool);
+    callback use-theme(string);
+    callback act(string);
+}
+
+// 详情里的一行数：左边是名字，右边是等宽的值，放不下的截断。
+component Kv {
+    in property <string> k;
+    in property <string> v;
+    height: Theme.line-size;
+    Label { x: 0; width: Theme.unit * 16; text: root.k; kind: LabelKind.small; color: Theme.text-3; }
+    Label { x: Theme.unit * 16; width: root.width - self.x; text: root.v; kind: LabelKind.mono-small; }
+}
+
+export component Main inherits FocusScope {
+    property <length> line: Theme.line-size;
+    // 顶上：标题、一行数、一条墨线，主程序自己的毛病每种一行
+    property <length> hx: Theme.unit * 3;
+    property <length> head-h: Theme.unit + Theme.line-title + Theme.line-small + Theme.unit * 3 + Theme.edge-width;
+    property <length> health-h: Bridge.health.length > 0 ? Theme.unit * 2 + Bridge.health.length * (line + Theme.unit) : 0px;
+    // 下面左右两块：四周留 unit，中间隔 unit*2
+    property <length> top: head-h + health-h + Theme.unit * 2;
+    property <length> gap: Theme.unit * 2;
+    property <length> list-w: max(0px, min(Theme.unit * 93, (root.width - Theme.unit * 2 - gap) / 2));
+    property <length> body-h: max(0px, root.height - top - Theme.unit);
+
+    // ---------------- 顶上 ----------------
+    Label { x: hx; y: Theme.unit; width: root.width - hx * 2; text: "插件"; kind: LabelKind.title; }
+    Label {
+        x: hx;
+        y: Theme.unit + Theme.line-title;
+        width: root.width - hx * 2;
+        text: Bridge.counts;
+        kind: LabelKind.small;
+        color: Theme.text-3;
+        accessible-label: "插件管理:数";
+    }
+    Rectangle {
+        x: hx;
+        y: head-h - Theme.edge-width;
+        width: root.width - hx * 2;
+        height: Theme.edge-width;
+        background: Theme.ink;
+    }
+    for h[i] in Bridge.health: HorizontalLayout {
+        x: hx;
+        y: head-h + Theme.unit * 2 + i * (line + Theme.unit);
+        width: root.width - hx * 2;
+        height: line;
+        spacing: Theme.unit * 2;
+        accessible-role: text;
+        accessible-label: "插件管理:毛病";
+        StatusMark { status: Status.error; since: h.since; horizontal-stretch: 0; }
+        Label { text: h.text; horizontal-stretch: 1; }
+    }
+
+    // ---------------- 左边：列表 ----------------
+    ListView {
+        x: Theme.unit;
+        y: top;
+        width: list-w;
+        height: body-h;
+        for r in Bridge.rows: Rectangle {
+            height: Theme.row-height;
+            if r.group: GroupLabel {
+                y: parent.height - self.height;
+                width: parent.width;
+                text: r.gtext;
+                count: r.gcount;
+                tone: r.tone == 1 ? Tone.call : r.tone == 2 ? Tone.alert : Tone.plain;
+            }
+            if !r.group: ListRow {
+                width: parent.width;
+                selected: r.sel;
+                status: r.status == 0 ? Status.run : r.status == 1 ? Status.start : r.status == 2 ? Status.stopped
+                    : r.status == 3 ? Status.done : r.status == 4 ? Status.ask : r.status == 5 ? Status.hang
+                    : r.status == 6 ? Status.error : Status.unusable;
+                since: r.since;
+                title: r.title;
+                version: r.version;
+                sub: r.sub;
+                sub-hl: r.hl;
+                sub-hl-end: r.hlend;
+                has-switch: r.sw;
+                switch-on <=> r.on;
+                // 只有主题的行没有钟点：右边什么都不画
+                dash: false;
+                button: r.button;
+                clicked => { Bridge.select(r.key); }
+                switch-toggled(v) => { Bridge.toggle(r.key, v); }
+                button-clicked => { Bridge.use-theme(r.key); }
+            }
+        }
+    }
+
+    // ---------------- 右边：详情 ----------------
+    Rectangle {
+        x: Theme.unit + list-w + gap;
+        y: top;
+        width: max(0px, root.width - self.x - Theme.unit);
+        height: body-h;
+        background: Theme.well;
+        border-radius: Theme.radius-card;
+        accessible-role: groupbox;
+        accessible-label: "插件管理:详情";
+        property <length> p: Theme.unit * 3;
+        property <length> iw: max(0px, self.width - p * 2);
+        property <length> ih: max(0px, self.height - p * 2);
+        // 框的高（下面 if 的条件里 self 不是这个框）
+        property <length> box-h: self.height;
+        property <Detail> d: Bridge.d;
+
+        if !d.has: Label {
+            x: p;
+            y: p;
+            width: iw;
+            text: "选一个插件看它的详情";
+            color: Theme.text-3;
+        }
+
+        // 先量：说明、原因各要几行（不画）
+        desc-m := Label { visible: false; opacity: 0; width: iw; text: d.desc; multiline: true; }
+        why-m := Label { visible: false; opacity: 0; width: iw - Theme.unit * 6 - Theme.line-width * 2; text: d.ctext; multiline: true; }
+        property <int> desc-want: d.desc == "" ? 0 : ceil(desc-m.preferred-height / line - 0.01);
+        property <int> why-want: d.ctext == "" ? 0 : ceil(why-m.preferred-height / line - 0.01);
+        property <bool> fix: d.cfix != "";
+        // 原因最多 6 行；有该怎么办那一句时原因最多 5 行，加上它一共 6 行
+        property <int> why-max: fix ? 5 : 6;
+        property <bool> btns: d.b1 != "" || d.b2 != "";
+        // 名字、版本那一行
+        property <length> name-h: Theme.line-strong + Theme.line-small;
+        // 三行数，上面留 unit*3
+        property <length> kv-h: Theme.unit * 3 + line * 3;
+        // 卡片没有原因时的高：头和头下的留白（元件库 Card 的 padding-top）、按钮、下面的留白
+        property <length> card-h0: Theme.unit * 10 + (fix ? line : 0px) + (btns ? Theme.unit * 3 + Theme.control-height : 0px) + Theme.unit * 3 + Theme.line-width;
+        // 卡片（或者在跑时那个「重启」）占的高，不算原因
+        property <length> card-base: d.card == 0 ? (d.b1 != "" ? Theme.control-height : 0px) : card-h0 + Theme.edge-width;
+        // 先保证名字、卡片（原因至少 1 行）、三行数；剩下的先给原因（最多 6 行），再给说明（最多 2 行），最后给日志
+        property <length> spare0: ih - name-h - Theme.unit - kv-h - card-base - (d.card != 0 ? line : 0px);
+        property <int> why-n: d.card == 0 ? 0 : max(min(why-want, 1), min(why-want, why-max, floor(max(0px, spare0) / line) + 1));
+        property <length> spare1: spare0 - (d.card != 0 ? (why-n - 1) * line : 0px);
+        property <int> desc-n: max(0, min(desc-want, 2, floor(max(0px, spare1 - Theme.unit * 3) / line)));
+        property <length> desc-y: p + name-h + Theme.unit;
+        property <length> card-y: desc-y + (desc-n > 0 ? desc-n * line + Theme.unit * 3 : 0px);
+        property <length> card-h: card-h0 + why-n * line;
+        property <length> kv-y: card-y + card-base + (d.card != 0 ? why-n * line : 0px);
+        property <length> log-y: kv-y + kv-h + Theme.unit * 2;
+        property <length> log-h: p + ih - log-y - Theme.row-height-small;
+        // 一行日志都没有（没运行过、刚选中还没问回来）时不画这一块
+        property <bool> show-log: d.haslog && Bridge.log.length > 0 && log-h >= line * 4 + Theme.unit * 4;
+
+        if d.has: Label {
+            x: p;
+            y: p;
+            width: iw;
+            text: d.name;
+            kind: LabelKind.strong;
+            accessible-label: "详情:名字";
+        }
+        if d.has: Label {
+            x: p;
+            y: p + Theme.line-strong;
+            width: iw;
+            text: d.meta;
+            kind: LabelKind.mono-small;
+            color: Theme.text-3;
+            accessible-label: "详情:版本";
+        }
+        if d.has && desc-n > 0: Label {
+            x: p;
+            y: desc-y;
+            width: iw;
+            height: desc-n * line;
+            text: d.desc;
+            multiline: true;
+            overflow: elide;
+            color: Theme.text-2;
+            accessible-label: "详情:说明";
+        }
+        if d.has && d.card != 0: Card {
+            x: p;
+            y: card-y;
+            width: iw;
+            height: card-h;
+            tone: d.card == 1 ? Tone.call : Tone.alert;
+            title: d.ctitle;
+            since: d.csince;
+            accessible-label: "详情:卡片";
+            VerticalLayout {
+                spacing: Theme.unit * 3;
+                VerticalLayout {
+                    Label {
+                        height: why-n * line;
+                        text: d.ctext;
+                        multiline: true;
+                        overflow: elide;
+                        accessible-label: "详情:原因";
+                    }
+                    if fix: Label {
+                        text: d.cfix;
+                        accessible-label: "详情:该怎么办";
+                        accessible-description: self.preferred-width > self.width + 0.5px ? "截断了" : "";
+                    }
+                }
+                if btns: HorizontalLayout {
+                    alignment: start;
+                    spacing: Theme.unit * 2;
+                    if d.b1 != "": Button {
+                        text: d.b1;
+                        kind: d.b1kind == 2 ? ButtonKind.call : d.b1kind == 3 ? ButtonKind.alert : ButtonKind.normal;
+                        clicked => { Bridge.act(d.b1); }
+                    }
+                    if d.b2 != "": Button {
+                        text: d.b2;
+                        clicked => { Bridge.act(d.b2); }
+                    }
+                }
+            }
+        }
+        if d.has && d.card == 0 && d.b1 != "": Button {
+            x: p;
+            y: card-y;
+            text: d.b1;
+            clicked => { Bridge.act(d.b1); }
+        }
+        // 三行数：哪一行整行放不进这个框就不画，不画半截
+        if d.has && kv-y + Theme.unit * 3 + line <= box-h: Kv { x: p; y: kv-y + Theme.unit * 3; width: iw; k: "文件夹"; v: d.path; }
+        if d.has && kv-y + Theme.unit * 3 + line * 2 <= box-h: Kv { x: p; y: kv-y + Theme.unit * 3 + line; width: iw; k: "内存"; v: d.mem; }
+        if d.has && kv-y + Theme.unit * 3 + line * 3 <= box-h: Kv { x: p; y: kv-y + Theme.unit * 3 + line * 2; width: iw; k: "进程"; v: d.proc; }
+        if d.has && show-log: GroupLabel { x: p; y: log-y; width: iw; text: "日志"; pad: 0; }
+        if d.has && show-log: LogView {
+            x: p;
+            y: log-y + Theme.row-height-small;
+            width: iw;
+            height: log-h;
+            lines: Bridge.log;
+            first: Bridge.log-first;
+            accessible-label: "详情:日志";
+        }
+    }
+}

@@ -1,0 +1,594 @@
+// 主窗口：只有分区区域（E1）。分区是放在桌面上的纸，纸之间的缝就是分隔线。
+// 颜色、字号、间距、圆角一律从 Theme 取。
+import { Theme, Label, LabelKind, Icon, IconName, LogLine, Button, ButtonKind, ButtonLook, ControlState, StatusMark, Status, Card, Tone, Notice } from "finyard.slint";
+import { Gallery1, Gallery2, Gallery3 } from "gallery.slint";
+export { Theme, LogLine, Status }
+
+// 分区的数据拆成三张列表（E1）：几何位置、标题栏和状态、界面工厂。
+// 工厂那张只在视图新建或换界面时改，选中、标题、状态、大小变了碰不到它，插件的界面实例就不重造。
+export struct PaneGeom {
+    id: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+}
+
+// 插件请主程序弹的确认框（C8、E5）。`key` 是主程序自己编的号，回答时带回来；req 不进界面。
+export struct ConfirmData {
+    open: bool,
+    key: int,
+    from: string,
+    title: string,
+    text: string,
+    buttons: [string],
+    // 没有就是 -1
+    danger: int,
+    cancel: int,
+    // 默认选中的：第一个不是 danger 的；一个都没有是 -1，什么都不圈
+    default: int,
+    hint: string,
+}
+
+// 通知条（C8、E5）
+export struct NoticeData {
+    key: int,
+    from: string,
+    text: string,
+    alert: bool,
+}
+
+export struct PaneChrome {
+    title: string,
+    focused: bool,
+    // 测试用的样张：0 没有，1、2 是哪一张（F1 的 gallery 命令）；3 只放一个输入框，只给离屏测试用
+    gallery: int,
+    // 插件界面：0 没有，1 显示，2 界面文件有错，3 太窄
+    ui: int,
+    // 插件界面再往下（任务 12，分区内容按状态显示，E1）：4 启动中，5 没响应（插件界面还在，盖一层），
+    // 6 已停，7 出错，8 不在了、没有这个插件，9 还没启用、清单有错、重名
+    // ui 是 2 时是前几条错误，一条一行；是 3 时是要的最小尺寸；4 到 9 是说明
+    note: string,
+    // 分区里放着插件：标题栏画状态记号和「从几点起」
+    plugin: bool,
+    mark: Status,
+    since: string,
+    // 4 到 9 的标题和主要按钮（空的不画按钮）
+    head: string,
+    primary: string,
+    // 正在选换哪个插件
+    picking: bool,
+    // 出了问题（E1）：出错、界面文件有错、清单有错、重名、不在了，分区里是一张朱红头的卡片
+    bad: bool,
+    // 开着的确认框
+    cf: ConfirmData,
+}
+
+// 空分区、「换插件」列出的一项：已启用、有界面的插件
+export struct PickItem {
+    id: string,
+    name: string,
+}
+
+export struct PaneSlot {
+    factory: component-factory,
+}
+
+export struct DividerData {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    lr: bool,
+}
+
+// 标题栏的图标按钮：24×24。
+component TitleButton {
+    in property <IconName> icon;
+    in property <string> label;
+    callback clicked;
+    width: Theme.unit * 6;
+    height: Theme.unit * 6;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Rectangle {
+        border-radius: Theme.radius-ctl;
+        background: ta.pressed ? Theme.border : ta.has-hover ? Theme.well : transparent;
+    }
+    Icon { x: Theme.unit; y: Theme.unit; name: root.icon; color: ta.has-hover ? Theme.text : Theme.text-3; }
+}
+
+// 遮罩：desk 色、78% 不透明，挡住点到下面的插件上（E5）。按下时告诉调用方（确认框拿它把焦点要回来）。
+component Scrim inherits Rectangle {
+    callback pressed();
+    scrim := Rectangle { background: Theme.desk.with-alpha(0.78); }
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.pressed();
+            }
+        }
+    }
+}
+
+// 确认框里的按钮：样子是元件库的 ButtonLook，选中的那个外面一圈墨线。
+// 点一下不抢键盘焦点（和元件库的 Button 一样），所以焦点在别的分区时点它，焦点留在那里。
+// 最宽 max-w：字放不下就截断（ButtonLook 里的字本来就带省略号）。
+component ConfirmButton {
+    in property <string> text;
+    in property <bool> danger;
+    in property <bool> selected;
+    in property <length> max-w;
+    callback clicked();
+    width: min(nat.width, root.max-w);
+    height: look.height;
+    accessible-role: button;
+    accessible-label: "确认框:" + root.text;
+    accessible-value: root.selected ? "选中" : "";
+    accessible-action-default => { root.clicked(); }
+    // 只用来量字有多宽，不画
+    nat := ButtonLook { text: root.text; visible: false; }
+    look := ButtonLook {
+        width: root.width;
+        text: root.text;
+        kind: root.danger ? ButtonKind.alert : ButtonKind.normal;
+        focused: root.selected;
+        state: ta.pressed ? ControlState.press : ta.has-hover ? ControlState.hover : ControlState.normal;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// 确认框（E5）：盖住分区内容区，正中一张等你的卡片。焦点在它自己的 FocusScope 上，
+// 按键从这里往祖先传，祖先里没有插件界面，所以被盖住的插件收不到；Tab 自己接住，只在按钮之间转。
+// 卡片整张在内容区里面：标题最多 2 行，正文占剩下的高度，放不下的截断；按钮一行排不下就竖着排。
+// 位置都是自己算的，不交给布局：布局会照字的多少把卡片撑出内容区。
+component ConfirmBox {
+    in property <ConfirmData> cf;
+    // 回答：key、第几个按钮、那一刻焦点在不在确认框上
+    callback answer(int, int, bool);
+    property <int> n: cf.buttons.length;
+    property <int> sel: cf.default;
+    // 同一个分区里前一个刚答完、紧接着又来一个：元素可能没重造，这里重新选中默认的、要回焦点
+    property <int> key: cf.key;
+    // 框撤掉时 key 也会变（变成 0）：那时不能把焦点要回来，不然会从别处抢走、再随框一起丢掉
+    changed key => {
+        if self.cf.open {
+            self.sel = self.cf.default;
+            fs.focus();
+        }
+    }
+    // 卡片四周的留白；卡片身子里的留白（和元件库 Card 的一样）；头加头下面的留白
+    property <length> pad: Theme.unit * 3;
+    property <length> in-pad: Theme.unit * 3 + Theme.line-width;
+    property <length> top: Theme.unit * 10;
+    property <length> gap: Theme.unit * 2;
+    property <length> card-w: min(root.width - pad * 2, Theme.unit * 120);
+    property <length> inner-w: card-w - in-pad * 2;
+    // 按钮一行排不排得下
+    property <bool> stack: probe.preferred-width > inner-w;
+    property <length> btn-h: stack ? Theme.control-height * n + gap * (n - 1) : Theme.control-height;
+    // 提示最不要紧：按钮竖着排了、或者这一行剩下的地方放不下，就不显示
+    property <bool> hint-fits: !stack && probe.preferred-width + Theme.unit * 4 + hint.preferred-width <= inner-w;
+    property <length> title-h: min(title.preferred-height, title.line * 2);
+    // 正文能占的高度：内容区的高减去留白、硬边、头、标题、按钮，取整行
+    property <length> text-room: root.height - pad * 2 - Theme.edge-width - top - in-pad - title-h - gap - gap * 2 - btn-h;
+    property <length> text-h: max(0px, min(body.preferred-height, floor(text-room / body.line) * body.line));
+    property <length> content-h: title-h + gap + text-h + gap * 2 + btn-h;
+    property <length> card-h: top + content-h + in-pad;
+    Scrim { pressed => { fs.focus(); } }
+    // 只用来量一行按钮有多宽，不画
+    probe := HorizontalLayout {
+        visible: false;
+        spacing: root.gap;
+        for b in root.cf.buttons: ButtonLook { text: b; }
+    }
+    fs := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift) {
+                root.sel = root.sel <= 0 ? root.n - 1 : root.sel - 1;
+                return accept;
+            }
+            if e.text == Key.Tab {
+                root.sel = root.sel + 1 >= root.n ? 0 : root.sel + 1;
+                return accept;
+            }
+            // 什么都没圈着（按钮全是危险的）：回车不答，要人先用 Tab 选（E5）
+            if e.text == Key.Return {
+                if root.sel >= 0 {
+                    root.answer(root.cf.key, root.sel, true);
+                }
+                return accept;
+            }
+            if e.text == Key.Escape {
+                if root.cf.cancel >= 0 {
+                    root.answer(root.cf.key, root.cf.cancel, true);
+                }
+                return accept;
+            }
+            accept
+        }
+        Card {
+            tone: Tone.call;
+            title: "等你确认";
+            since: "来自 " + root.cf.from;
+            since-mono: false;
+            x: (root.width - self.width) / 2;
+            // 内容区小到放不下时贴着上面的留白：头和标题还看得见
+            y: max(root.pad, (root.height - self.height - Theme.edge-width) / 2);
+            width: root.card-w;
+            height: root.card-h;
+            accessible-label: "确认框";
+            Rectangle {
+                height: root.content-h;
+                title := Label {
+                    x: 0;
+                    y: 0;
+                    width: root.inner-w;
+                    height: root.title-h;
+                    text: root.cf.title;
+                    kind: LabelKind.strong;
+                    multiline: true;
+                    overflow: elide;
+                }
+                body := Label {
+                    x: 0;
+                    y: root.title-h + root.gap;
+                    width: root.inner-w;
+                    height: root.text-h;
+                    text: root.cf.text;
+                    multiline: true;
+                    overflow: elide;
+                    color: Theme.text-2;
+                }
+                if !root.stack: HorizontalLayout {
+                    x: 0;
+                    y: root.content-h - root.btn-h;
+                    width: root.inner-w;
+                    height: root.btn-h;
+                    alignment: start;
+                    spacing: root.gap;
+                    for b[i] in root.cf.buttons: ConfirmButton {
+                        text: b;
+                        max-w: root.inner-w;
+                        danger: i == root.cf.danger;
+                        selected: i == root.sel;
+                        clicked => { root.answer(root.cf.key, i, fs.has-focus); }
+                    }
+                }
+                if root.stack: Rectangle {
+                    x: 0;
+                    y: root.content-h - root.btn-h;
+                    width: root.inner-w;
+                    height: root.btn-h;
+                    for b[i] in root.cf.buttons: ConfirmButton {
+                        x: 0;
+                        y: (Theme.control-height + root.gap) * i;
+                        text: b;
+                        max-w: root.inner-w;
+                        danger: i == root.cf.danger;
+                        selected: i == root.sel;
+                        clicked => { root.answer(root.cf.key, i, fs.has-focus); }
+                    }
+                }
+                hint := Label {
+                    visible: root.hint-fits;
+                    x: root.inner-w - self.width;
+                    y: root.content-h - root.btn-h + (root.btn-h - self.height) / 2;
+                    width: self.preferred-width;
+                    text: root.cf.hint;
+                    kind: LabelKind.small;
+                    color: Theme.text-3;
+                    accessible-label: root.hint-fits ? "确认框的提示" : "";
+                }
+            }
+        }
+    }
+}
+
+component Pane {
+    in property <PaneGeom> geom;
+    in property <PaneChrome> data;
+    // 样张 1 的色号，原样往下传
+    in property <[string]> hexes;
+    // 样张 2 里给测试用的东西，原样往下传
+    in property <int> rows-a;
+    in property <int> rows-b;
+    in property <[LogLine]> log;
+    in-out property <string> field-text;
+    callback act(string);
+    callback gallery-event(string);
+    in property <length> inset;
+    in property <[PickItem]> choices;
+    x: geom.x;
+    y: geom.y;
+    width: geom.w;
+    height: geom.h;
+
+    // 硬边：同样大小、同样圆角的一块，往下错开 edge-width
+    Rectangle { y: Theme.edge-width; background: Theme.edge; border-radius: Theme.radius-sheet; }
+    Rectangle { background: root.data.focused ? Theme.sheet-focus : Theme.sheet; border-radius: Theme.radius-sheet; }
+
+    // 标题栏：没有底色、没有分隔线。
+    // 窄的时候按钮不让：两边留白、4 个按钮、两处间距一共 unit*32，剩下的给名字和状态记号。
+    // 放不下先不画状态记号，再截名字（Label 自己截），最多截到不显示。宽的时候和原来一样。
+    property <length> name-room: root.width - Theme.unit * 32 - (root.data.plugin ? Theme.unit * 2 : 0);
+    property <length> name-full: name.preferred-width + Theme.unit * 4;
+    HorizontalLayout {
+        y: 0;
+        height: Theme.title-bar-height;
+        padding-left: Theme.unit * 2;
+        padding-right: Theme.unit * 2;
+        spacing: Theme.unit * 2;
+        Rectangle {
+            horizontal-stretch: 0;
+            y: (parent.height - self.height) / 2;
+            height: Theme.unit * 5;
+            // 连一个字都放不下就整块不要（选中时也不留一小块墨）
+            width: root.name-room > Theme.unit * 4 ? min(root.name-full, root.name-room) : 0;
+            border-radius: Theme.radius-ctl;
+            background: root.data.focused ? Theme.ink : transparent;
+            name := Label {
+                x: Theme.unit * 2;
+                width: max(0px, min(self.preferred-width, parent.width - Theme.unit * 4));
+                visible: self.width > 0;
+                text: root.data.title;
+                kind: LabelKind.small;
+                bold: true;
+                color: root.data.focused ? Theme.on-ink : Theme.text-3;
+            }
+        }
+        // 放不下时宽为 0、不画（还占着一处间距，name-room 算过了）
+        if root.data.plugin: StatusMark {
+            property <bool> fits: root.name-full + self.preferred-width <= root.name-room;
+            horizontal-stretch: 0;
+            width: self.fits ? self.preferred-width : 0;
+            visible: self.fits;
+            y: (parent.height - self.height) / 2;
+            status: root.data.mark;
+            since: root.data.since;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            TitleButton { y: (parent.height - self.height) / 2; icon: IconName.split-lr; label: "左右切"; clicked => { root.act("split-lr"); } }
+            TitleButton { y: (parent.height - self.height) / 2; icon: IconName.split-tb; label: "上下切"; clicked => { root.act("split-tb"); } }
+            TitleButton { y: (parent.height - self.height) / 2; icon: IconName.plug; label: "换插件"; clicked => { root.act("pick"); } }
+            TitleButton { y: (parent.height - self.height) / 2; icon: IconName.close; label: "关"; clicked => { root.act("close"); } }
+        }
+    }
+
+    // 内容区。裁到自己的范围：放不下的内容不许画到缝上和别的纸上（裁剪是方的，内容区已经缩进圆角里面）。
+    Rectangle {
+        x: root.inset;
+        y: Theme.title-bar-height;
+        width: root.width - root.inset * 2;
+        height: root.height - Theme.title-bar-height - root.inset;
+        clip: true;
+        if root.data.gallery == 0 && root.data.ui == 0 && !root.data.plugin && !root.data.picking && root.choices.length == 0: VerticalLayout {
+            padding-left: Theme.unit * 3;
+            padding-right: Theme.unit * 3;
+            padding-top: Theme.unit;
+            spacing: Theme.unit;
+            alignment: start;
+            Label { text: "这一块还空着"; kind: LabelKind.strong; }
+            Label { text: "这一步还没有能放进来的插件。"; color: Theme.text-2; }
+        }
+        if root.data.gallery == 1: Gallery1 { width: parent.width; height: parent.height; hexes: root.hexes; }
+        if root.data.gallery == 2: Gallery2 {
+            width: parent.width;
+            height: parent.height;
+            rows-a: root.rows-a;
+            rows-b: root.rows-b;
+            log: root.log;
+            field-text <=> root.field-text;
+            event(s) => { root.gallery-event(s); }
+        }
+        if root.data.gallery == 3: Gallery3 { width: parent.width; height: parent.height; field-text <=> root.field-text; }
+        // 空分区列出已启用、有界面的插件，点一个就放进来；「换插件」也是这一张（E1）
+        if root.data.picking || (root.data.gallery == 0 && root.data.ui == 0 && !root.data.plugin && root.choices.length > 0): VerticalLayout {
+            padding-left: Theme.unit * 3;
+            padding-right: Theme.unit * 3;
+            padding-top: Theme.unit;
+            spacing: Theme.unit * 2;
+            alignment: start;
+            Label { text: root.choices.length > 0 ? "选一个插件放进来" : "没有已启用、有界面的插件"; kind: LabelKind.strong; }
+            for c in root.choices: HorizontalLayout {
+                alignment: start;
+                Button { text: c.name; clicked => { root.act("pick:" + c.id); } }
+            }
+            if root.data.picking: HorizontalLayout {
+                alignment: start;
+                Button { text: "取消"; clicked => { root.act("unpick"); } }
+            }
+        }
+        // 出了问题：一张朱红头的卡片，写明原因，带按钮（E1）。下面没有插件界面，不用遮罩
+        if !root.data.picking && root.data.bad: VerticalLayout {
+            padding-left: Theme.unit * 3;
+            padding-right: Theme.unit * 3;
+            padding-top: Theme.unit;
+            alignment: start;
+            Card {
+                tone: Tone.alert;
+                title: root.data.head;
+                since: root.data.since;
+                accessible-label: "分区卡片";
+                VerticalLayout {
+                    spacing: Theme.unit * 3;
+                    Label {
+                        text: root.data.note;
+                        kind: root.data.ui == 2 ? LabelKind.mono-small : LabelKind.ui;
+                        multiline: true;
+                        accessible-label: root.data.ui == 2 ? "界面文件的错误" : "分区说明";
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: Theme.unit * 2;
+                        if root.data.primary != "": Button {
+                            text: root.data.primary;
+                            kind: ButtonKind.alert;
+                            clicked => { root.act(root.data.ui == 2 ? "reload" : "primary"); }
+                        }
+                        Button { text: "换插件"; clicked => { root.act("pick"); } }
+                    }
+                }
+            }
+        }
+        if !root.data.picking && !root.data.bad && root.data.ui >= 4 && root.data.ui != 5: VerticalLayout {
+            padding-left: Theme.unit * 3;
+            padding-right: Theme.unit * 3;
+            padding-top: Theme.unit;
+            spacing: Theme.unit * 2;
+            alignment: start;
+            Label { text: root.data.head; kind: LabelKind.strong; }
+            Label { text: root.data.note; color: Theme.text-2; multiline: true; accessible-label: "分区说明"; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: Theme.unit * 2;
+                if root.data.primary != "": Button { text: root.data.primary; kind: ButtonKind.primary; clicked => { root.act("primary"); } }
+                Button { text: "换插件"; clicked => { root.act("pick"); } }
+            }
+        }
+        if !root.data.picking && root.data.ui == 3: VerticalLayout {
+            padding-left: Theme.unit * 3;
+            padding-right: Theme.unit * 3;
+            padding-top: Theme.unit;
+            spacing: Theme.unit;
+            alignment: start;
+            Label { text: "太窄"; kind: LabelKind.strong; }
+            Label { text: root.data.note; color: Theme.text-2; multiline: true; }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "finyard";
+    background: Theme.desk;
+    in property <[PaneGeom]> geoms;
+    in property <[PaneChrome]> chromes;
+    in property <[PaneSlot]> slots;
+    in property <[DividerData]> dividers;
+    in property <[PickItem]> choices;
+    in property <[string]> swatch-hexes;
+    in property <int> rows-a: 1000;
+    in property <int> rows-b: 1000;
+    in property <[LogLine]> log;
+    in-out property <string> field-text;
+    callback act(int, string);
+    callback confirm-answer(int, int, bool);
+    in property <[NoticeData]> notices;
+    callback notice-close(int);
+    // 拖分隔线：第几条、中线到了哪（竖线是 x，横线是 y，窗口坐标）。
+    callback drag(int, length);
+    callback drag-done();
+    callback resized(length, length);
+    callback gallery-event(string);
+    changed width => { root.resized(self.width, self.height); }
+    changed height => { root.resized(self.width, self.height); }
+
+    // 内容区比纸往里缩：不小于圆角的 0.3 倍，取到 unit 的整数倍，方的内容才落在圆角里面（E1）
+    property <length> inset: ceil(Theme.radius-sheet * 0.3 / Theme.unit) * Theme.unit;
+
+    for g[i] in root.geoms: Pane {
+        geom: g;
+        data: root.chromes[i];
+        inset: root.inset;
+        choices: root.choices;
+        hexes: root.swatch-hexes;
+        rows-a: root.rows-a;
+        rows-b: root.rows-b;
+        log: root.log;
+        field-text <=> root.field-text;
+        act(name) => { root.act(g.id, name); }
+        gallery-event(s) => { root.gallery-event(s); }
+    }
+    // 插件界面：盖在纸的内容区上，裁到内容区。工厂单独一张列表，这里的绑定只有 component-factory 依赖它；
+    // ComponentContainer 只要工厂那条绑定变脏就重造实例（原型 3 第 8 节第 2 条）。根不铺底色，底色是纸。
+    for s[i] in root.slots: Rectangle {
+        x: root.geoms[i].x + root.inset;
+        y: root.geoms[i].y + Theme.title-bar-height;
+        width: root.geoms[i].w - root.inset * 2;
+        height: root.geoms[i].h - Theme.title-bar-height - root.inset;
+        clip: true;
+        // 分区上「启用」弹的确认框（E10）也画在这里：那时下面没有插件界面
+        visible: (root.chromes[i].ui == 1 || root.chromes[i].ui == 5 || root.chromes[i].cf.open) && !root.chromes[i].picking;
+        ComponentContainer {
+            width: parent.width;
+            height: parent.height;
+            component-factory: s.factory;
+        }
+        // 确认框：排在 ComponentContainer 后面，盖在插件上面，裁到内容区（E5）
+        // 插件没响应时先藏起来、不接键盘：人看不清的框不许被回车答掉。同一代恢复以后原样回来（E5）
+        if root.chromes[i].cf.open && root.chromes[i].ui != 5: ConfirmBox {
+            width: parent.width;
+            height: parent.height;
+            cf: root.chromes[i].cf;
+            answer(key, b, f) => { root.confirm-answer(key, b, f); }
+        }
+        // 没响应：盖一层，挡住点到插件上（D3）；正中一张出了问题的卡片，卡片不透明。插件界面不拆，同一代回来时字还在。
+        if root.chromes[i].ui == 5: Rectangle {
+            Scrim { }
+            VerticalLayout {
+                alignment: center;
+                padding: Theme.unit * 3;
+                HorizontalLayout {
+                    alignment: center;
+                    Card {
+                        tone: Tone.alert;
+                        title: "没响应";
+                        since: root.chromes[i].since;
+                        width: min(parent.width, Theme.unit * 100);
+                        accessible-label: "没响应卡片";
+                        VerticalLayout {
+                            spacing: Theme.unit * 3;
+                            Label { text: root.chromes[i].note; multiline: true; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button { text: "重启"; kind: ButtonKind.alert; clicked => { root.act(root.geoms[i].id, "primary"); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 缝就是分隔线：不画东西，露出桌面；整条缝都能拖。
+    for d[i] in root.dividers: TouchArea {
+        x: d.x;
+        y: d.y;
+        width: d.w;
+        height: d.h;
+        mouse-cursor: d.lr ? col-resize : row-resize;
+        moved => {
+            if self.pressed {
+                root.drag(i, d.lr ? d.x + self.mouse-x : d.y + self.mouse-y);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.up {
+                root.drag-done();
+            }
+        }
+    }
+    // 通知条：窗口右下角，最多 3 条，新的在下（E5）。每条自己那一块接住点击，不透到下面；只有关闭按钮管用。
+    if root.notices.length > 0: VerticalLayout {
+        width: min(Theme.unit * 80, root.width - Theme.divider-width * 2);
+        height: self.preferred-height;
+        x: root.width - self.width - Theme.divider-width - Theme.unit * 2;
+        y: root.height - self.height - Theme.divider-width - Theme.unit * 2;
+        spacing: Theme.unit * 2;
+        for n in root.notices: TouchArea {
+            height: nt.height;
+            nt := Notice {
+                width: parent.width;
+                alert: n.alert;
+                from: n.from;
+                text: n.text;
+                accessible-label: "通知条:" + n.text;
+                close => { root.notice-close(n.key); }
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+id = "finyard.chat"
+name = "对话"
+version = "0.1.0"
+description = "在 finyard 里和 Claude Code 对话：会话列表、出字、批准、选择题、排队、打断、换模型"
+author = "finyard"
+protocol = 1
+uses = ["agent"]
+
+[process]
+exec = "bin/finyard-chat"
+
+[ui]
+file = "ui/main.slint"
+min_width = 320
+min_height = 300

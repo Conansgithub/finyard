@@ -1,0 +1,9 @@
+// 要报：不能用 MenuBar
+import { Label } from "@finyard";
+export global Bridge { }
+component Win inherits Window {
+    MenuBar { Menu { title: "文件"; MenuItem { title: "打开"; } } }
+}
+export component Main inherits FocusScope {
+    Label { text: "菜单栏"; }
+}

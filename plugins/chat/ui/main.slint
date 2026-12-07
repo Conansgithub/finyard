@@ -1,0 +1,702 @@
+// 对话插件（第 2 步工序 5）。样子照 style-samples-7.html、style-ref/4-chat-light.png 的左边（会话列表）和中间（对话）。
+// 一个视图是会话列表、选文件夹、或者一个对话（mode）。只用元件库的元件；彩色只经带种类的元件出现（E9）。
+import { Theme, Label, LabelKind, Status, Button, ButtonKind, ListView, ListRow, GroupLabel, Tone, Card,
+    SelectText, TextArea, ActivityStrip, TextField } from "@finyard";
+
+// 会话列表的一行。组名也占一行（ListView 的行高是固定的），组名贴着下沿画。
+export struct Sess {
+    group: bool,
+    gtext: string,
+    gcount: string,
+    // 组名的颜色：0 平常、1 等你
+    tone: int,
+    conv: string,
+    // 0 在跑、1 启动中、2 歇着、4 等你、6 接不上
+    status: int,
+    title: string,
+    sub: string,
+    // 第二行加粗带颜色的那段（「等你批准」「接不上」）
+    hl: string,
+    bars: [int],
+    since: string,
+}
+
+// 回答里的一段：正文或者代码块
+export struct Block { text: string, mono: bool }
+// 一轮里的一个工具（点开看）。state：0 在跑、1 完了、2 出错、3 打断了
+export struct Tool { summary: string, input: string, output: string, state: int }
+// 选择题卡片里的一个东西。kind：0 题目、1 选项、2「自己写」、3「好了」（多选时）
+export struct Opt { kind: int, q: int, i: int, label: string, desc: string, picked: bool }
+
+// 对话的一行。kind：0 你的话、1 回答、2 工具（一轮里合成一行）、3 批准卡片、4 选择题卡片、5 一行灰字、6 一轮完了（「复制整条」）
+// card：0 等你、1 答过了或撤回了（卡片换成一行字，字在 text）
+export struct Line {
+    kind: int,
+    n: int,
+    text: string,
+    time: string,
+    blocks: [Block],
+    tools: [Tool],
+    open: bool,
+    card: int,
+    opts: [Opt],
+    // 卡片里写自己的那道题：第几道（-1 没有）
+    writing: int,
+}
+
+export struct Model { value: string, name: string, desc: string, cur: bool }
+export struct Queued { qid: string, preview: string }
+
+export global Bridge {
+    // 0 会话列表、1 选文件夹、2 对话
+    in property <int> mode;
+    // Claude Code 插件不在时顶上那一行（P4 的五档）
+    in property <string> banner;
+    // 会话列表
+    in property <[Sess]> sessions;
+    in property <string> count;
+    in property <string> today;
+    in property <bool> more;
+    // 会话列表这一屏前面还有（放不下 2000 行，从后面开始放了）
+    in property <bool> sess-top;
+    // 选文件夹：最近用过的
+    in property <[string]> folders;
+    // 对话
+    in property <string> title;
+    in property <string> meta;
+    in property <string> model;
+    in property <[int]> bars;
+    in property <[Line]> lines;
+    in property <[Queued]> queued;
+    in property <bool> running;
+    in property <[Model]> models;
+    in property <bool> models-open;
+    in property <bool> older;
+    in property <bool> newer;
+    in property <bool> can-send;
+    // 复制整条：插件设好字再把号加一，界面把字放进藏着的 SelectText 复制
+    in property <string> copy-text;
+    in property <int> copy-seq;
+    // 没发出去的话（按先后）。多了一句时 draft-seq 加一：输入框空着就把最后一句放回去
+    in property <[string]> unsent;
+    // unsent 第几版（插件每改一次加一），「换回」时回给插件，认是哪一句
+    in property <int> unsent-seq;
+    in property <int> draft-seq;
+    // 换成新的一屏（换对话、回到最新）时加一：滚到最底下
+    in property <int> bottom-seq;
+    callback open(string);
+    callback new-conv();
+    callback folder(string);
+    callback other-folder();
+    callback back();
+    callback send(string);
+    callback stop();
+    callback unqueue(string);
+    callback rename(string);
+    callback show-models();
+    callback set-model(string);
+    callback tools(int);
+    callback permit(int, bool);
+    callback pick-opt(int, int, int);
+    callback write-opt(int, int);
+    callback write-done(int, int, string);
+    callback choice-done(int);
+    callback copy(int);
+    callback load-older();
+    callback newest();
+    callback load-more();
+    callback to-top();
+    // 拿走了没发出去的一句：看到的 unsent-seq、拿的第几句、输入框里原来的字（排回去，空的不排）。
+    // 不回拿走的那句全文：两段全文合起来会超过一条消息的上限，被主程序丢掉
+    callback took-unsent(int, int, string);
+}
+
+// 你的话、回答前面的小方块（截图里的「你」「C」）
+component Badge {
+    in property <string> text;
+    in property <bool> solid;
+    width: Theme.unit * 6;
+    height: Theme.unit * 6;
+    Rectangle {
+        border-radius: Theme.radius-ctl;
+        background: root.solid ? Theme.ink : transparent;
+        border-width: root.solid ? 0 : Theme.line-width;
+        border-color: Theme.border-strong;
+    }
+    Label {
+        width: root.width;
+        height: root.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.text;
+        kind: root.solid ? LabelKind.small : LabelKind.mono-small;
+        bold: true;
+        color: root.solid ? Theme.on-ink : Theme.text-2;
+    }
+}
+
+// 一个能点的灰底小条（「> 读了 2 个文件 · 12 秒」、「更早的消息」）
+component Chip {
+    in property <string> text;
+    in property <bool> open;
+    // 前面画不画「▸」
+    in property <bool> arrow: true;
+    callback clicked;
+    height: Theme.control-height;
+    width: lab.preferred-width + (arrow ? Theme.unit * 8 : Theme.unit * 4);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Rectangle {
+        border-radius: Theme.radius-ctl;
+        background: ta.has-hover ? Theme.border : Theme.well;
+    }
+    if root.arrow: Label {
+        x: Theme.unit * 2;
+        y: (root.height - self.height) / 2;
+        text: root.open ? "▾" : "▸";
+        color: Theme.text-2;
+    }
+    lab := Label {
+        x: root.arrow ? Theme.unit * 6 : Theme.unit * 2;
+        y: (root.height - self.height) / 2;
+        text: root.text;
+        color: Theme.text-2;
+    }
+}
+
+// 对话里的一行
+component Row {
+    in property <Line> l;
+    // 在它前面放一个能选的字（选择题里自己写的那道题）
+    callback typed(string);
+    property <length> pad: Theme.unit * 3;
+    property <length> indent: Theme.unit * 9;
+    accessible-role: list-item;
+    accessible-label: "对话:行";
+    accessible-value: l.n;
+    VerticalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        padding-top: Theme.unit * 2;
+        padding-bottom: Theme.unit;
+        spacing: Theme.unit * 2;
+        // 你的话：加粗当标题，右边钟点
+        if l.kind == 0: HorizontalLayout {
+            spacing: Theme.unit * 3;
+            Badge { text: "你"; solid: true; }
+            Label {
+                text: l.text;
+                kind: LabelKind.strong;
+                multiline: true;
+                horizontal-stretch: 1;
+                accessible-label: "对话:你的话";
+            }
+            Label {
+                text: l.time;
+                kind: LabelKind.mono-small;
+                color: Theme.text-3;
+                horizontal-stretch: 0;
+                vertical-alignment: center;
+                height: Theme.line-strong;
+            }
+        }
+        // 回答：原样显示，代码块等宽、按字换行
+        if l.kind == 1: HorizontalLayout {
+            spacing: Theme.unit * 3;
+            VerticalLayout {
+                alignment: start;
+                horizontal-stretch: 0;
+                Badge { text: "C"; }
+            }
+            VerticalLayout {
+                spacing: Theme.unit * 2;
+                horizontal-stretch: 1;
+                for b in l.blocks: SelectText {
+                    text: b.text;
+                    mono: b.mono;
+                    accessible-label: "对话:回答";
+                    typed(s) => { root.typed(s); }
+                }
+            }
+        }
+        // 工具：合成一行，点开看每一个
+        if l.kind == 2: VerticalLayout {
+            padding-left: root.indent;
+            spacing: Theme.unit * 2;
+            HorizontalLayout {
+                alignment: start;
+                Chip {
+                    text: l.text;
+                    open: l.open;
+                    accessible-label: "对话:工具";
+                    clicked => { Bridge.tools(l.n); }
+                }
+            }
+            for t in l.tools: VerticalLayout {
+                spacing: Theme.unit;
+                Label {
+                    text: t.summary + (t.state == 0 ? " · 在跑" : t.state == 2 ? " · 出错了" : t.state == 3 ? " · 打断了" : "");
+                    color: Theme.text-2;
+                    multiline: true;
+                }
+                if t.input != "": SelectText { text: t.input; mono: true; typed(s) => { root.typed(s); } }
+                if t.output != "": SelectText { text: t.output; mono: true; typed(s) => { root.typed(s); } }
+            }
+        }
+        // 等你批准
+        if l.kind == 3 && l.card == 0: VerticalLayout {
+            padding-left: root.indent;
+            Card {
+                title: "等你批准";
+                since: l.time;
+                height: pbody.preferred-height + Theme.unit * 13 + Theme.line-width * 2;
+                accessible-label: "对话:批准卡片";
+                pbody := VerticalLayout {
+                spacing: Theme.unit * 2;
+                SelectText { text: l.text; mono: true; typed(s) => { root.typed(s); } }
+                HorizontalLayout {
+                    spacing: Theme.unit * 2;
+                    padding-top: Theme.unit;
+                    Button { text: "批准"; kind: ButtonKind.call; clicked => { Bridge.permit(l.n, true); } }
+                    Button { text: "拒绝"; clicked => { Bridge.permit(l.n, false); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Label {
+                        text: "只批这一次";
+                        kind: LabelKind.small;
+                        color: Theme.text-3;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                    }
+                }
+                }
+            }
+        }
+        // 选择题：每道题一组按钮，最后一个「自己写」
+        if l.kind == 4 && l.card == 0: VerticalLayout {
+            padding-left: root.indent;
+            Card {
+                title: "等你回答";
+                since: l.time;
+                height: cbody.preferred-height + Theme.unit * 13 + Theme.line-width * 2;
+                accessible-label: "对话:选择题卡片";
+                cbody := VerticalLayout {
+                spacing: Theme.unit * 2;
+                for o in l.opts: VerticalLayout {
+                    if o.kind == 0: Label { text: o.label; multiline: true; kind: LabelKind.strong; }
+                    if o.kind == 1: HorizontalLayout {
+                        alignment: start;
+                        spacing: Theme.unit * 2;
+                        Button {
+                            text: o.label;
+                            kind: o.picked ? ButtonKind.primary : ButtonKind.normal;
+                            clicked => { Bridge.pick-opt(l.n, o.q, o.i); }
+                        }
+                        if o.desc != "": Label {
+                            text: o.desc;
+                            kind: LabelKind.small;
+                            color: Theme.text-3;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if o.kind == 2 && l.writing != o.q: HorizontalLayout {
+                        alignment: start;
+                        Button { text: "自己写"; clicked => { Bridge.write-opt(l.n, o.q); } }
+                    }
+                    if o.kind == 2 && l.writing == o.q: TextField {
+                        placeholder: "写你的回答，回车交";
+                        accessible-label: "对话:自己写";
+                        accepted(s) => { Bridge.write-done(l.n, o.q, s); }
+                    }
+                    if o.kind == 3: HorizontalLayout {
+                        alignment: start;
+                        Button { text: "好了"; kind: ButtonKind.call; clicked => { Bridge.choice-done(l.n); } }
+                    }
+                }
+                }
+            }
+        }
+        // 答过了、撤回了的卡片，一行灰字
+        if ((l.kind == 3 || l.kind == 4) && l.card != 0) || l.kind == 5: HorizontalLayout {
+            padding-left: root.indent;
+            Label {
+                text: l.text;
+                color: Theme.text-3;
+                multiline: true;
+                accessible-label: "对话:灰字";
+            }
+        }
+        // 一轮完了
+        if l.kind == 6: HorizontalLayout {
+            padding-left: root.indent;
+            spacing: Theme.unit * 2;
+            alignment: start;
+            Chip { text: "复制整条"; arrow: false; accessible-label: "对话:复制整条"; clicked => { Bridge.copy(l.n); } }
+            Label {
+                text: l.text;
+                kind: LabelKind.small;
+                color: Theme.text-3;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component Main inherits FocusScope {
+    forward-focus: composer;
+    property <length> pad: Theme.unit * 3;
+    // 复制整条用的那一份（藏着）
+    hidden := SelectText { visible: false; text: Bridge.copy-text; width: 0; height: 0; }
+    changed copy-seq => { hidden.copy-all(); }
+    property <int> copy-seq: Bridge.copy-seq;
+    property <int> draft-seq: Bridge.draft-seq;
+    // 还回来的字：输入框空着才放回去；已经在写别的了就先留着，给一个「换回」（不盖掉正在写的）。
+    // 留着的在插件那边排队，一句一句换回来，哪句都不丢
+    changed draft-seq => {
+        if composer.text == "" && Bridge.unsent.length > 0 {
+            swap = Bridge.unsent[Bridge.unsent.length - 1];
+            composer.text = swap;
+            Bridge.took-unsent(Bridge.unsent-seq, Bridge.unsent.length - 1, "");
+        }
+    }
+    property <string> swap;
+
+    // ---------------- Claude Code 插件不在 ----------------
+    property <length> banner-h: Bridge.banner != "" ? Theme.line-size + Theme.unit * 2 : 0px;
+    if Bridge.banner != "": Label {
+        x: pad;
+        y: Theme.unit;
+        width: root.width - pad * 2;
+        text: Bridge.banner;
+        kind: LabelKind.small;
+        bold: true;
+        color: Theme.text-2;
+        accessible-label: "对话:横幅";
+    }
+
+    // ---------------- 会话列表 ----------------
+    if Bridge.mode == 0: Rectangle {
+        y: banner-h;
+        height: root.height - banner-h;
+        HorizontalLayout {
+            x: pad;
+            y: Theme.unit;
+            width: parent.width - pad * 2;
+            height: Theme.control-height;
+            spacing: Theme.unit * 2;
+            Label { text: "会话"; kind: LabelKind.small; color: Theme.text-2; vertical-alignment: center; horizontal-stretch: 0; }
+            Label {
+                text: Bridge.count;
+                kind: LabelKind.mono-small;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-label: "会话:数";
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "新对话"; clicked => { Bridge.new-conv(); } }
+        }
+        if Bridge.sess-top: Chip {
+            x: pad;
+            y: Theme.unit * 2 + Theme.control-height;
+            text: "回到最前面";
+            arrow: false;
+            accessible-label: "会话:回到最前面";
+            clicked => { Bridge.to-top(); }
+        }
+        lv := ListView {
+            x: Theme.unit;
+            y: Theme.unit * 2 + Theme.control-height + (Bridge.sess-top ? Theme.control-height + Theme.unit : 0px);
+            width: parent.width - Theme.unit * 2;
+            height: parent.height - self.y - Theme.row-height-small - Theme.line-strong - Theme.unit * 3;
+            accessible-label: "会话:列表";
+            for r in Bridge.sessions: Rectangle {
+                height: Theme.row-height;
+                if r.group: GroupLabel {
+                    y: parent.height - self.height;
+                    width: parent.width;
+                    text: r.gtext;
+                    count: r.gcount;
+                    tone: r.tone == 1 ? Tone.call : Tone.plain;
+                }
+                if !r.group: ListRow {
+                    width: parent.width;
+                    status: r.status == 0 ? Status.run : r.status == 1 ? Status.start : r.status == 4 ? Status.ask
+                        : r.status == 6 ? Status.error : Status.stopped;
+                    since: r.since;
+                    title: r.title;
+                    sub: r.sub;
+                    sub-hl: r.hl;
+                    sub-hl-end: true;
+                    bars: r.bars;
+                    clicked => { Bridge.open(r.conv); }
+                }
+            }
+        }
+        // 滚到底了再拿下一页
+        if Bridge.more && lv.content-height > 0 && -lv.content-y + lv.visible-height >= lv.content-height - Theme.row-height: Rectangle {
+            init => { Bridge.load-more(); }
+        }
+        GroupLabel {
+            x: Theme.unit;
+            y: parent.height - Theme.row-height-small - Theme.line-strong - Theme.unit;
+            width: parent.width - Theme.unit * 2;
+            text: "今天";
+        }
+        Label {
+            x: pad;
+            y: parent.height - Theme.line-strong - Theme.unit;
+            width: parent.width - pad * 2;
+            text: Bridge.today;
+            kind: LabelKind.strong;
+            accessible-label: "会话:今天";
+        }
+    }
+
+    // ---------------- 新对话：选文件夹 ----------------
+    if Bridge.mode == 1: VerticalLayout {
+        y: banner-h;
+        height: root.height - banner-h;
+        padding: pad;
+        spacing: Theme.unit * 2;
+        alignment: start;
+        HorizontalLayout {
+            spacing: Theme.unit * 2;
+            Button { text: "‹ 会话"; clicked => { Bridge.back(); } }
+            Label { text: "新对话：在哪个文件夹里干？"; kind: LabelKind.strong; vertical-alignment: center; }
+        }
+        if Bridge.folders.length > 0: GroupLabel { text: "最近用过的"; pad: 0; }
+        for f in Bridge.folders: ListRow {
+            has-mark: false;
+            dash: false;
+            title: f;
+            accessible-label: "文件夹:" + f;
+            clicked => { Bridge.folder(f); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: "选别的文件夹…"; clicked => { Bridge.other-folder(); } }
+        }
+    }
+
+    // ---------------- 对话 ----------------
+    property <bool> renaming;
+    // 对话这一块一直在（输入框里的字切走再回来还在），不是对话时藏起来
+    Rectangle {
+        visible: Bridge.mode == 2;
+        y: banner-h;
+        height: root.height - banner-h;
+        property <length> head-h: Theme.unit * 2 + Theme.line-title + Theme.line-size + Theme.unit * 2 + Theme.edge-width;
+        // 标题：回到会话列表、对话名（点了能改）、大的动静条
+        Button {
+            x: pad;
+            y: Theme.unit * 2;
+            text: "‹";
+            accessible-label: "对话:回到会话列表";
+            clicked => { Bridge.back(); }
+        }
+        if !renaming: TouchArea {
+            x: pad + Theme.unit * 10;
+            y: Theme.unit * 2;
+            width: min(title-l.preferred-width, parent.width - self.x - pad - Theme.unit * 42);
+            height: Theme.line-title;
+            accessible-role: button;
+            accessible-label: "对话:标题";
+            accessible-value: Bridge.title;
+            clicked => { root.renaming = true; }
+            title-l := Label { width: parent.width; text: Bridge.title; kind: LabelKind.title; }
+        }
+        if renaming: TextField {
+            x: pad + Theme.unit * 10;
+            y: Theme.unit * 2;
+            width: parent.width - self.x - pad - Theme.unit * 42;
+            text: Bridge.title;
+            accessible-label: "对话:改名";
+            init => { self.take-focus(); self.select-all(); }
+            accepted(s) => { root.renaming = false; Bridge.rename(s); }
+            changed has-focus => { if !self.has-focus { root.renaming = false; } }
+        }
+        HorizontalLayout {
+            x: pad + Theme.unit * 10;
+            y: Theme.unit * 2 + Theme.line-title;
+            width: parent.width - self.x - pad - Theme.unit * 42;
+            height: Theme.line-size;
+            spacing: Theme.unit;
+            alignment: start;
+            Label { text: Bridge.meta; kind: LabelKind.small; color: Theme.text-2; horizontal-stretch: 0; accessible-label: "对话:轮次"; }
+            Label { text: "·"; kind: LabelKind.small; color: Theme.text-3; horizontal-stretch: 0; }
+            TouchArea {
+                width: model-l.preferred-width;
+                accessible-role: button;
+                accessible-label: "对话:模型";
+                accessible-value: Bridge.model;
+                clicked => { Bridge.show-models(); }
+                model-l := Label { text: Bridge.model + (Bridge.models-open ? " ▴" : " ▾"); kind: LabelKind.small; color: Theme.text-2; }
+            }
+        }
+        ActivityStrip {
+            x: parent.width - pad - self.width;
+            y: Theme.unit * 2 + Theme.line-title + Theme.line-size - self.height;
+            big: true;
+            bars: Bridge.bars;
+        }
+        Rectangle {
+            x: pad;
+            y: head-h - Theme.edge-width;
+            width: parent.width - pad * 2;
+            height: Theme.edge-width;
+            background: Theme.ink;
+        }
+        // 能换的模型：在对话里展开一张卡片（不用 PopupWindow，E6 第 8 条）
+        property <length> models-h: Bridge.models-open ? Bridge.models.length * Theme.row-height-small + Theme.unit * 4 : 0px;
+        if Bridge.models-open: Rectangle {
+            x: pad;
+            y: head-h + Theme.unit;
+            width: parent.width - pad * 2;
+            height: models-h - Theme.unit * 2;
+            background: Theme.well;
+            border-radius: Theme.radius-card;
+            accessible-role: groupbox;
+            accessible-label: "对话:模型卡片";
+            for m[i] in Bridge.models: TouchArea {
+                x: Theme.unit;
+                y: Theme.unit + i * Theme.row-height-small;
+                width: parent.width - Theme.unit * 2;
+                height: Theme.row-height-small;
+                accessible-role: button;
+                accessible-label: "模型:" + m.name;
+                clicked => { Bridge.set-model(m.value); }
+                Rectangle {
+                    border-radius: Theme.radius-ctl;
+                    background: parent.has-hover ? Theme.border : transparent;
+                }
+                HorizontalLayout {
+                    padding-left: Theme.unit * 2;
+                    padding-right: Theme.unit * 2;
+                    spacing: Theme.unit * 2;
+                    Label { text: m.name + (m.cur ? "（正在用）" : ""); bold: m.cur; vertical-alignment: center; horizontal-stretch: 0; }
+                    Label { text: m.desc; kind: LabelKind.small; color: Theme.text-3; vertical-alignment: center; }
+                }
+            }
+        }
+        // 输入框和它上面排着的（从下往上排）
+        property <length> q-h: Bridge.queued.length > 0 ? Theme.line-size + Bridge.queued.length * (Theme.control-height + Theme.unit) + Theme.unit : 0px;
+        property <length> spare-h: Bridge.unsent.length > 0 ? Theme.control-height + Theme.unit : 0px;
+        property <length> foot-h: composer.height + q-h + spare-h + Theme.unit * 3;
+        property <length> top: head-h + models-h + (Bridge.older ? Theme.control-height + Theme.unit * 2 : 0px);
+        if Bridge.older: Chip {
+            x: pad;
+            y: head-h + models-h + Theme.unit;
+            text: "更早的消息";
+            arrow: false;
+            accessible-label: "对话:更早的消息";
+            clicked => { Bridge.load-older(); }
+        }
+        list := ListView {
+            x: 0;
+            y: top;
+            width: parent.width;
+            height: max(0px, parent.height - top - foot-h - (Bridge.newer ? Theme.control-height + Theme.unit : 0px));
+            accessible-label: "对话:列表";
+            scrolled => { touched = true; }
+            for l in Bridge.lines: Row {
+                l: l;
+                typed(s) => { composer.append(s); }
+            }
+        }
+        // 跟着最新：停在最底下时，新的一行进来接着停在最底下；人往上滚过就不跟。
+        // ListView 只量看得见的行、按平均行高估总高，滚的时候自己会改 content-height、content-y。
+        // 所以「是不是停在最底下」只在人滚过以后才按 content-y 判（touched），它自己改的不算；
+        // 跟着时总高、可见高一变，或者它自己把 content-y 改得没到最底下，就再放回最底下；估的数稳下来就不再动。
+        property <length> bottom: min(0px, list.visible-height - list.content-height);
+        property <bool> stick: true;
+        property <bool> touched;
+        changed bottom => { if stick { touched = false; list.content-y = bottom; } }
+        property <length> cy: list.content-y;
+        changed cy => {
+            if touched {
+                stick = list.content-y <= bottom + 2px;
+            } else if stick && list.content-y > bottom + 0.5px {
+                list.content-y = bottom;
+            }
+        }
+        property <int> bseq: Bridge.bottom-seq;
+        changed bseq => { stick = true; touched = false; list.content-y = bottom; }
+        if Bridge.newer: Chip {
+            x: pad;
+            y: list.y + list.height;
+            text: "有新消息，回到最新";
+            arrow: false;
+            accessible-label: "对话:回到最新";
+            clicked => { Bridge.newest(); }
+        }
+        if Bridge.queued.length > 0: Label {
+            x: pad;
+            y: parent.height - foot-h + Theme.unit;
+            text: "排着 " + Bridge.queued.length + " 条";
+            kind: LabelKind.small;
+            color: Theme.text-2;
+            accessible-label: "对话:排着";
+        }
+        for q[i] in Bridge.queued: HorizontalLayout {
+            x: pad;
+            y: parent.height - foot-h + Theme.unit + Theme.line-size + i * (Theme.control-height + Theme.unit);
+            width: parent.width - pad * 2;
+            height: Theme.control-height;
+            spacing: Theme.unit * 2;
+            Label { text: q.preview; color: Theme.text-2; vertical-alignment: center; }
+            Button { text: "撤回"; accessible-label: "对话:撤回"; clicked => { Bridge.unqueue(q.qid); } }
+        }
+        // 没发出去的那句：点了和输入框里的换过来（两句都不丢）
+        if Bridge.unsent.length > 0: Chip {
+            x: pad;
+            y: parent.height - composer.height - Theme.unit * 3 - Theme.control-height;
+            text: Bridge.unsent.length > 1 ? "有 " + Bridge.unsent.length + " 句没发出去，点了换回输入框" : "有一句没发出去，点了换回输入框";
+            arrow: false;
+            accessible-label: "对话:换回没发出去的";
+            // 拿最早的那句，输入框里的排到最后：连着点能轮一遍
+            clicked => {
+                swap = Bridge.unsent[0];
+                Bridge.took-unsent(Bridge.unsent-seq, 0, composer.text);
+                composer.text = swap;
+                composer.take-focus();
+            }
+        }
+        HorizontalLayout {
+            x: pad;
+            y: parent.height - composer.height - Theme.unit * 2;
+            width: parent.width - pad * 2;
+            height: composer.height;
+            spacing: Theme.unit * 2;
+            composer := TextArea {
+                placeholder: "说点什么，回车发送";
+                enabled: Bridge.can-send;
+                accessible-label: "对话:输入框";
+                accepted(s) => {
+                    if s != "" {
+                        Bridge.send(s);
+                        self.text = "";
+                    }
+                }
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: Theme.unit * 2;
+                if Bridge.running: Button { text: "打断"; accessible-label: "对话:打断"; clicked => { Bridge.stop(); } }
+                Button {
+                    text: "发送";
+                    kind: ButtonKind.primary;
+                    enabled: Bridge.can-send;
+                    accessible-label: "对话:发送";
+                    clicked => {
+                        if composer.text != "" {
+                            Bridge.send(composer.text);
+                            composer.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

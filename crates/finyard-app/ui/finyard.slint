@@ -1,0 +1,1413 @@
+// finyard 的元件库（设计说明 E3）。插件写 `import { … } from "@finyard";` 用它。
+// 这一个文件自成一体：不导入别的文件、不用图片、不用 std-widgets（任务 8 把它原样交给解释器）。
+// 管样子的数一律从 Theme 取（E9 最后一条）。
+
+// ---------------- 主题（E4） ----------------
+// 默认值是浅色。主程序换主题时把整套重设一遍。
+export global Theme {
+    // 面
+    in-out property <color> desk: #E2DED4;
+    in-out property <color> sheet: #F2F0E9;
+    in-out property <color> sheet-focus: #FCFBF7;
+    in-out property <color> well: #E9E6DD;
+    in-out property <color> card: #FFFFFF;
+    in-out property <color> edge: #CBC6B9;
+    // 线
+    in-out property <color> border: #D8D4C9;
+    in-out property <color> border-strong: #837E74;
+    // 字
+    in-out property <color> text: #1C1B18;
+    in-out property <color> text-2: #55514A;
+    in-out property <color> text-3: #625E56;
+    // 墨块
+    in-out property <color> ink: #1C1B18;
+    in-out property <color> on-ink: #FCFBF7;
+    in-out property <color> on-ink-2: #B5B0A4;
+    in-out property <color> ink-line: #45423C;
+    in-out property <color> ink-hover: #34322D;
+    in-out property <color> ink-press: #000000;
+    // 轮到你了
+    in-out property <color> call: #0D6E66;
+    in-out property <color> on-call: #FFFFFF;
+    in-out property <color> call-on-ink: #3CCFBE;
+    in-out property <color> call-hover: #0B625B;
+    in-out property <color> call-press: #09544E;
+    // 出事了
+    in-out property <color> alert: #C02E17;
+    in-out property <color> on-alert: #FFFFFF;
+    in-out property <color> alert-on-ink: #FF6A4D;
+    in-out property <color> alert-hover: #AB2814;
+    in-out property <color> alert-press: #962311;
+    // 字
+    in-out property <string> font-family: "PingFang SC";
+    in-out property <string> font-mono: "Menlo";
+    in-out property <length> font-small: 12px;
+    in-out property <length> line-small: 16px;
+    in-out property <length> font-size: 13px;
+    in-out property <length> line-size: 20px;
+    in-out property <length> font-read: 14px;
+    in-out property <length> line-read: 24px;
+    in-out property <length> font-strong: 16px;
+    in-out property <length> line-strong: 24px;
+    in-out property <length> font-title: 20px;
+    in-out property <length> line-title: 28px;
+    in-out property <length> font-big: 40px;
+    in-out property <length> line-big: 40px;
+    in-out property <float> font-line-base: 1.4;
+    // 尺寸
+    in-out property <length> unit: 4px;
+    in-out property <length> line-width: 1px;
+    in-out property <length> edge-width: 2px;
+    in-out property <length> radius-ctl: 6px;
+    in-out property <length> radius-card: 8px;
+    in-out property <length> radius-sheet: 12px;
+    in-out property <length> title-bar-height: 32px;
+    in-out property <length> divider-width: 8px;
+    in-out property <length> row-height: 52px;
+    in-out property <length> row-height-small: 28px;
+    in-out property <length> control-height: 28px;
+    in-out property <length> field-height: 32px;
+    // 其他
+    in-out property <bool> dark: false;
+}
+
+// ---------------- 字 ----------------
+// 六种，加等宽 12、13。
+export enum LabelKind { small, ui, read, strong, title, big, mono-small, mono }
+
+// 一行的字：高就是行高，字竖着居中，等于网页的「半行距」。
+// multiline 为真时自动换行，行距靠 line-height-factor：它是字体自己行高的倍数，所以除以 font-line-base。
+export component Label inherits Text {
+    in property <LabelKind> kind: LabelKind.ui;
+    in property <bool> bold: kind == LabelKind.strong || kind == LabelKind.title || kind == LabelKind.big;
+    in property <bool> multiline;
+    property <bool> mono: kind == LabelKind.mono || kind == LabelKind.mono-small;
+    out property <length> line: kind == LabelKind.small || kind == LabelKind.mono-small ? Theme.line-small
+        : kind == LabelKind.ui || kind == LabelKind.mono ? Theme.line-size
+        : kind == LabelKind.read ? Theme.line-read
+        : kind == LabelKind.strong ? Theme.line-strong
+        : kind == LabelKind.title ? Theme.line-title : Theme.line-big;
+    font-family: mono ? Theme.font-mono : Theme.font-family;
+    font-size: kind == LabelKind.small || kind == LabelKind.mono-small ? Theme.font-small
+        : kind == LabelKind.ui || kind == LabelKind.mono ? Theme.font-size
+        : kind == LabelKind.read ? Theme.font-read
+        : kind == LabelKind.strong ? Theme.font-strong
+        : kind == LabelKind.title ? Theme.font-title : Theme.font-big;
+    font-weight: bold ? 600 : 400;
+    color: Theme.text;
+    vertical-alignment: multiline ? TextVerticalAlignment.top : TextVerticalAlignment.center;
+    wrap: multiline ? TextWrap.word-wrap : TextWrap.no-wrap;
+    overflow: multiline ? TextOverflow.clip : TextOverflow.elide;
+    line-height-factor: multiline ? line / (self.font-size * Theme.font-line-base) : 1;
+    height: multiline ? self.preferred-height : line;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+// ---------------- 图标 ----------------
+// 16×16 的格子，线宽 1.5，一种颜色。路径照 style-samples-8.html 的 <symbol>，圆写成两段弧。
+// 后 7 个（加 check，也就是「做完」）是状态的形状，元件库以外只经 StatusMark 用（E9）。
+export enum IconName { split-lr, split-tb, plug, close, info, check, run, start, idle, ask, hang, error, warn }
+
+export component Icon {
+    in property <IconName> name;
+    in property <color> color: Theme.text;
+    property <bool> solid: name == IconName.run || name == IconName.ask;
+    width: Theme.unit * 4;
+    height: Theme.unit * 4;
+    accessible-role: none;
+    // Slint 的 Path 会把画的范围四边各缩半个线宽（i-slint-core items/path.rs:176），
+    // 这里反过来各放大半个线宽，16 的格子才正好对上 viewbox。
+    Path {
+        x: -0.75px;
+        y: -0.75px;
+        width: root.width + 1.5px;
+        height: root.height + 1.5px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: solid ? root.color : transparent;
+        stroke: solid ? transparent : root.color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: root.name == IconName.plug ? "M6 2.5v2.5M10 2.5v2.5M4.5 5h7v2a3.5 3.5 0 0 1-7 0zM8 10.5v3"
+            : root.name == IconName.split-lr ? "M4 3.5h8a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5v-6a1.5 1.5 0 0 1 1.5-1.5zM8 3.5v9"
+            : root.name == IconName.split-tb ? "M4 3.5h8a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5v-6a1.5 1.5 0 0 1 1.5-1.5zM2.5 8h11"
+            : root.name == IconName.close ? "M4.5 4.5l7 7M11.5 4.5l-7 7"
+            : root.name == IconName.info ? "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM8 7.5v3.5M8 5v.01"
+            : root.name == IconName.run ? "M4.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0z"
+            : root.name == IconName.idle ? "M4.75 8a3.25 3.25 0 1 0 6.5 0a3.25 3.25 0 1 0-6.5 0z"
+            : root.name == IconName.check ? "M3.5 8.5l3 3 6-6.5"
+            : root.name == IconName.start ? "M8 2.5A5.5 5.5 0 1 1 2.5 8"
+            : root.name == IconName.ask ? "M8 3L13 8 8 13 3 8z"
+            : root.name == IconName.hang ? "M3 8a5 5 0 1 0 10 0a5 5 0 1 0-10 0zM8 5.5V8l1.7 1.1"
+            : root.name == IconName.error ? "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM6 6l4 4M10 6l-4 4"
+            : "M8 2.75L14 13H2zM8 6.5v3M8 11.2v.01";
+    }
+}
+
+// ---------------- 状态记号 ----------------
+// 8 种（E3）。unusable 是清单有错、重名、不在了。
+export enum Status { run, start, stopped, done, ask, hang, error, unusable }
+export enum Tone { plain, call, alert }
+
+// 只画记号本身，库里别的元件（列表行）也用它。
+component StatusIcon {
+    in property <Status> status;
+    in property <bool> on-ink;
+    width: Theme.unit * 4;
+    height: Theme.unit * 4;
+    Icon {
+        name: status == Status.run ? IconName.run : status == Status.start ? IconName.start
+            : status == Status.stopped ? IconName.idle : status == Status.done ? IconName.check
+            : status == Status.ask ? IconName.ask : status == Status.hang ? IconName.hang
+            : status == Status.error ? IconName.error : IconName.warn;
+        color: status == Status.ask ? (on-ink ? Theme.call-on-ink : Theme.call)
+            : status == Status.hang || status == Status.error || status == Status.unusable ? (on-ink ? Theme.alert-on-ink : Theme.alert)
+            : on-ink ? Theme.on-ink
+            : status == Status.run ? Theme.text
+            : status == Status.stopped ? Theme.text-3 : Theme.text-2;
+    }
+}
+
+// 记号、可选的名字、「多久」画在一个元件里。「多久」是空的就画一个短横。
+// 比自己的内容宽时，「多久」靠右。
+export component StatusMark {
+    in property <Status> status;
+    in property <string> since;
+    in property <string> name;
+    in property <bool> on-ink;
+    property <bool> called: status == Status.ask;
+    property <bool> alerted: status == Status.hang || status == Status.error || status == Status.unusable;
+    height: Theme.line-size;
+    min-width: lay.min-width;
+    preferred-width: lay.preferred-width;
+    accessible-role: text;
+    accessible-label: name + " " + since;
+    lay := HorizontalLayout {
+        spacing: Theme.unit * 2;
+        StatusIcon { status: root.status; on-ink: root.on-ink; y: (parent.height - self.height) / 2; }
+        if root.name != "": Label {
+            text: root.name;
+            bold: true;
+            horizontal-stretch: 0;
+            color: called ? (on-ink ? Theme.call-on-ink : Theme.call)
+                : alerted ? (on-ink ? Theme.alert-on-ink : Theme.alert)
+                : on-ink ? Theme.on-ink : Theme.text;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.since != "": Label {
+            text: root.since;
+            kind: LabelKind.mono-small;
+            horizontal-stretch: 0;
+            y: (parent.height - self.height) / 2;
+            color: on-ink ? Theme.on-ink-2 : Theme.text-3;
+        }
+        if root.since == "": Rectangle {
+            width: Theme.unit * 2;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: Theme.line-width;
+                background: on-ink ? Theme.on-ink-2 : Theme.text-3;
+            }
+        }
+    }
+}
+
+// ---------------- 按钮 ----------------
+export enum ButtonKind { normal, primary, call, alert }
+// 鼠标和能不能点决定的样子。键盘选中另算（focused），能和移上、按下同时有。
+export enum ControlState { normal, hover, press, disabled }
+
+// 只管画：状态由调用方给，不接事件。
+export component ButtonLook {
+    in property <string> text;
+    in property <ButtonKind> kind;
+    in property <ControlState> state;
+    in property <bool> focused;
+    // 放在选中的列表行（墨块）上
+    in property <bool> on-ink;
+    property <bool> off: state == ControlState.disabled;
+    property <bool> hover: state == ControlState.hover;
+    property <bool> press: state == ControlState.press;
+    height: Theme.control-height;
+    width: lbl.preferred-width + Theme.unit * 6 + Theme.line-width * 2;
+    // 键盘选中：离按钮 edge-width、宽 edge-width 的墨线（网页的 outline）
+    if focused: Rectangle {
+        x: -Theme.edge-width * 2;
+        y: -Theme.edge-width * 2;
+        width: root.width + Theme.edge-width * 4;
+        height: root.height + Theme.edge-width * 4;
+        border-width: Theme.edge-width;
+        border-color: on-ink ? Theme.on-ink : Theme.ink;
+        border-radius: Theme.radius-ctl + Theme.edge-width * 2;
+    }
+    Rectangle {
+        background: off ? transparent
+            : kind == ButtonKind.primary ? (hover ? Theme.ink-hover : press ? Theme.ink-press : Theme.ink)
+            : kind == ButtonKind.call ? (hover ? Theme.call-hover : press ? Theme.call-press : Theme.call)
+            : kind == ButtonKind.alert ? (hover ? Theme.alert-hover : press ? Theme.alert-press : Theme.alert)
+            : on-ink ? (hover ? Theme.ink-hover : press ? Theme.ink-press : transparent)
+            : hover ? Theme.well : press ? Theme.border : transparent;
+        border-width: Theme.line-width;
+        border-color: off ? Theme.border
+            : kind == ButtonKind.primary ? (hover ? Theme.ink-hover : press ? Theme.ink-press : Theme.ink)
+            : kind == ButtonKind.call ? (hover ? Theme.call-hover : press ? Theme.call-press : Theme.call)
+            : kind == ButtonKind.alert ? (hover ? Theme.alert-hover : press ? Theme.alert-press : Theme.alert)
+            : on-ink ? Theme.on-ink-2 : Theme.border-strong;
+        border-radius: Theme.radius-ctl;
+    }
+    lbl := Label {
+        text: root.text;
+        bold: true;
+        horizontal-alignment: center;
+        width: 100%;
+        y: (root.height - self.height) / 2;
+        accessible-role: none;
+        color: off ? Theme.text-3
+            : kind == ButtonKind.primary ? Theme.on-ink
+            : kind == ButtonKind.call ? Theme.on-call
+            : kind == ButtonKind.alert ? Theme.on-alert
+            : on-ink ? Theme.on-ink : Theme.text;
+    }
+}
+
+// 真的按钮：移上、按下、键盘选中、不能点只由鼠标和键盘决定。
+// 点、回车、空格各算一次；点一下不抢键盘焦点，Tab 才能选中它。
+export component Button {
+    in property <string> text;
+    in property <ButtonKind> kind;
+    in property <bool> enabled: true;
+    in property <bool> on-ink;
+    callback clicked;
+    width: look.width;
+    height: look.height;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    look := ButtonLook {
+        text: root.text;
+        kind: root.kind;
+        on-ink: root.on-ink;
+        focused: fs.has-focus && root.enabled;
+        state: !root.enabled ? ControlState.disabled : ta.pressed ? ControlState.press
+            : ta.has-hover ? ControlState.hover : ControlState.normal;
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// ---------------- 开关 ----------------
+// 开着是墨色，不用彩色。
+export component SwitchLook {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <bool> focused;
+    in property <bool> on-ink;
+    width: Theme.unit * 10;
+    height: Theme.unit * 6;
+    if focused: Rectangle {
+        x: -Theme.edge-width * 2;
+        y: -Theme.edge-width * 2;
+        width: root.width + Theme.edge-width * 4;
+        height: root.height + Theme.edge-width * 4;
+        border-width: Theme.edge-width;
+        border-color: on-ink ? Theme.on-ink : Theme.ink;
+        border-radius: Theme.unit * 3 + Theme.edge-width * 2;
+    }
+    Rectangle {
+        border-radius: Theme.unit * 3;
+        background: on-ink ? (on ? Theme.on-ink : Theme.ink-line)
+            : !enabled ? Theme.border : on ? Theme.ink : Theme.border-strong;
+    }
+    Rectangle {
+        x: on ? Theme.unit * 5 : Theme.unit;
+        y: Theme.unit;
+        width: Theme.unit * 4;
+        height: Theme.unit * 4;
+        border-radius: Theme.unit * 2;
+        background: on-ink ? Theme.ink : Theme.sheet-focus;
+    }
+}
+
+export component Switch {
+    in-out property <bool> on;
+    in property <bool> enabled: true;
+    in property <bool> on-ink;
+    callback toggled(bool);
+    width: look.width;
+    height: look.height;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.flip(); }
+    function flip() {
+        if root.enabled {
+            root.on = !root.on;
+            root.toggled(root.on);
+        }
+    }
+    look := SwitchLook {
+        on: root.on;
+        enabled: root.enabled;
+        on-ink: root.on-ink;
+        focused: fs.has-focus && root.enabled;
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                root.flip();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            enabled: root.enabled;
+            clicked => { root.flip(); }
+        }
+    }
+}
+
+// ---------------- 输入框 ----------------
+export enum FieldState { empty, typing, filled, error, disabled }
+
+// 框：底色、边、正在输入时外面多的那圈。
+component FieldFrame {
+    in property <FieldState> state;
+    if state == FieldState.typing: Rectangle {
+        x: -Theme.line-width;
+        y: -Theme.line-width;
+        width: root.width + Theme.line-width * 2;
+        height: root.height + Theme.line-width * 2;
+        border-radius: Theme.radius-ctl + Theme.line-width;
+        border-width: Theme.line-width;
+        border-color: Theme.ink;
+    }
+    Rectangle {
+        background: state == FieldState.disabled ? transparent : Theme.well;
+        border-radius: Theme.radius-ctl;
+        border-width: Theme.line-width;
+        border-color: state == FieldState.typing ? Theme.ink
+            : state == FieldState.error ? Theme.alert
+            : state == FieldState.disabled ? Theme.border : Theme.border-strong;
+    }
+}
+
+// 有错时框下面多一行说明。
+component FieldError {
+    in property <string> text;
+    Label {
+        x: 0;
+        y: Theme.field-height + Theme.unit * 2;
+        width: root.width;
+        text: root.text;
+        kind: LabelKind.small;
+        color: Theme.alert;
+    }
+}
+
+export component TextFieldLook {
+    in property <string> text;
+    in property <string> placeholder;
+    in property <FieldState> state: text == "" ? FieldState.empty : FieldState.filled;
+    in property <string> error;
+    height: Theme.field-height + (error != "" ? Theme.unit * 2 + Theme.line-small : 0);
+    FieldFrame { state: root.state; width: root.width; height: Theme.field-height; y: 0; }
+    HorizontalLayout {
+        y: 0;
+        height: Theme.field-height;
+        padding-left: Theme.unit * 3 + Theme.line-width;
+        padding-right: Theme.unit * 3 + Theme.line-width;
+        padding-top: (Theme.field-height - Theme.line-size) / 2;
+        padding-bottom: (Theme.field-height - Theme.line-size) / 2;
+        alignment: start;
+        Label {
+            horizontal-stretch: 0;
+            text: root.text == "" ? root.placeholder : root.text;
+            color: root.text == "" || state == FieldState.disabled ? Theme.text-3 : Theme.text;
+        }
+        // 光标
+        if state == FieldState.typing: Rectangle {
+            width: Theme.line-width;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: Theme.unit * 4;
+                background: Theme.ink;
+            }
+        }
+    }
+    if error != "": FieldError { text: root.error; x: 0; y: 0; width: root.width; height: root.height; }
+}
+
+// 真的输入框：打的字本地立刻显示，每次改动发 edited。调用方明确设 text 时才换掉。
+// 选中的文字用墨块的颜色，不用系统的选中色。
+// 字太长不收（E3、E6 第 7 条）：排出来的字宽超过 8000 逻辑像素时，这一次改动退回去，下面显示「太长了，这里放不下」。
+// 不管是打字、输入法上屏、粘贴，还是调用方设 text，都一样。
+export component TextField {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> error;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    public function take-focus() { input.focus(); }
+    public function select-all() { input.select-all(); }
+    // Slint 1.18.1 的软件渲染器画光标、选中的底色时，坐标超过 32767 个物理像素就 panic；8000 在 4 倍缩放以内到不了
+    property <length> max-text-width: 8000px;
+    property <bool> too-long;
+    property <string> shown-error: root.error != "" ? root.error : root.too-long ? "太长了，这里放不下" : "";
+    // 最后一次收下的字、光标和另一头（字节位置）、滚到哪。太长时退回这里
+    property <string> kept;
+    property <int> kept-cursor;
+    property <int> kept-anchor;
+    property <length> kept-scroll;
+    // 另有字节上限，不许放宽：宽度量不出很多个叠在一起的组合字符（一个「a」后面跟十几万个重音符也只有一个字宽），
+    // 整条回调超过主程序给插件的一行（256 KiB）会被丢掉（见 TextArea 的 max-bytes）
+    property <int> max-bytes: 80000;
+    property <int> sel-a;
+    property <int> sel-c;
+    property <int> len-b;
+    property <length> sel-scroll;
+    function fits() -> bool {
+        if input.preferred-width > root.max-text-width { return false; }
+        // 字数也有上限（2 万，同 TextArea）：控制字符可能画得很窄，宽度挡不住，转成 JSON 一个变 6 字节
+        if input.text.character-count > 20000 { return false; }
+        // Slint 没有字节数：光标放到最后读它的字节位置，再放回去（滚到哪也放回去）
+        root.sel-a = input.anchor-position-byte-offset;
+        root.sel-c = input.cursor-position-byte-offset;
+        root.sel-scroll = input.scroll;
+        input.set-selection-offsets(2147483647, 2147483647);
+        root.len-b = input.cursor-position-byte-offset;
+        input.set-selection-offsets(root.sel-a, root.sel-c);
+        input.scroll = root.sel-scroll;
+        return root.len-b <= root.max-bytes;
+    }
+    function keep() {
+        root.kept = input.text;
+        root.kept-cursor = input.cursor-position-byte-offset;
+        root.kept-anchor = input.anchor-position-byte-offset;
+        root.kept-scroll = input.scroll;
+        root.too-long = false;
+    }
+    function refuse() {
+        input.text = root.kept;
+        input.scroll = root.kept-scroll;
+        input.set-selection-offsets(root.kept-anchor, root.kept-cursor);
+        root.too-long = true;
+    }
+    height: Theme.field-height + (shown-error != "" ? Theme.unit * 2 + Theme.line-small : 0);
+    min-width: Theme.unit * 12;
+    accessible-role: text-input;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder;
+    accessible-enabled: root.enabled;
+    FieldFrame {
+        y: 0;
+        width: root.width;
+        height: Theme.field-height;
+        state: !root.enabled ? FieldState.disabled : input.has-focus ? FieldState.typing
+            : root.shown-error != "" ? FieldState.error : root.text == "" ? FieldState.empty : FieldState.filled;
+    }
+    if root.text == "" && root.placeholder != "": Label {
+        x: Theme.unit * 3 + Theme.line-width;
+        y: (Theme.field-height - self.height) / 2;
+        width: root.width - self.x * 2;
+        text: root.placeholder;
+        color: Theme.text-3;
+        accessible-role: none;
+    }
+    // 字比框宽时跟着光标滚：TextInput 有字那么宽，外面这一层只露出框里的一段，滚出去的字、光标、选中的底色都裁掉。
+    Rectangle {
+        x: Theme.unit * 3 + Theme.line-width;
+        y: 0;
+        width: root.width - self.x * 2;
+        height: Theme.field-height;
+        clip: true;
+        input := TextInput {
+            // 往左滚了多少（不大于 0）。光标出了框才改它，让光标正好回到框的边上
+            property <length> scroll;
+            x: min(0px, max(parent.width - self.width, self.scroll));
+            y: 0;
+            width: max(parent.width, self.preferred-width + self.text-cursor-width);
+            height: Theme.field-height;
+            single-line: true;
+            enabled: root.enabled;
+            vertical-alignment: center;
+            font-family: Theme.font-family;
+            font-size: Theme.font-size;
+            font-weight: 400;
+            color: root.enabled ? Theme.text : Theme.text-3;
+            selection-background-color: Theme.ink;
+            selection-foreground-color: Theme.on-ink;
+            init => {
+                if root.fits() {
+                    root.kept = self.text;
+                } else {
+                    self.text = "";
+                    root.too-long = true;
+                }
+            }
+            // 打字、上屏、粘贴、删：Slint 先换字、挪光标，再发 edited，中间不画。太长就在这里退回去，不往外发
+            edited => {
+                if root.fits() {
+                    root.keep();
+                    root.edited(self.text);
+                } else {
+                    root.refuse();
+                }
+            }
+            accepted => { root.accepted(self.text); }
+            cursor-position-changed(p) => {
+                if p.x + self.scroll < 0 {
+                    self.scroll = -p.x;
+                } else if p.x + self.scroll > parent.width - self.text-cursor-width {
+                    self.scroll = parent.width - self.text-cursor-width - p.x;
+                }
+                // 只挪光标、没改字时记下来；改了字的那一次等 edited 定收不收
+                if self.text == root.kept {
+                    root.kept-cursor = self.cursor-position-byte-offset;
+                    root.kept-anchor = self.anchor-position-byte-offset;
+                    root.kept-scroll = self.scroll;
+                }
+            }
+            // 调用方设的 text 不走 edited。改动的处理在画下一帧之前跑，太长的那一份画不出来
+            changed text => {
+                if self.text != root.kept {
+                    if root.fits() {
+                        root.keep();
+                    } else {
+                        root.refuse();
+                    }
+                }
+            }
+            // 失去焦点以后从头显示（和系统的输入框一样），光标在第几个字不变，太长的说明收掉；
+            // 焦点回来时滚回光标那里
+            changed has-focus => {
+                if !self.has-focus {
+                    self.scroll = 0;
+                    root.kept-scroll = 0;
+                    root.too-long = false;
+                } else {
+                    self.set-selection-offsets(self.anchor-position-byte-offset, self.cursor-position-byte-offset);
+                }
+            }
+        }
+    }
+    if shown-error != "": FieldError { text: root.shown-error; x: 0; y: 0; width: root.width; height: root.height; }
+}
+
+// 只读、能选中、能复制的多行文字（对话里的回答用，第 2 步任务 1 做的原型）。
+// 里面是 read-only 的 TextInput：能拖着选、⌘A 全选、⌘C 复制，不能改。插件照旧不能直接用 TextInput（E6 第 7 条）。
+// 正文按词换行；mono 为真是代码块：等宽字、按字换行（工序 5 定）。nowrap 为真时不换行，超出的裁掉（只给检查渲染器的原型用）。
+// 宽就是外面给的宽，高跟着字走。选中的文字照 TextField：墨块做底、on-ink 做字。
+// 选着字时打了能上屏的字：发 typed，让界面把字转给输入框（选过字以后直接打字，焦点回到输入框）。回车不发、不处理。
+export component SelectText {
+    in property <string> text;
+    in property <bool> mono;
+    in property <bool> nowrap;
+    out property <bool> has-focus: input.has-focus;
+    out property <int> anchor: input.anchor-position-byte-offset;
+    out property <int> cursor: input.cursor-position-byte-offset;
+    callback typed(string);
+    public function select-all() { input.select-all(); }
+    public function clear-selection() { input.clear-selection(); }
+    // 整条复制：全选、复制、再把选中收掉（给「复制整条」按钮用，这个元件可以藏着放）
+    public function copy-all() {
+        input.select-all();
+        input.copy();
+        input.clear-selection();
+    }
+    // 能上屏的一个键：不是空的、不是回车、Tab、Esc、删除、方向、翻页这些功能键。
+    function typable(t: string) -> bool {
+        return t != "" && t != Key.Return && t != Key.Tab && t != Key.Backtab && t != Key.Escape && t != Key.Backspace
+            && t != Key.Delete && t != Key.LeftArrow && t != Key.RightArrow && t != Key.UpArrow && t != Key.DownArrow
+            && t != Key.Home && t != Key.End && t != Key.PageUp && t != Key.PageDown && t != Key.Shift && t != Key.Control
+            && t != Key.Alt && t != Key.AltGr && t != Key.Meta && t != Key.CapsLock && t != Key.Insert
+            && t != Key.ShiftR && t != Key.ControlR && t != Key.MetaR && t != Key.F1 && t != Key.F2 && t != Key.F3
+            && t != Key.F4 && t != Key.F5 && t != Key.F6 && t != Key.F7 && t != Key.F8 && t != Key.F9 && t != Key.F10
+            && t != Key.F11 && t != Key.F12;
+    }
+    property <length> line: mono ? Theme.line-size : Theme.line-read;
+    accessible-role: AccessibleRole.text;
+    accessible-value: root.text;
+    height: input.preferred-height;
+    preferred-width: nowrap ? input.preferred-width : 0px;
+    input := TextInput {
+        text: root.text;
+        width: root.width;
+        height: self.preferred-height;
+        read-only: true;
+        single-line: false;
+        wrap: root.nowrap ? TextWrap.no-wrap : root.mono ? TextWrap.char-wrap : TextWrap.word-wrap;
+        font-family: root.mono ? Theme.font-mono : Theme.font-family;
+        font-size: root.mono ? Theme.font-size : Theme.font-read;
+        font-weight: 400;
+        // 行距同 Label 的多行字
+        line-height-factor: root.line / (self.font-size * Theme.font-line-base);
+        color: Theme.text;
+        selection-background-color: Theme.ink;
+        selection-foreground-color: Theme.on-ink;
+        key-pressed(e) => {
+            if !e.modifiers.control && !e.modifiers.meta && typable(e.text) {
+                root.typed(e.text);
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// 多行输入框（对话的输入框）。字、状态、选中色照 TextField（E3）。
+// - 按字换行，一行不会比框宽。高跟着行数长，最多 max-lines 行（默认 8），再多就在里面滚，光标一直看得见。
+// - 回车发 accepted；Shift+回车换行；输入法还有没上屏的拼音时，回车不发送。
+// - 最多 2 万个字：超了这一次改动不收，下面照「有错」的样子显示「太长了」。打字、上屏、粘贴、调用方设 text 都一样。
+export component TextArea {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> error;
+    in property <bool> enabled: true;
+    in property <int> max-lines: 8;
+    in property <int> max-chars: 20000;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    forward-focus: input;
+    public function take-focus() { input.focus(); }
+    public function select-all() { input.select-all(); }
+    // 把字接到最后，光标放到最后，取得焦点（选过回答里的字以后直接打字用）
+    public function append(s: string) {
+        input.text = input.text + s;
+        input.focus();
+        input.set-selection-offsets(2147483647, 2147483647);
+        if root.fits() {
+            root.keep();
+            root.edited(input.text);
+        } else {
+            root.refuse();
+        }
+    }
+    property <bool> too-long;
+    property <string> shown-error: root.error != "" ? root.error : root.too-long ? "太长了，最多 " + root.char-cap + " 个字" : "";
+    property <string> kept;
+    property <int> kept-cursor;
+    property <int> kept-anchor;
+    // 字节上限，不许放宽（不是 in）：`character-count` 数的是字素簇，一个「a」后面跟 15 万个组合重音符也只算一个字，
+    // 却有 30 万字节，发送时整条回调超过主程序给插件的一行（256 KiB）被丢掉。
+    // 8 万字节（2 万个字 × 4）：转成 JSON 最多再多 5 倍的控制字符转义（每个控制字符自己是一个字素簇，最多 2 万个），整条不到 200 KiB。
+    // 这个推算要字数也有不许放宽的上限：max-chars 插件能调大，调大了也按 2 万算（q5 第 1 条）
+    property <int> max-bytes: 80000;
+    property <int> char-cap: min(root.max-chars, 20000);
+    property <int> sel-a;
+    property <int> sel-c;
+    property <int> len-b;
+    property <length> sel-y;
+    function fits() -> bool {
+        if input.text.character-count > root.char-cap { return false; }
+        // Slint 没有字节数：光标放到最后读它的字节位置，再放回去（滚到哪也放回去）
+        root.sel-a = input.anchor-position-byte-offset;
+        root.sel-c = input.cursor-position-byte-offset;
+        root.sel-y = fl.content-y;
+        input.set-selection-offsets(2147483647, 2147483647);
+        root.len-b = input.cursor-position-byte-offset;
+        input.set-selection-offsets(root.sel-a, root.sel-c);
+        fl.content-y = root.sel-y;
+        return root.len-b <= root.max-bytes;
+    }
+    function keep() {
+        root.kept = input.text;
+        root.kept-cursor = input.cursor-position-byte-offset;
+        root.kept-anchor = input.anchor-position-byte-offset;
+        root.too-long = false;
+    }
+    function refuse() {
+        input.text = root.kept;
+        input.set-selection-offsets(root.kept-anchor, root.kept-cursor);
+        root.too-long = true;
+    }
+    property <length> pad-y: (Theme.field-height - Theme.line-size) / 2;
+    // 看得见的行数：至少 1 行，最多 max-lines 行
+    property <length> view-h: max(Theme.line-size, min(input.preferred-height, Theme.line-size * root.max-lines));
+    property <length> box-h: view-h + pad-y * 2;
+    height: box-h + (shown-error != "" ? Theme.unit * 2 + Theme.line-small : 0);
+    min-width: Theme.unit * 12;
+    accessible-role: text-input;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder;
+    accessible-enabled: root.enabled;
+    FieldFrame {
+        y: 0;
+        width: root.width;
+        height: root.box-h;
+        state: !root.enabled ? FieldState.disabled : input.has-focus ? FieldState.typing
+            : root.shown-error != "" ? FieldState.error : root.text == "" ? FieldState.empty : FieldState.filled;
+    }
+    if root.text == "" && root.placeholder != "": Label {
+        x: Theme.unit * 3 + Theme.line-width;
+        y: root.pad-y;
+        width: root.width - self.x * 2;
+        text: root.placeholder;
+        color: Theme.text-3;
+        accessible-role: none;
+    }
+    fl := Flickable {
+        x: Theme.unit * 3 + Theme.line-width;
+        y: root.pad-y;
+        width: root.width - self.x * 2;
+        height: root.view-h;
+        mouse-drag-pan-enabled: false;
+        content-height: input.preferred-height;
+        // 变宽变窄以后字重新换行，光标的位置变了，Slint 不发 cursor-position-changed：自己再放一次光标，照常跟过去
+        changed width => {
+            if input.has-focus {
+                input.set-selection-offsets(input.anchor-position-byte-offset, input.cursor-position-byte-offset);
+            }
+        }
+        input := TextInput {
+            width: fl.width;
+            height: max(fl.height, self.preferred-height);
+            single-line: false;
+            wrap: TextWrap.char-wrap;
+            enabled: root.enabled;
+            font-family: Theme.font-family;
+            font-size: Theme.font-size;
+            font-weight: 400;
+            line-height-factor: Theme.line-size / (self.font-size * Theme.font-line-base);
+            color: root.enabled ? Theme.text : Theme.text-3;
+            selection-background-color: Theme.ink;
+            selection-foreground-color: Theme.on-ink;
+            page-height: fl.height;
+            init => {
+                if root.fits() {
+                    root.kept = self.text;
+                } else {
+                    self.text = "";
+                    root.too-long = true;
+                }
+            }
+            key-pressed(e) => {
+                if e.text == Key.Return {
+                    // 输入法还在拼：回车归输入法，不发、不换行
+                    if self.preedit-text != "" { return accept; }
+                    // Shift+回车：交给 TextInput 换行
+                    if e.modifiers.shift { return reject; }
+                    root.accepted(self.text);
+                    return accept;
+                }
+                reject
+            }
+            edited => {
+                if root.fits() {
+                    root.keep();
+                    root.edited(self.text);
+                } else {
+                    root.refuse();
+                }
+            }
+            // 光标出了看得见的那几行，滚过去
+            cursor-position-changed(p) => {
+                if p.y + fl.content-y < 0 {
+                    fl.content-y = -p.y;
+                } else if p.y + Theme.line-size + fl.content-y > fl.height {
+                    fl.content-y = fl.height - p.y - Theme.line-size;
+                }
+                if self.text == root.kept {
+                    root.kept-cursor = self.cursor-position-byte-offset;
+                    root.kept-anchor = self.anchor-position-byte-offset;
+                }
+            }
+            changed text => {
+                if self.text != root.kept {
+                    if root.fits() {
+                        root.keep();
+                    } else {
+                        root.refuse();
+                    }
+                }
+            }
+            changed has-focus => {
+                if !self.has-focus {
+                    root.too-long = false;
+                }
+            }
+        }
+    }
+    if shown-error != "": Label {
+        x: 0;
+        y: root.box-h + Theme.unit * 2;
+        width: root.width;
+        text: root.shown-error;
+        kind: LabelKind.small;
+        color: Theme.alert;
+    }
+}
+
+// ---------------- 动静条 ----------------
+// 每格 3 秒，从旧到新。0 是这一格没消息（短的灰柱），1–3 从少到多。数由插件给，不自己动。
+export component ActivityStrip {
+    in property <[int]> bars;
+    in property <bool> big;
+    in property <bool> on-ink;
+    property <float> k: big ? 2 : 1;
+    width: Theme.unit * 20 * k;
+    height: Theme.unit * 3 * k;
+    for b[i] in bars: Rectangle {
+        property <length> h: (b <= 0 ? Theme.unit / 2 : b == 1 ? Theme.unit : b == 2 ? Theme.unit * 2 : Theme.unit * 3) * k;
+        x: Theme.unit * i * k;
+        y: root.height - h;
+        width: (Theme.unit - Theme.line-width) * k;
+        height: h;
+        background: b <= 0 ? (on-ink ? Theme.ink-line : Theme.border) : (on-ink ? Theme.on-ink-2 : Theme.text-3);
+    }
+}
+
+// ---------------- 分组名 ----------------
+export component GroupLabel {
+    in property <string> text;
+    in property <string> count;
+    in property <Tone> tone;
+    // 两边留白：列表里 unit*2，贴边放时设 0
+    in property <length> pad: Theme.unit * 2;
+    height: Theme.row-height-small;
+    HorizontalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: Theme.unit * 2;
+        Label {
+            text: root.text;
+            kind: LabelKind.small;
+            bold: true;
+            horizontal-stretch: 0;
+            y: (parent.height - self.height) / 2;
+            overflow: clip;
+            color: root.tone == Tone.call ? Theme.call : root.tone == Tone.alert ? Theme.alert : Theme.text-3;
+        }
+        if root.count != "": Label {
+            text: root.count;
+            kind: LabelKind.mono-small;
+            bold: true;
+            horizontal-stretch: 0;
+            y: (parent.height - self.height) / 2;
+            color: root.tone == Tone.call ? Theme.call : root.tone == Tone.alert ? Theme.alert : Theme.text-3;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            Rectangle { y: (parent.height - self.height) / 2; height: Theme.line-width; background: Theme.border; }
+        }
+    }
+}
+
+// ---------------- 列表 ----------------
+// 自己画、只建看得见的行。照 Slint 的规则：组件名叫 ListView，content-y 等 5 个长度属性齐全，
+// 用的时候 for 是它的直接子级，行高固定不为 0。一层的行高取 row-height-small，两层的取 row-height。
+export component ListView {
+    out property <length> visible-width <=> fl.width;
+    out property <length> visible-height <=> fl.height;
+    in-out property <length> content-width <=> fl.content-width;
+    in-out property <length> content-height <=> fl.content-height;
+    in-out property <length> content-x <=> fl.content-x;
+    in-out property <length> content-y <=> fl.content-y;
+    // 人滚的（滚轮、拖、点滚动条）才发；ListView 自己估行高时改 content-y 不发，用的地方靠它分清是不是人滚的
+    callback scrolled();
+    min-height: Theme.row-height-small;
+    accessible-role: list;
+    fl := Flickable {
+        mouse-drag-pan-enabled: false;
+        flicked => { root.scrolled(); }
+        width: root.width;
+        height: root.height;
+        @children
+    }
+    // 滚动条：只在放不下时有。画出来的是 unit 宽的一条滑块；接鼠标的是右边 unit*2 宽的一条（槽）。
+    // 按住滑块拖，列表跟着走；点滑块上面、下面的空槽，往那边翻一屏。都停在两头，不越界。
+    if fl.content-height > fl.height: Rectangle {
+        property <length> range: fl.content-height - fl.height;
+        property <length> thumb-h: max(Theme.unit * 6, root.height * root.height / fl.content-height);
+        // 滑块能走的路，至少 1px，免得除以 0
+        property <length> track: max(1px, root.height - self.thumb-h);
+        property <length> thumb-y: self.track * (-fl.content-y / self.range);
+        property <bool> dragging;
+        property <length> start-cy;
+        x: root.width - self.width;
+        width: Theme.unit * 2;
+        Rectangle {
+            x: parent.width - self.width;
+            y: parent.thumb-y;
+            width: Theme.unit;
+            height: parent.thumb-h;
+            border-radius: Theme.unit / 2;
+            background: Theme.border-strong;
+        }
+        TouchArea {
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                    if self.mouse-y >= parent.thumb-y && self.mouse-y < parent.thumb-y + parent.thumb-h {
+                        parent.dragging = true;
+                        parent.start-cy = fl.content-y;
+                    } else {
+                        fl.content-y = max(-parent.range, min(0px,
+                            fl.content-y + (self.mouse-y < parent.thumb-y ? fl.height : -fl.height)));
+                        root.scrolled();
+                    }
+                }
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                    parent.dragging = false;
+                }
+            }
+            moved => {
+                if parent.dragging {
+                    fl.content-y = max(-parent.range, min(0px,
+                        parent.start-cy - (self.mouse-y - self.pressed-y) * parent.range / parent.track));
+                    root.scrolled();
+                }
+            }
+        }
+    }
+}
+
+// 两层的行：状态记号 + 标题（和版本）+ 说明，右边「多久」和动静条，最右一个开关或按钮。
+export enum RowState { normal, hover, selected }
+
+// 行身子：底色、记号、字。末尾的控件由外面两种行各自放。
+component RowBody {
+    in property <RowState> state;
+    in property <bool> has-mark;
+    in property <Status> status;
+    in property <string> since;
+    in property <string> title;
+    in property <string> version;
+    in property <string> sub;
+    // 第二行里带颜色、加粗的那一段（插件管理的「等你启用」「出错」）：颜色跟着状态记号走
+    in property <string> sub-hl;
+    in property <bool> sub-hl-end;
+    in property <[int]> bars;
+    // 最右边那个控件有多宽：按钮比开关宽，标题、「多久」都要给它让地方
+    in property <length> control-w: Theme.unit * 10;
+    // 没有「多久」时画不画短横（正在用的主题那一行右边什么都不画）
+    in property <bool> dash: true;
+    property <bool> sel: state == RowState.selected;
+    property <length> pad: Theme.unit * 2;
+    property <length> col4: control-w;
+    property <length> right: root.width - pad - col4 - Theme.unit * 2;
+    Rectangle {
+        border-radius: Theme.radius-ctl;
+        background: sel ? Theme.ink : state == RowState.hover ? Theme.well : transparent;
+    }
+    if has-mark: StatusIcon { status: root.status; on-ink: sel; x: pad; y: pad + Theme.unit / 2; }
+    HorizontalLayout {
+        x: pad + Theme.unit * 6;
+        y: pad;
+        width: right - self.x - (bars.length > 0 ? Theme.unit * 22 : 0);
+        height: Theme.line-size;
+        spacing: Theme.unit;
+        alignment: start;
+        Label { text: root.title; color: sel ? Theme.on-ink : Theme.text; horizontal-stretch: 0; }
+        if root.version != "": Label {
+            text: root.version;
+            kind: LabelKind.mono-small;
+            height: Theme.line-size;
+            color: sel ? Theme.on-ink-2 : Theme.text-3;
+        }
+    }
+    if bars.length > 0: ActivityStrip {
+        bars: root.bars;
+        on-ink: sel;
+        x: right - self.width;
+        y: pad + Theme.unit;
+    }
+    // 第二行给「多久」留它实际的宽，再加一个间距；没有「多久」也没有短横就不留
+    property <bool> show-dash: root.since == "" && root.has-mark && root.dash && root.control-w <= Theme.unit * 10;
+    property <length> since-w: root.since != "" ? since-label.width + Theme.unit * 2
+        : show-dash ? Theme.unit * 4 : 0px;
+    if root.sub-hl == "": Label {
+        x: pad + Theme.unit * 6;
+        y: pad + Theme.line-size;
+        width: right - self.x - since-w;
+        text: root.sub;
+        kind: LabelKind.small;
+        // 截断了就在说明里写一声：读屏的人、检查都看得出来
+        accessible-description: self.preferred-width > self.width + 0.5px ? "截断了" : "";
+        color: sel ? Theme.on-ink-2 : Theme.text-3;
+    }
+    if root.sub-hl != "": HorizontalLayout {
+        x: pad + Theme.unit * 6;
+        y: pad + Theme.line-size;
+        width: right - self.x - since-w;
+        height: Theme.line-small;
+        alignment: start;
+        if !root.sub-hl-end: Label {
+            text: root.sub-hl + (root.sub != "" ? " · " : "");
+            kind: LabelKind.small;
+            bold: true;
+            horizontal-stretch: 0;
+            // 放不下时截原因，不截带颜色的这几个字
+            min-width: self.preferred-width;
+            color: root.status == Status.ask ? (sel ? Theme.call-on-ink : Theme.call) : (sel ? Theme.alert-on-ink : Theme.alert);
+        }
+        Label {
+            text: root.sub;
+            kind: LabelKind.small;
+            horizontal-stretch: 1;
+            accessible-description: self.preferred-width > self.width + 0.5px ? "截断了" : "";
+            color: sel ? Theme.on-ink-2 : Theme.text-3;
+        }
+        if root.sub-hl-end: Label {
+            text: (root.sub != "" ? " · " : "") + root.sub-hl;
+            kind: LabelKind.small;
+            bold: true;
+            horizontal-stretch: 0;
+            // 放不下时截原因，不截带颜色的这几个字
+            min-width: self.preferred-width;
+            color: root.status == Status.ask ? (sel ? Theme.call-on-ink : Theme.call) : (sel ? Theme.alert-on-ink : Theme.alert);
+        }
+    }
+    // 「多久」：空的画短横（和 StatusMark 一样）
+    since-label := Label {
+        visible: root.since != "";
+        x: right - self.width;
+        y: pad + Theme.line-size;
+        // 最宽 unit*22，再长的截断（「4分钟没动静」这类）
+        width: min(self.preferred-width, Theme.unit * 22);
+        horizontal-alignment: TextHorizontalAlignment.right;
+        text: root.since;
+        kind: LabelKind.mono-small;
+        color: sel ? Theme.on-ink-2 : Theme.text-3;
+    }
+    if show-dash: Rectangle {
+        x: right - self.width;
+        y: pad + Theme.line-size + (Theme.line-small - self.height) / 2;
+        width: Theme.unit * 2;
+        height: Theme.line-width;
+        background: sel ? Theme.on-ink-2 : Theme.text-3;
+    }
+}
+
+export component ListRowLook {
+    in property <RowState> state;
+    in property <bool> focused;
+    in property <bool> has-mark: true;
+    in property <Status> status;
+    in property <string> since;
+    in property <string> title;
+    in property <string> version;
+    in property <string> sub;
+    in property <[int]> bars;
+    in property <bool> has-switch;
+    in property <bool> switch-on;
+    in property <string> button;
+    height: Theme.row-height;
+    RowBody {
+        width: root.width;
+        height: root.height;
+        state: root.state; has-mark: root.has-mark; status: root.status; since: root.since;
+        title: root.title; version: root.version; sub: root.sub; bars: root.bars;
+    }
+    if root.focused: Rectangle {
+        border-width: Theme.edge-width;
+        border-color: Theme.ink;
+        border-radius: Theme.radius-ctl;
+    }
+    if root.has-switch: SwitchLook {
+        on: root.switch-on;
+        on-ink: root.state == RowState.selected;
+        x: root.width - Theme.unit * 2 - self.width;
+        y: (root.height - self.height) / 2;
+    }
+    if root.button != "": ButtonLook {
+        text: root.button;
+        on-ink: root.state == RowState.selected;
+        x: root.width - Theme.unit * 2 - self.width;
+        y: (root.height - self.height) / 2;
+    }
+}
+
+// 真的行：移上由鼠标决定；选中是列表的数据，由调用方给。点一下发 clicked。
+export component ListRow {
+    in property <bool> selected;
+    in property <bool> has-mark: true;
+    in property <Status> status;
+    in property <string> since;
+    in property <string> title;
+    in property <string> version;
+    in property <string> sub;
+    in property <[int]> bars;
+    in property <bool> has-switch;
+    in-out property <bool> switch-on;
+    // 开关能不能点（插件管理自己那一行不能停用自己）
+    in property <bool> switch-enabled: true;
+    in property <string> button;
+    in property <string> sub-hl;
+    in property <bool> sub-hl-end;
+    // 没有「多久」时画不画短横
+    in property <bool> dash: true;
+    callback clicked;
+    callback switch-toggled(bool);
+    callback button-clicked;
+    height: Theme.row-height;
+    accessible-role: list-item;
+    accessible-label: root.title;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        ta := TouchArea { clicked => { root.clicked(); } }
+    }
+    RowBody {
+        width: root.width;
+        height: root.height;
+        state: root.selected ? RowState.selected : ta.has-hover ? RowState.hover : RowState.normal;
+        has-mark: root.has-mark; status: root.status; since: root.since;
+        title: root.title; version: root.version; sub: root.sub; bars: root.bars;
+        sub-hl: root.sub-hl; sub-hl-end: root.sub-hl-end; dash: root.dash;
+        control-w: root.button != "" ? measure.width : Theme.unit * 10;
+    }
+    // 量按钮有多宽，不画
+    measure := ButtonLook { text: root.button; visible: false; opacity: 0; }
+    if fs.has-focus: Rectangle {
+        border-width: Theme.edge-width;
+        border-color: Theme.ink;
+        border-radius: Theme.radius-ctl;
+    }
+    if root.has-switch: Switch {
+        on <=> root.switch-on;
+        enabled: root.switch-enabled;
+        on-ink: root.selected;
+        x: root.width - Theme.unit * 2 - self.width;
+        y: (root.height - self.height) / 2;
+        toggled(v) => { root.switch-toggled(v); }
+    }
+    if root.button != "": Button {
+        text: root.button;
+        on-ink: root.selected;
+        x: root.width - Theme.unit * 2 - self.width;
+        y: (root.height - self.height) / 2;
+        clicked => { root.button-clicked(); }
+    }
+}
+
+// ---------------- 卡片 ----------------
+// 抬起来的一层：带颜色的头，下面一条 edge-width 的硬边。头只圆上面两个角，身子只圆下面两个角，
+// 各画各的，不靠裁剪（软件渲染器的裁剪不带圆角）。内容放在 @children。
+export component Card {
+    in property <Tone> tone: Tone.call;
+    in property <string> title;
+    in property <string> since;
+    in property <bool> since-mono: true;
+    property <bool> bad: tone == Tone.alert;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    // 硬边
+    Rectangle { y: Theme.edge-width; background: Theme.edge; border-radius: Theme.radius-card; }
+    // 头：只圆上面两个角
+    Rectangle {
+        y: 0;
+        height: Theme.unit * 7;
+        background: bad ? Theme.alert : Theme.call;
+        border-top-left-radius: Theme.radius-card;
+        border-top-right-radius: Theme.radius-card;
+        border-bottom-left-radius: 0;
+        border-bottom-right-radius: 0;
+    }
+    // 身子：带颜色的边，只圆下面两个角，没有上边
+    Rectangle {
+        y: Theme.unit * 7;
+        height: root.height - Theme.unit * 7;
+        background: bad ? Theme.alert : Theme.call;
+        border-top-left-radius: 0;
+        border-top-right-radius: 0;
+        border-bottom-left-radius: Theme.radius-card;
+        border-bottom-right-radius: Theme.radius-card;
+        Rectangle {
+            x: Theme.line-width;
+            y: 0;
+            width: parent.width - Theme.line-width * 2;
+            height: parent.height - Theme.line-width;
+            background: Theme.card;
+            border-top-left-radius: 0;
+            border-top-right-radius: 0;
+            border-bottom-left-radius: Theme.radius-card - Theme.line-width;
+            border-bottom-right-radius: Theme.radius-card - Theme.line-width;
+        }
+    }
+    HorizontalLayout {
+        y: 0;
+        height: Theme.unit * 7;
+        padding-left: Theme.unit * 3;
+        padding-right: Theme.unit * 3;
+        spacing: Theme.unit;
+        Icon {
+            y: (parent.height - self.height) / 2;
+            name: bad ? IconName.error : IconName.ask;
+            color: bad ? Theme.on-alert : Theme.on-call;
+        }
+        Label {
+            text: root.title;
+            kind: LabelKind.small;
+            bold: true;
+            horizontal-stretch: 0;
+            y: (parent.height - self.height) / 2;
+            color: bad ? Theme.on-alert : Theme.on-call;
+        }
+        Label {
+            text: root.since;
+            kind: root.since-mono ? LabelKind.mono-small : LabelKind.small;
+            horizontal-alignment: right;
+            horizontal-stretch: 1;
+            y: (parent.height - self.height) / 2;
+            color: bad ? Theme.on-alert : Theme.on-call;
+        }
+    }
+    // 内容交给布局排
+    VerticalLayout {
+        padding: Theme.unit * 3 + Theme.line-width;
+        padding-top: Theme.unit * 10;
+        alignment: start;
+        @children
+    }
+}
+
+// ---------------- 通知条 ----------------
+// 抬起来的小卡片，没有带颜色的头。平常（info、warn）不用彩色；出了问题（error）边和来源名是朱红。
+// 只是样子：什么时候出现、怎么消失归工序 4。
+export component Notice {
+    in property <bool> alert;
+    in property <string> from;
+    in property <string> text;
+    callback close;
+    height: body.height + Theme.unit * 10 + Theme.line-width * 2;
+    accessible-role: groupbox;
+    accessible-label: root.from;
+    Rectangle { y: Theme.edge-width; background: Theme.edge; border-radius: Theme.radius-card; }
+    Rectangle {
+        background: Theme.card;
+        border-width: Theme.line-width;
+        border-color: root.alert ? Theme.alert : Theme.border;
+        border-radius: Theme.radius-card;
+    }
+    Icon {
+        x: Theme.unit * 3 + Theme.line-width;
+        y: Theme.unit * 3 + Theme.line-width;
+        name: root.alert ? IconName.error : IconName.info;
+        color: root.alert ? Theme.alert : Theme.text-2;
+    }
+    Label {
+        x: Theme.unit * 9 + Theme.line-width;
+        y: Theme.unit * 2 + Theme.line-width;
+        width: root.width - self.x - Theme.unit * 10;
+        height: Theme.line-strong;
+        text: root.from;
+        kind: LabelKind.small;
+        bold: true;
+        color: root.alert ? Theme.alert : Theme.text;
+    }
+    close-area := TouchArea {
+        x: root.width - Theme.unit * 8 - Theme.line-width;
+        y: Theme.unit * 2 + Theme.line-width;
+        width: Theme.unit * 6;
+        height: Theme.unit * 6;
+        accessible-role: button;
+        accessible-label: "关";
+        accessible-action-default => { root.close(); }
+        clicked => { root.close(); }
+        Rectangle {
+            border-radius: Theme.radius-ctl;
+            background: close-area.has-hover ? Theme.well : transparent;
+        }
+        Icon { x: Theme.unit; y: Theme.unit; name: IconName.close; color: Theme.text-3; }
+    }
+    body := Label {
+        x: Theme.unit * 9 + Theme.line-width;
+        y: Theme.unit * 8 + Theme.line-width;
+        width: root.width - Theme.unit * 19 - Theme.line-width * 2;
+        // 最多 4 行，放不下的截断（E5）
+        height: min(self.preferred-height, self.line * 4);
+        overflow: elide;
+        text: root.text;
+        multiline: true;
+        color: Theme.text-2;
+    }
+}
+
+// ---------------- 日志 ----------------
+// 等宽 12，只读，底色比周围亮一层。新的一行加进来时自己跟到底；人往上滚过就不跟，滚回底下又跟。
+// 等宽字里的汉字不是两格宽，有汉字的行后面对不齐，所以时间放在最前面。
+export struct LogLine { time: string, text: string }
+
+export component LogView {
+    in property <[LogLine]> lines;
+    // 第一行是第几行（从 0 数）。只留最后几百行的日志，新行进来时最旧的掉出去，这个数跟着加：
+    // 人往上翻着看时，看的还是原来那几行。
+    in property <int> first;
+    property <length> pad: Theme.unit * 2;
+    property <length> content-h: Theme.line-size * lines.length + pad * 2;
+    property <length> max-scroll: max(0px, content-h - root.height);
+    // 跟着的时候永远停在底下；人往上滚过就记下看到的是第几行（按 first 换算，不随掉出去的行动），之后追加也不动。
+    // 先试过 Flickable 加 changed 回调，离屏测试里追加后没有跟到底（原因没查清），改成自己算位置。
+    property <bool> follow: true;
+    // 离第 0 行（不是 lines[0]）的顶有多远
+    property <length> top-abs;
+    property <length> top: max(0px, top-abs - first * Theme.line-size);
+    property <length> content-y: follow ? -max-scroll : -min(top, max-scroll);
+    accessible-role: list;
+    Rectangle { background: Theme.sheet-focus; border-radius: Theme.radius-ctl; }
+    // 每行的位置是算出来的，不用排版：排版要先量完全部几百行的字，一次要几十毫秒。
+    // 看不见的行不画，也就不量。
+    Rectangle {
+        clip: true;
+        for l[i] in root.lines: Rectangle {
+            property <length> row-y: root.content-y + root.pad + i * Theme.line-size;
+            x: root.pad;
+            y: row-y;
+            width: max(0px, root.width - root.pad * 2);
+            height: Theme.line-size;
+            visible: row-y + Theme.line-size > 0 && row-y < root.height;
+            // 一行很长时，钟点不让出位置，只截后面的字
+            t := Label { x: 0; y: 0; height: Theme.line-size; width: self.preferred-width; text: l.time; kind: LabelKind.mono-small; color: Theme.text-3; }
+            Label {
+                x: t.width + Theme.unit * 2;
+                y: 0;
+                height: Theme.line-size;
+                width: max(0px, parent.width - self.x);
+                text: l.text;
+                kind: LabelKind.mono-small;
+                color: i == root.lines.length - 1 ? Theme.text : Theme.text-2;
+            }
+        }
+    }
+    TouchArea {
+        scroll-event(e) => {
+            if e.delta-y == 0 {
+                return reject;
+            }
+            root.top-abs = -max(-root.max-scroll, min(0px, root.content-y + e.delta-y)) + root.first * Theme.line-size;
+            root.follow = root.top-abs - root.first * Theme.line-size >= root.max-scroll;
+            accept
+        }
+    }
+}

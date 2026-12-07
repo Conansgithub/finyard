@@ -1,0 +1,63 @@
+// asker：点按钮发各种确认框、通知条；回答写回成属性（任务 13）
+import { Theme, Label, LabelKind, TextField, Button } from "@finyard";
+export global Bridge {
+    // 插件收到的主题是不是深色（换主题的检查用）
+    in property <bool> dark;
+    in property <string> title;
+    in property <string> echo;
+    in property <string> got;
+    in property <string> corner;
+    // 最近一个确认框的 req、最近一次回答（"<req> a=<第几个>"、"<req> busy"、"<req> view_closed"）
+    in property <int> asked;
+    in property <string> last;
+    callback edited(string);
+    callback clicked();
+    callback corner-clicked();
+    callback ask(string);
+    callback note(string);
+}
+export component Main inherits FocusScope {
+    // 主程序还焦点时调 Main 的 focus()：交给输入框
+    changed has-focus => {
+        if self.has-focus {
+            tf.take-focus();
+        }
+    }
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        alignment: start;
+        Label { text: Bridge.title; kind: LabelKind.strong; }
+        tf := TextField {
+            placeholder: "打几个字";
+            edited(s) => { Bridge.edited(s); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.unit * 2;
+            Button { text: "点我"; clicked => { Bridge.clicked(); } }
+            Button { text: "问一下"; clicked => { Bridge.ask("plain"); } }
+            Button { text: "危险"; clicked => { Bridge.ask("danger"); } }
+            Button { text: "无取消"; clicked => { Bridge.ask("nocancel"); } }
+            Button { text: "连问两个"; clicked => { Bridge.ask("two"); } }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.unit * 2;
+            Button { text: "info"; clicked => { Bridge.note("info"); } }
+            Button { text: "warn"; clicked => { Bridge.note("warn"); } }
+            Button { text: "error"; clicked => { Bridge.note("error"); } }
+            Button { text: "error4"; clicked => { Bridge.note("error4"); } }
+            Button { text: "info6"; clicked => { Bridge.note("info6"); } }
+        }
+        Label { text: Bridge.got; }
+        Label { text: Bridge.last; }
+    }
+    // 贴着右下角：通知条盖着它时点得到点不到（检查「通知条不挡」用）
+    Button {
+        x: parent.width - self.width - Theme.unit * 3;
+        y: parent.height - self.height - Theme.unit * 3;
+        text: "角落";
+        clicked => { Bridge.corner-clicked(); }
+    }
+}

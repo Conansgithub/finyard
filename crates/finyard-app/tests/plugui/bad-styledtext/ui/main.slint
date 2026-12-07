@@ -1,0 +1,7 @@
+// 要报：不能用 StyledText
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "用了带下划线、删除线的文字"; }
+    StyledText { text: @markdown("<u>下划线</u>"); }
+}

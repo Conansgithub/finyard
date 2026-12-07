@@ -1,0 +1,64 @@
+// form：输入框、按钮、1000 行列表，加上各种类型的属性（C4 的类型核对）
+import { Theme, Label, LabelKind, TextField, ListView, Button } from "@finyard";
+export struct Pair {
+    a: int,
+    b: string,
+}
+export struct Item {
+    i: int,
+    t: string,
+}
+export global Bridge {
+    // 插件收到的主题是不是深色（换主题的检查用）
+    in property <bool> dark;
+    in property <string> title;
+    in property <int> count;
+    in property <float> ratio;
+    in property <bool> flag;
+    in property <color> tint;
+    in property <Pair> pair;
+    in property <[int]> nums;
+    in property <[Item]> rows;
+    in property <string> echo;
+    in property <string> got;
+    in property <string> stale;
+    in property <string> flood;
+    in property <string> big;
+    in property <string> spare;
+    in property <string> ok;
+    callback edited(string);
+    callback clicked();
+    callback types();
+    callback lists();
+    callback append();
+    callback burst();
+}
+component Row {
+    in property <int> index;
+    in property <Item> item;
+    height: Theme.row-height-small;
+    accessible-role: list-item;
+    accessible-label: "行";
+    accessible-value: root.index;
+    Label { x: Theme.unit * 2; text: "第 " + (root.index + 1) + " 行 " + root.item.t; }
+}
+export component Main inherits FocusScope {
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        Label { text: Bridge.title; kind: LabelKind.strong; }
+        TextField {
+            placeholder: "打几个字";
+            edited(s) => { Bridge.edited(s); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.unit * 2;
+            Button { text: "点我"; clicked => { Bridge.clicked(); } }
+            Label { text: Bridge.got; }
+        }
+        ListView {
+            for r[i] in Bridge.rows: Row { index: i; item: r; }
+        }
+    }
+}

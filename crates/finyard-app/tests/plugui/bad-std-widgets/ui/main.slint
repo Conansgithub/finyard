@@ -1,0 +1,4 @@
+// 要报：不准导入 Slint 自带的库
+import { Button } from "std-widgets.slint";
+export global Bridge { }
+export component Main inherits FocusScope { Button { text: "x"; } }

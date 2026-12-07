@@ -1,0 +1,6 @@
+// 要报：不准用 @image-url
+import { Theme } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Image { source: @image-url("a.png"); }
+}

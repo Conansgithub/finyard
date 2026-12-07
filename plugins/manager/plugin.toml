@@ -1,0 +1,16 @@
+id = "finyard.manager"
+name = "插件管理"
+version = "0.1.0"
+description = "列出全部插件，启用、停用、重启，换主题"
+author = "finyard"
+protocol = 1
+uses = ["host.plugins"]
+
+[process]
+exec = "bin/manager"
+
+[ui]
+file = "ui/main.slint"
+# 1200×800 的窗口左右、上下对半切（分区 588×388）都要排得下
+min_width = 480
+min_height = 380

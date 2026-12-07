@@ -1,0 +1,36 @@
+[package]
+name = "finyard-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "finyard"
+path = "src/main.rs"
+
+[dependencies]
+finyard-core = { path = "../finyard-core" }
+serde_json.workspace = true
+slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "unstable-winit-030"] }
+# 用于插件界面静态规则检查（ui-check）与运行时语法校验
+i-slint-compiler = { version = "=1.18.1", default-features = false }
+# 运行时动态编译并嵌入插件界面文件（`internal` 特性提供 ComponentContainer 所需的 `create_embedded`）
+slint-interpreter = { version = "=1.18.1", default-features = false, features = ["internal", "std", "compat-1-2"] }
+# 用于获取解释器编译器配置以禁用实验特性（已在依赖树中）
+i-slint-core = { version = "=1.18.1", default-features = false }
+
+# 仅用于离屏 UI 测试：元素查找、PNG 读写与 SVG 图标比对
+[dev-dependencies]
+i-slint-backend-testing = "=1.18.1"
+png = "0.18"
+resvg = { version = "=0.48.1", default-features = false }
+
+# macOS 原生文件夹选择框（NSOpenPanel），复用 winit 已引入的 objc2 依赖
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.3"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSApplication", "NSResponder", "NSWindow", "NSPanel", "NSSavePanel", "NSOpenPanel"] }

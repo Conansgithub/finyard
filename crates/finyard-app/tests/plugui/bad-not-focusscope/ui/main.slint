@@ -1,0 +1,6 @@
+// 要报：Main 要直接继承 FocusScope
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits Rectangle {
+    Label { text: "根不是 FocusScope"; }
+}

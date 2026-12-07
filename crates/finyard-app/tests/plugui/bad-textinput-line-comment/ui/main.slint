@@ -1,0 +1,8 @@
+// 要报：不能直接用 TextInput，请用元件库的 TextField
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "名字后面跟一段行注释，换行再写大括号"; }
+    TextInput // 绕过
+    { }
+}

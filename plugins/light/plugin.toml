@@ -1,0 +1,8 @@
+id = "finyard.light"
+name = "浅色"
+version = "0.1.0"
+description = "随程序带的浅色主题"
+author = "finyard"
+
+[theme]
+file = "theme.toml"

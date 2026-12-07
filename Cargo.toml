@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/finyard-plugin",
+    "crates/finyard-core",
+    "crates/finyard-app",
+    "crates/finyard-plugins",
+    "crates/finyard-claude",
+    "crates/finyard-chat",
+    "tools/finyard-probe",
+]
+# 排除仓库内补丁版第三方代码，避免纳入工作区测试与 clippy
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Conansgithub/finyard"
+description = "A lightweight, process-isolated desktop plugin host written in Rust — core provides capabilities, plugins compose workflows (starting with multi-agent coding)."
+readme = "README.md"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+toml = "0.8"
+
+[profile.release]
+# 任意线程 panic 时立即中止主程序，由看门进程（finyard-watcher）回收全部已登记插件进程
+panic = "abort"
+
+# 使用补丁版 Slint 1.18.1 软件渲染器修复超大矩形/渐变/长文本光标溢出 panic，详见 third_party/README.md
+[patch.crates-io]
+i-slint-renderer-software = { path = "third_party/i-slint-renderer-software" }

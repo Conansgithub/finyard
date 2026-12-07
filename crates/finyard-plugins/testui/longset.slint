@@ -1,0 +1,33 @@
+// longset：调用方经属性设输入框的字（任务 15 补一轮的追加：字太长不收）。点「塞很多字」插件把 1 万个汉字设给 preset，
+// 界面把它设给输入框的 text；打「错」字插件设 err（调用方自己的错）；打招呼同示例插件
+import { Theme, Label, TextField, Button } from "@finyard";
+export global Bridge {
+    in property <string> preset;
+    in property <string> err;
+    in property <string> greeting;
+    callback typed(string);
+    callback greet(string);
+    callback flood();
+}
+export component Main inherits FocusScope {
+    property <string> preset: Bridge.preset;
+    changed preset => { f.text = self.preset; }
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        alignment: start;
+        f := TextField {
+            placeholder: "打一个名字";
+            error: Bridge.err;
+            edited(s) => { Bridge.typed(s); }
+            accepted(s) => { Bridge.greet(s); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.unit * 2;
+            Button { text: "打个招呼"; clicked => { Bridge.greet(f.text); } }
+            Button { text: "塞很多字"; clicked => { Bridge.flood(); } }
+        }
+        Label { text: Bridge.greeting; }
+    }
+}

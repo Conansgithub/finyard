@@ -1,0 +1,88 @@
+// 示例插件（设计说明 E11）：给人看一个插件能做什么，也给写插件的人当例子抄。
+// 程序在 crates/finyard-plugins/src/bin/example.rs。
+//
+// 界面文件只管「长什么样」。要和插件程序说话，全经过下面的 Bridge：
+// - in property：插件程序设的值（问候、动静条、列表）。
+// - callback：人点了、打了字，主程序把它转给插件程序。
+// 只用元件库（@finyard）的元件；颜色、字号、间距都从 Theme 取，不写死。
+import { Theme, Label, LabelKind, TextField, Button, ListView, ActivityStrip, GroupLabel } from "@finyard";
+
+export global Bridge {
+    // 问候。每个视图各是各的
+    in property <string> greeting;
+    // 动静条：20 格，每格 0 到 3 档。整个插件一条
+    in property <[int]> bars: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // 列表的每一行：「第 N 行 · 4 位十六进制」。序号由界面按位置画
+    in property <[string]> rows;
+    // 点了「打个招呼」，或者在输入框里按了回车。带着输入框里的字
+    callback greet(string);
+    // 输入框里的字变了（动静条要数它）
+    callback typed();
+}
+
+// 问候那一行。放不下就截断（Label 自己会加省略号）。
+// accessible-description 写明截断了没有：读屏的人、自动检查都靠它知道看到的字不完整
+component Greeting inherits Label {
+    kind: LabelKind.read;
+    accessible-description: self.preferred-width > self.width + 0.5px ? "截断了" : "";
+}
+
+// 列表的一行：序号（等宽、淡色），后面是插件给的字。
+component Row {
+    in property <int> n;
+    in property <string> text;
+    height: Theme.row-height-small;
+    accessible-role: list-item;
+    accessible-value: root.n;
+    Label { x: Theme.unit * 2; width: Theme.unit * 10; text: root.n; kind: LabelKind.mono-small; color: Theme.text-3; }
+    Label { x: Theme.unit * 14; width: root.width - self.x - Theme.unit * 2; text: root.text; }
+}
+
+export component Main inherits FocusScope {
+    // 列表上面那几样占的高；剩下的给列表。列表放不下 3 行就不画列表和它的组名
+    property <length> pad: Theme.unit * 3;
+    property <length> gap: Theme.unit * 2;
+    property <length> above: pad + Theme.line-small + Theme.unit + Theme.field-height + gap + Theme.line-read + gap
+        + Theme.unit * 6 + gap + Theme.row-height-small + gap;
+    property <length> list-h: root.height - above - pad;
+    property <bool> show-list: list-h >= Theme.row-height-small * 3;
+
+    VerticalLayout {
+        padding: pad;
+        spacing: gap;
+        alignment: start;
+        VerticalLayout {
+            spacing: Theme.unit;
+            Label { text: "名字"; kind: LabelKind.small; color: Theme.text-3; }
+            HorizontalLayout {
+                spacing: gap;
+                field := TextField {
+                    horizontal-stretch: 1;
+                    placeholder: "打一个名字";
+                    edited => { Bridge.typed(); }
+                    // 回车等于点按钮
+                    accepted(s) => { Bridge.greet(s); }
+                }
+                Button {
+                    horizontal-stretch: 0;
+                    y: (Theme.field-height - self.height) / 2;
+                    text: "打个招呼";
+                    clicked => { Bridge.greet(field.text); }
+                }
+            }
+        }
+        // 没打过招呼时字是空的，这一行照样占着位置，下面的东西不跳
+        Greeting { text: Bridge.greeting; }
+        HorizontalLayout {
+            spacing: gap;
+            alignment: start;
+            Label { y: (parent.height - self.height) / 2; text: "动静"; kind: LabelKind.small; color: Theme.text-3; }
+            ActivityStrip { bars: Bridge.bars; big: true; }
+        }
+        if show-list: GroupLabel { text: "列表"; count: Bridge.rows.length + " 行"; pad: 0; }
+        if show-list: ListView {
+            height: list-h;
+            for t[i] in Bridge.rows: Row { n: i + 1; text: t; }
+        }
+    }
+}

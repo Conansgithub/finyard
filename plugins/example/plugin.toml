@@ -1,0 +1,15 @@
+id = "finyard.example"
+name = "示例插件"
+version = "0.1.0"
+description = "给人看一个插件能做什么：输入、按钮、通知条、长列表、动静条。代码在 crates/finyard-plugins/src/bin/example.rs，写插件可以照着抄"
+author = "finyard"
+protocol = 1
+
+[process]
+exec = "bin/example"
+
+[ui]
+file = "ui/main.slint"
+# 1200×800 的窗口切成四块也要排得下（E11）
+min_width = 320
+min_height = 240

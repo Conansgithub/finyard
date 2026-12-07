@@ -1,0 +1,7 @@
+// 要报：不能直接用 TextInput，请用元件库的 TextField
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "直接写了原生的输入框"; }
+    TextInput { }
+}

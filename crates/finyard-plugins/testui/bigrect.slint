@@ -1,0 +1,57 @@
+// bigrect：很大的直角矩形（任务 19）。插件是 ticker，测试自己设 mode 选画哪一种。
+// 1 高 40000 带底色；2 高 40000 带边线；3 宽 40000，一个带底色、一个带边线；4 能滚动的区域里放 40000 高的内容；
+// 5 高 40000、0 度线性渐变（任务 23，R3-2）；6 同样高，上边在 -39000，三个色标（任务 25，S5）。
+import { Theme, Label } from "@finyard";
+export global Bridge {
+    in property <bool> dark;
+    in property <int> seq;
+    in property <int> mode;
+}
+export component Main inherits FocusScope {
+    Label { x: 420px; y: 8px; text: "序号 " + Bridge.seq; }
+    if Bridge.mode == 1: Rectangle {
+        x: 8px; y: 8px; width: 400px; height: 40000px;
+        background: #3060c0;
+        accessible-role: image; accessible-label: "大矩形";
+    }
+    if Bridge.mode == 2: Rectangle {
+        x: 8px; y: 8px; width: 400px; height: 40000px;
+        border-width: 4px; border-color: #c03030;
+        accessible-role: image; accessible-label: "大矩形";
+    }
+    if Bridge.mode == 3: Rectangle {
+        x: 8px; y: 40px; width: 40000px; height: 40px;
+        background: #3060c0;
+        accessible-role: image; accessible-label: "大矩形";
+    }
+    if Bridge.mode == 3: Rectangle {
+        x: 8px; y: 100px; width: 40000px; height: 40px;
+        border-width: 4px; border-color: #c03030;
+        accessible-role: image; accessible-label: "带边线";
+    }
+    // 上边在分区外面 20000，看得见的是渐变的中段：裁掉的上下两段加起来超过 16 位整数
+    if Bridge.mode == 5: Rectangle {
+        x: 8px; y: -20000px; width: 400px; height: 40000px;
+        background: @linear-gradient(0deg, #3060c0 0%, #e0a000 100%);
+        accessible-role: image; accessible-label: "大矩形";
+    }
+    // 原文的例子：后一段上面裁掉 39000、下面裁掉 -30000，从左往右加的中间和放不下 16 位
+    if Bridge.mode == 6: Rectangle {
+        x: 8px; y: -39000px; width: 400px; height: 40000px;
+        background: @linear-gradient(0deg, #3060c0 0%, #30a040 75%, #e0a000 100%);
+        accessible-role: image; accessible-label: "大矩形";
+    }
+    if Bridge.mode == 4: Flickable {
+        x: 8px; y: 40px; width: 400px; height: root.height - 48px;
+        viewport-width: 400px; viewport-height: 40000px;
+        accessible-role: list; accessible-label: "滚动区";
+        Rectangle {
+            width: 400px; height: 40000px;
+            background: #3060c0;
+            accessible-role: image; accessible-label: "大矩形";
+            // 中间和底上各一条别的颜色，看滚到的位置画得对不对
+            Rectangle { y: 20000px; height: 40px; background: #30a040; accessible-role: image; accessible-label: "中间"; }
+            Rectangle { y: 39960px; height: 40px; background: #e0a000; accessible-role: image; accessible-label: "底"; }
+        }
+    }
+}

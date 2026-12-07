@@ -1,0 +1,17 @@
+[package]
+name = "finyard-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 内置对话插件（finyard.chat），由 scripts/stage.sh 组装到 plugins/chat/bin/
+# 库部分封装与管道解耦的条目渲染、会话列表与时间格式化逻辑，便于单独单测
+[[bin]]
+name = "finyard-chat"
+path = "src/main.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+libc.workspace = true

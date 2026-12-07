@@ -1,0 +1,39 @@
+// 用了各种元件的界面：放进分区以后，没有事时彩色像素 0 个
+import { Theme, Label, LabelKind, Icon, IconName, StatusMark, Status, Button, ButtonKind, Switch, TextField,
+    ListView, ListRow, GroupLabel, ActivityStrip, LogView, LogLine } from "@finyard";
+import { Footer } from "parts/footer.slint";
+export global Bridge {
+    in property <[LogLine]> log;
+    callback clicked(string);
+}
+export component Main inherits FocusScope {
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        alignment: start;
+        Label { text: "各种元件"; kind: LabelKind.title; }
+        GroupLabel { text: "在跑"; count: "2"; }
+        HorizontalLayout {
+            spacing: Theme.unit * 2;
+            alignment: start;
+            Icon { name: IconName.info; }
+            StatusMark { status: Status.run; since: "3 分钟"; }
+            StatusMark { status: Status.stopped; since: "1 小时"; }
+        }
+        HorizontalLayout {
+            spacing: Theme.unit * 2;
+            alignment: start;
+            Button { text: "普通"; clicked => { Bridge.clicked("普通"); } }
+            Button { text: "主要"; kind: ButtonKind.primary; clicked => { Bridge.clicked("主要"); } }
+            Switch { }
+        }
+        TextField { placeholder: "打几个字"; }
+        ListView {
+            height: Theme.row-height * 2;
+            for i in 3: ListRow { status: Status.stopped; since: "1 小时"; title: "第 " + (i + 1) + " 行"; sub: "说明"; }
+        }
+        ActivityStrip { bars: [0, 1, 2, 3, 1, 0, 2, 1]; }
+        LogView { height: Theme.line-small * 3; lines: Bridge.log; }
+        Footer { }
+    }
+}

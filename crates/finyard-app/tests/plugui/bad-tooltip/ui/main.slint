@@ -1,0 +1,8 @@
+// 要报：不能用 Tooltip
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Rectangle {
+        Tooltip { text: @markdown("<u>下划线</u>"); }
+    }
+}

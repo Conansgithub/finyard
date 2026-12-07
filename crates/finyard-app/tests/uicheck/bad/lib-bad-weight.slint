@@ -1,0 +1,4 @@
+// 要报：字重不对
+// 当作：finyard.slint
+export global Theme { in-out property <length> font-size: 13px; }
+component A inherits Text { font-weight: 700; font-size: Theme.font-size; }

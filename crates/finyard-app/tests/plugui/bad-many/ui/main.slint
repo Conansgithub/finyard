@@ -1,0 +1,13 @@
+// 要报：不准用 @image-url
+// 七处 @image-url：分区里只列前 5 条
+import { Theme } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Image { source: @image-url("1.png"); }
+    Image { source: @image-url("2.png"); }
+    Image { source: @image-url("3.png"); }
+    Image { source: @image-url("4.png"); }
+    Image { source: @image-url("5.png"); }
+    Image { source: @image-url("6.png"); }
+    Image { source: @image-url("7.png"); }
+}

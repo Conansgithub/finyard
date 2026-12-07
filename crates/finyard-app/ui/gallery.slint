@@ -1,0 +1,402 @@
+// 样张：只给检查和需求方看图用，不是产品功能（F1 的 gallery 命令，FINYARD_CONTROL=1 时才能放）。
+// 样张 1 照 crates/finyard-app/tests/golden/3-parts-light.png 摆，同时摆着的各种状态用 …Look 画。
+// 样张 2 放参照图里没有的元件，和几个真的控件（给「控件是真的」那条检查）。
+// 每个要量的元件都带一个 accessible-label（「类:种:状态」），测试按它找位置和宽高。
+// 分区、列的宽高是这两张的排法，不是风格，照参照图写成 unit 的倍数。
+import { Theme, Label, LabelKind, Icon, IconName, Status, Tone, StatusMark, ButtonKind, ControlState, ButtonLook, Button,
+    SwitchLook, Switch, FieldState, TextFieldLook, TextField, ActivityStrip, GroupLabel, ListView, RowState, ListRowLook,
+    ListRow, Card, Notice, LogLine, LogView } from "finyard.slint";
+
+component Cap inherits Label {
+    kind: LabelKind.small;
+    color: Theme.text-3;
+}
+
+// 竖着居中的小字
+component CapC {
+    in property <string> text;
+    Cap { x: 0; y: (parent.height - self.height) / 2; text: root.text; }
+}
+
+component Swatch {
+    in property <color> c;
+    in property <string> name;
+    in property <string> hex;
+    height: Theme.unit * 8;
+    Rectangle {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: Theme.unit * 7;
+        height: Theme.unit * 7;
+        background: root.c;
+        border-radius: Theme.radius-ctl;
+        border-width: Theme.line-width;
+        border-color: Theme.border-strong;
+    }
+    Label { x: Theme.unit * 9; y: 0; text: root.name; kind: LabelKind.small; }
+    Label { x: Theme.unit * 9; y: Theme.unit * 4; text: root.hex; kind: LabelKind.mono-small; color: Theme.text-3; }
+}
+
+component StateRow {
+    in property <Status> status;
+    in property <string> name;
+    in property <string> desc;
+    in property <string> since;
+    height: Theme.unit * 8;
+    StatusMark {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        status: root.status;
+        name: root.name;
+        since: root.since;
+        accessible-label: "状态记号:" + root.name;
+    }
+    Cap { x: Theme.unit * 24; y: (parent.height - self.height) / 2; text: root.desc; }
+}
+
+component TypeRow {
+    in property <string> cap;
+    height: Theme.unit * 6;
+    @children
+    Cap { x: parent.width - self.width; y: parent.height - self.height - Theme.unit; text: root.cap; }
+}
+
+// 输入框一行：左边说明 72 宽，右边框
+component FieldRow {
+    in property <string> cap;
+    in property <FieldState> state;
+    in property <string> text;
+    in property <string> error;
+    height: look.height;
+    Cap { x: 0; y: (Theme.field-height - self.height) / 2; text: root.cap; }
+    look := TextFieldLook {
+        x: Theme.unit * 18;
+        y: 0;
+        width: root.width - self.x;
+        state: root.state;
+        text: root.state == FieldState.empty ? "" : root.text;
+        placeholder: root.text;
+        error: root.error;
+        accessible-role: image; accessible-label: "输入框:" + root.cap;
+    }
+}
+
+export component Gallery1 {
+    // 「颜色」那一块 12 个色块旁边的色号，照色块的先后。由主程序按当前主题给，换主题跟着变。
+    in property <[string]> hexes;
+    HorizontalLayout {
+        padding-left: Theme.unit * 3;
+        padding-right: Theme.unit * 3;
+        padding-top: Theme.unit;
+        padding-bottom: Theme.unit * 3;
+        spacing: Theme.unit * 6;
+        // ---------- 第一列 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            GroupLabel { text: "按钮"; pad: 0; }
+            GridLayout {
+                spacing-vertical: Theme.unit * 2;
+                Row {
+                    Rectangle { width: Theme.unit * 11; }
+                    for s in ["平时", "移上", "按下", "选中", "不能点"]: CapC { text: s; height: Theme.unit * 4; }
+                }
+                for k in [
+                    { n: "普通", k: ButtonKind.normal, t: "重启" },
+                    { n: "主要", k: ButtonKind.primary, t: "发送" },
+                    { n: "回应", k: ButtonKind.call, t: "批准" },
+                    { n: "处理", k: ButtonKind.alert, t: "重启" }]: Row {
+                    CapC { text: k.n; height: Theme.control-height; }
+                    for s in [
+                        { n: "平时", s: ControlState.normal, f: false },
+                        { n: "移上", s: ControlState.hover, f: false },
+                        { n: "按下", s: ControlState.press, f: false },
+                        { n: "选中", s: ControlState.normal, f: true },
+                        { n: "不能点", s: ControlState.disabled, f: false }]: Rectangle {
+                        height: Theme.control-height;
+                        ButtonLook {
+                            x: 0;
+                            text: k.t;
+                            kind: k.k;
+                            state: s.s;
+                            focused: s.f;
+                            accessible-role: image; accessible-label: "按钮:" + k.n + ":" + s.n;
+                        }
+                    }
+                }
+            }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "开关"; pad: 0; }
+            HorizontalLayout {
+                spacing: Theme.unit * 4;
+                alignment: start;
+                height: Theme.unit * 6;
+                SwitchLook { accessible-role: image; accessible-label: "开关:关"; }
+                Cap { text: "关"; y: (parent.height - self.height) / 2; width: self.preferred-width + Theme.unit * 2; }
+                SwitchLook { on: true; accessible-role: image; accessible-label: "开关:开"; }
+                Cap { text: "开"; y: (parent.height - self.height) / 2; width: self.preferred-width + Theme.unit * 2; }
+                SwitchLook { enabled: false; accessible-role: image; accessible-label: "开关:不能用"; }
+                Cap { text: "不能用"; y: (parent.height - self.height) / 2; }
+            }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "输入框"; pad: 0; }
+            VerticalLayout {
+                spacing: Theme.unit * 2;
+                FieldRow { cap: "空的"; state: FieldState.empty; text: "说点什么"; }
+                FieldRow { cap: "正在输入"; state: FieldState.typing; text: "finyard"; }
+                FieldRow { cap: "有字"; state: FieldState.filled; text: "finyard"; }
+                FieldRow { cap: "有错"; state: FieldState.error; text: "fin yard"; error: "名字里不能有空格"; }
+                FieldRow { cap: "不能用"; state: FieldState.disabled; text: "finyard"; }
+            }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "动静条"; pad: 0; }
+            HorizontalLayout {
+                spacing: Theme.unit * 4;
+                alignment: start;
+                height: Theme.line-small;
+                ActivityStrip {
+                    y: (parent.height - self.height) / 2;
+                    bars: [1,2,0,3,1,2,2,1,3,0,2,1,2,3,1,1,2,3,1,2];
+                    accessible-role: image; accessible-label: "动静条:在跑";
+                }
+                Cap { text: "在跑"; y: (parent.height - self.height) / 2; width: self.preferred-width + Theme.unit * 2; }
+                ActivityStrip {
+                    y: (parent.height - self.height) / 2;
+                    bars: [2,1,3,2,3,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+                    accessible-role: image; accessible-label: "动静条:停了";
+                }
+                Cap { text: "停了 40 秒"; y: (parent.height - self.height) / 2; }
+            }
+        }
+        // ---------- 第二列 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            GroupLabel { text: "状态记号（旁边都写多久）"; pad: 0; }
+            StateRow { status: Status.run; name: "在跑"; desc: "按时回应"; since: "1秒前回应"; }
+            StateRow { status: Status.start; name: "启动中"; desc: "还没到位"; since: "0.4秒"; }
+            StateRow { status: Status.stopped; name: "已停"; desc: "你停用的"; since: "10:12"; }
+            StateRow { status: Status.done; name: "做完"; desc: "交回了"; since: "10:31"; }
+            StateRow { status: Status.ask; name: "等你"; desc: "等你批、等你答"; since: "等了40秒"; }
+            StateRow { status: Status.hang; name: "没响应"; desc: "该回的没回"; since: "4分钟没动静"; }
+            StateRow { status: Status.error; name: "出错"; desc: "起不来或老是崩"; since: "10:41"; }
+            StateRow { status: Status.unusable; name: "清单有错"; desc: "不能启用"; since: "刚才"; }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "列表行"; pad: 0; }
+            for st in [
+                { n: "平时", s: RowState.normal },
+                { n: "鼠标移上", s: RowState.hover },
+                { n: "选中", s: RowState.selected }]: VerticalLayout {
+                Cap { text: st.n; }
+                ListRowLook {
+                    status: Status.run;
+                    title: "示例插件";
+                    version: "1.0.0";
+                    sub: "内置 · 2.4 MB";
+                    since: "2秒前回应";
+                    bars: [0,0,0,0,0,1,0,0,0,0,0,0,0,0,2,1,3,0,0,0];
+                    has-switch: true;
+                    switch-on: true;
+                    state: st.s;
+                    accessible-role: image; accessible-label: "列表行:" + st.n;
+                }
+            }
+        }
+        // ---------- 第三列 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            GroupLabel { text: "字"; pad: 0; }
+            TypeRow { cap: "最大的数 40"; height: Theme.line-big; Label { x: 0; text: "3"; kind: LabelKind.big; accessible-label: "字:大数"; } }
+            TypeRow { cap: "大标题 20"; height: Theme.line-title; Label { x: 0; text: "订单导出加日期筛选"; kind: LabelKind.title; accessible-label: "字:标题"; } }
+            TypeRow { cap: "你的话 16 粗"; Label { x: 0; text: "跑一下测试"; kind: LabelKind.strong; accessible-label: "字:你的话"; } }
+            TypeRow { cap: "正文 14"; Label { x: 0; text: "测试跑完了，42 条全过。"; kind: LabelKind.read; accessible-label: "字:正文"; } }
+            TypeRow { cap: "界面上的字 13"; height: Theme.line-size; Label { x: 0; text: "启用、停用、重启"; accessible-label: "字:界面"; } }
+            TypeRow { cap: "等宽 13 和 12"; height: Theme.line-size; Label { x: 0; text: "cargo test -p orders"; kind: LabelKind.mono; accessible-label: "字:等宽"; } }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "颜色"; pad: 0; }
+            GridLayout {
+                spacing-horizontal: Theme.unit * 2;
+                spacing-vertical: Theme.unit * 2;
+                Row { Swatch { c: Theme.desk; name: "桌面"; hex: root.hexes[0]; } Swatch { c: Theme.sheet; name: "纸"; hex: root.hexes[1]; } Swatch { c: Theme.sheet-focus; name: "亮纸"; hex: root.hexes[2]; } }
+                Row { Swatch { c: Theme.well; name: "槽"; hex: root.hexes[3]; } Swatch { c: Theme.card; name: "卡片"; hex: root.hexes[4]; } Swatch { c: Theme.border; name: "线"; hex: root.hexes[5]; } }
+                Row { Swatch { c: Theme.text; name: "字"; hex: root.hexes[6]; } Swatch { c: Theme.text-2; name: "次要的字"; hex: root.hexes[7]; } Swatch { c: Theme.text-3; name: "弱的字"; hex: root.hexes[8]; } }
+                Row { Swatch { c: Theme.ink; name: "墨块"; hex: root.hexes[9]; } Swatch { c: Theme.call; name: "轮到你了"; hex: root.hexes[10]; } Swatch { c: Theme.alert; name: "出事了"; hex: root.hexes[11]; } }
+            }
+            Rectangle { height: Theme.unit * 2; }
+            GroupLabel { text: "间距 4、8、12、16、24，圆角 6、8、12"; pad: 0; }
+            HorizontalLayout {
+                spacing: Theme.unit * 3;
+                alignment: start;
+                height: Theme.unit * 8;
+                for w in [1, 2, 3, 4, 6]: Rectangle {
+                    width: Theme.unit * w;
+                    height: Theme.unit * 6;
+                    y: Theme.unit * 2;
+                    background: Theme.text-3;
+                }
+                for i in 3: Rectangle {
+                    width: Theme.unit * 8;
+                    height: Theme.unit * 8;
+                    background: Theme.well;
+                    border-width: Theme.line-width;
+                    border-color: Theme.border-strong;
+                    border-radius: i == 0 ? Theme.radius-ctl : i == 1 ? Theme.radius-card : Theme.radius-sheet;
+                }
+            }
+        }
+    }
+}
+
+// 列表里的一行（一层）
+component SmallRow {
+    in property <string> list;
+    in property <int> index;
+    height: Theme.row-height-small;
+    accessible-role: list-item;
+    accessible-label: root.list + ":行";
+    accessible-value: root.index;
+    Label { x: Theme.unit * 2; width: Theme.unit * 9; text: root.index + 1; kind: LabelKind.mono-small; color: Theme.text-3; }
+    Label { x: Theme.unit * 13; text: "第 " + (root.index + 1) + " 行"; }
+}
+
+export component Gallery2 {
+    in property <int> rows-a: 1000;
+    in property <int> rows-b: 1000;
+    in property <[LogLine]> log;
+    in-out property <string> field-text;
+    // 真的控件的回调，交给测试数：名字是哪一个、做了什么
+    callback event(string);
+    HorizontalLayout {
+        padding-left: Theme.unit * 3;
+        padding-right: Theme.unit * 3;
+        padding-top: Theme.unit;
+        padding-bottom: Theme.unit * 3;
+        spacing: Theme.unit * 6;
+        // ---------- 第一列：卡片、通知条 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            spacing: Theme.unit * 2;
+            GroupLabel { text: "卡片"; pad: 0; accessible-role: text; accessible-label: "分组名:平常"; }
+            GroupLabel { text: "等你"; count: "1"; tone: Tone.call; pad: 0; accessible-role: text; accessible-label: "分组名:等你"; }
+            GroupLabel { text: "出了问题"; count: "2"; tone: Tone.alert; pad: 0; accessible-role: text; accessible-label: "分组名:出了问题"; }
+            Card {
+                tone: Tone.call;
+                title: "等你确认";
+                since: "来自 插件管理";
+                since-mono: false;
+                accessible-label: "卡片:等你";
+                Label { text: "启用「天气卡片」？"; kind: LabelKind.strong; }
+                Label { text: "它是一个独立的程序，能读写你电脑上的文件，也能上网。"; multiline: true; color: Theme.text-2; }
+            }
+            Card {
+                tone: Tone.alert;
+                title: "出错";
+                since: "10:41";
+                accessible-label: "卡片:出了问题";
+                Label { text: "1 分钟内意外结束了 3 次，已经停下等你。"; multiline: true; }
+            }
+            GroupLabel { text: "通知条"; pad: 0; }
+            Notice { from: "示例插件"; text: "打过招呼了。这一条 4 秒后自己消失。"; accessible-label: "通知条:平常"; }
+            Notice { alert: true; from: "笔记"; text: "1 分钟内意外结束了 3 次，已经停下等你。"; accessible-label: "通知条:出了问题"; }
+            GroupLabel { text: "日志"; pad: 0; }
+            LogView { height: Theme.unit * 30; lines: root.log; accessible-label: "日志框"; }
+        }
+        // ---------- 第二列：两个各 1000 行的列表 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            spacing: Theme.unit * 2;
+            GroupLabel { text: "列表"; count: root.rows-a + " 行"; pad: 0; }
+            ListView {
+                height: Theme.row-height-small * 8;
+                accessible-label: "列表:左";
+                for i in root.rows-a: SmallRow { list: "左"; index: i; }
+            }
+            GroupLabel { text: "列表"; count: root.rows-b + " 行"; pad: 0; }
+            ListView {
+                height: Theme.row-height-small * 8;
+                accessible-label: "列表:右";
+                for i in root.rows-b: SmallRow { list: "右"; index: i; }
+            }
+            GroupLabel { text: "大的动静条"; pad: 0; }
+            ActivityStrip { big: true; bars: [1,2,0,3,1,2,2,1,3,0,2,1,2,3,1,1,2,3,1,2]; accessible-role: image; accessible-label: "动静条:大"; }
+        }
+        // ---------- 第三列：图标、真的控件 ----------
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            min-width: 0px;
+            spacing: Theme.unit * 2;
+            GroupLabel { text: "图标"; pad: 0; }
+            HorizontalLayout {
+                spacing: Theme.unit * 2;
+                alignment: start;
+                for n[i] in [IconName.split-lr, IconName.split-tb, IconName.plug, IconName.close, IconName.info, IconName.check,
+                    IconName.run, IconName.start, IconName.idle, IconName.ask, IconName.hang, IconName.error, IconName.warn]: Icon {
+                    name: n;
+                    color: Theme.ink;
+                    accessible-label: "图标:" + i;
+                }
+            }
+            GroupLabel { text: "真的控件"; pad: 0; }
+            HorizontalLayout {
+                spacing: Theme.unit * 2;
+                alignment: start;
+                Button { text: "普通"; accessible-label: "真的:普通"; clicked => { root.event("普通"); } }
+                Button { text: "主要"; accessible-label: "真的:主要"; kind: ButtonKind.primary; clicked => { root.event("主要"); } }
+                Button { text: "回应"; accessible-label: "真的:回应"; kind: ButtonKind.call; clicked => { root.event("回应"); } }
+                Button { text: "处理"; accessible-label: "真的:处理"; kind: ButtonKind.alert; clicked => { root.event("处理"); } }
+                Button { text: "不能点"; accessible-label: "真的:不能点"; enabled: false; clicked => { root.event("不能点"); } }
+            }
+            HorizontalLayout {
+                spacing: Theme.unit * 4;
+                alignment: start;
+                Switch { accessible-label: "真的:开关"; toggled(v) => { root.event(v ? "开关:开" : "开关:关"); } }
+                Cap { text: "开关"; y: (parent.height - self.height) / 2; }
+            }
+            TextField {
+                text <=> root.field-text;
+                placeholder: "说点什么";
+                accessible-label: "真的:输入框";
+                edited(t) => { root.event("输入框:" + t); }
+            }
+            ListRow {
+                status: Status.stopped;
+                accessible-label: "真的:列表行";
+                title: "表格演示";
+                version: "0.2.0";
+                sub: "你停用的";
+                since: "10:12";
+                has-switch: true;
+                clicked => { root.event("列表行"); }
+                switch-toggled(v) => { root.event(v ? "列表行开关:开" : "列表行开关:关"); }
+            }
+        }
+    }
+}
+
+// 只放一个输入框（「没有事的时候没有彩色」那条检查：全选文字后存图）。只给测试用。
+export component Gallery3 {
+    in-out property <string> field-text;
+    TextField {
+        x: Theme.unit * 3;
+        y: Theme.unit;
+        width: Theme.unit * 60;
+        text <=> root.field-text;
+        accessible-label: "样张3:输入框";
+    }
+}

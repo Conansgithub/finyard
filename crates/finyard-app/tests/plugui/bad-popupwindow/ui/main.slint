@@ -1,0 +1,8 @@
+// 要报：不能用 PopupWindow
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "弹出层"; }
+    popup := PopupWindow { Label { text: "等你确认"; } }
+    TouchArea { clicked => { popup.show(); } }
+}

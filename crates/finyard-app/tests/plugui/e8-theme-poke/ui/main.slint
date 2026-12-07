@@ -1,0 +1,9 @@
+// 点一下就给自己这一份 Theme.sheet 赋值（E4 的「保证」：改不到主窗口和别的实例）
+import { Theme, Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    TouchArea {
+        clicked => { Theme.sheet = #FF0000; }
+    }
+    Label { text: "点我"; }
+}

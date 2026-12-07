@@ -1,0 +1,8 @@
+// 要报：不准用的内置元件
+import { Theme } from "@finyard";
+component Mine inherits TextInput { }
+export component Main inherits FocusScope {
+    StyledText { }
+    Mine { }
+    Rectangle { Tooltip { text: "提示"; } }
+}

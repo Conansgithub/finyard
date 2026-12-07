@@ -1,0 +1,2 @@
+// 要报：无限循环动画
+component A { in property <bool> on; Rectangle { x: on ? 0px : 10px; animate x { duration: 1s; iteration-count: -1; } } }

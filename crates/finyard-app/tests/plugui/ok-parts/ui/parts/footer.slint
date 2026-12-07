@@ -1,0 +1,6 @@
+// 插件文件夹里另一个文件：相对导入，经钩子读
+import { Theme, Label } from "@finyard";
+export component Footer {
+    height: Theme.line-size;
+    Label { text: "从 parts/footer.slint 来"; color: Theme.text-3; }
+}

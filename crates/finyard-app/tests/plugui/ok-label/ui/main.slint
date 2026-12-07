@@ -1,0 +1,6 @@
+// 只有一个 Label，没有 forward-focus（E8：编得过，restore-focus() 调得通）
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "只有一行字"; }
+}

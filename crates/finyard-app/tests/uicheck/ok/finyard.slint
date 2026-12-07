@@ -1,0 +1,28 @@
+// 合规的元件库小样：库里能用彩色的键、六个字号、400 和 600、Icon 的线宽 1.5。
+export global Theme {
+    in-out property <color> ink: #1C1B18;
+    in-out property <color> call: #0D6E66;
+    in-out property <length> unit: 4px;
+    in-out property <length> font-size: 13px;
+    in-out property <length> font-small: 12px;
+    in-out property <string> font-family: "PingFang SC";
+}
+export component Icon {
+    in property <color> color: Theme.ink;
+    Path { stroke: root.color; stroke-width: 1.5px; commands: "M0 0L1 1"; }
+}
+export component Label inherits Text {
+    in property <bool> small;
+    in property <bool> bold;
+    font-size: small ? Theme.font-small : Theme.font-size;
+    font-weight: bold ? 600 : 400;
+    font-family: Theme.font-family;
+    color: Theme.ink;
+}
+export component StatusMark {
+    in property <int> status;
+    in property <string> since;
+    in property <length> pad: Theme.unit * 2;
+    Rectangle { background: Theme.call; border-radius: Theme.unit / 2; }
+    HorizontalLayout { padding: root.pad; spacing: (Theme.unit + Theme.unit) * 1.5; }
+}

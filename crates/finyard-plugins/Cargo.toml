@@ -1,0 +1,26 @@
+[package]
+name = "finyard-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "testkit"
+path = "src/bin/testkit.rs"
+
+# 内置插件管理，由 scripts/stage.sh 组装到 plugins/manager/bin/
+[[bin]]
+name = "manager"
+path = "src/bin/manager.rs"
+
+# 内置示例插件，演示插件开发与协议用法，由 scripts/stage.sh 组装到 plugins/example/bin/
+[[bin]]
+name = "example"
+path = "src/bin/example.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+# testkit 查描述符、manager 把时间换成本地钟点用。
+libc.workspace = true

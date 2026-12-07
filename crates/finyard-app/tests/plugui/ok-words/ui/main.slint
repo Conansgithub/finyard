@@ -1,0 +1,17 @@
+// 注释和字符串里出现这些字不算数，照常编过：
+// @image-url("a.png")  @image_url("b.png")  import "font.ttf";  import { Button } from "std-widgets.slint";
+/* export * from "../../outside.slint"; component FocusScope { } */
+import { Theme, Label } from "@finyard";
+export global Bridge {
+    in property <string> note: "import { X } from \"std-widgets.slint\";";
+}
+export component Main inherits FocusScope {
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit;
+        alignment: start;
+        Label { text: "@image-url(\"a.png\") 只是一串字"; }
+        Label { text: "import \"font.ttf\"; std-widgets.slint; FocusScope"; }
+        Label { text: Bridge.note; }
+    }
+}

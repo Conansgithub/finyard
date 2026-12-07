@@ -1,0 +1,28 @@
+// 一个输入框加一个 1000 行的列表：同一个界面开两块不串、改选中标题状态大小不重造
+import { Theme, Label, LabelKind, TextField, ListView } from "@finyard";
+export global Bridge {
+    callback edited(string);
+}
+component Row {
+    in property <int> index;
+    height: Theme.row-height-small;
+    accessible-role: list-item;
+    accessible-label: "行";
+    accessible-value: root.index;
+    Label { x: Theme.unit * 2; text: "第 " + (root.index + 1) + " 行"; }
+}
+export component Main inherits FocusScope {
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        TextField {
+            placeholder: "打几个字";
+            accessible-label: "输入框";
+            edited(s) => { Bridge.edited(s); }
+        }
+        ListView {
+            accessible-label: "列表";
+            for i in 1000: Row { index: i; }
+        }
+    }
+}

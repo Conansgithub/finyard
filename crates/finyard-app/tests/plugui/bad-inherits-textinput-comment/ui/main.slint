@@ -1,0 +1,8 @@
+// 要报：不能直接用 TextInput，请用元件库的 TextField
+import { Label } from "@finyard";
+export global Bridge { }
+component Mine inherits TextInput /* 绕过 */ { }
+export component Main inherits FocusScope {
+    Label { text: "继承的时候名字后面跟注释"; }
+    Mine { }
+}

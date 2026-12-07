@@ -1,0 +1,11 @@
+target/
+.DS_Store
+sandbox/
+evidence/
+dist/
+*.log
+plugins/*/bin/
+.idea/
+.vscode/
+*.swp
+*.swo

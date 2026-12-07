@@ -1,0 +1,11 @@
+// 名字里只是含有 TextInput、PopupWindow 的自己的元件：不拒（任务 18）
+import { Label } from "@finyard";
+export global Bridge { }
+component MyTextInputLike inherits Rectangle { }
+component PopupWindowish inherits Rectangle { }
+export component Main inherits FocusScope {
+    // 注释里写 TextInput { } 也不算
+    Label { text: "TextInput 写在字里也不算"; }
+    MyTextInputLike { }
+    PopupWindowish { }
+}

@@ -1,0 +1,7 @@
+// 要报：不能用 ContextMenuArea
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "右键菜单"; }
+    ContextMenuArea { Menu { MenuItem { title: "删除"; } } }
+}

@@ -1,0 +1,7 @@
+// 要报：不准自己定义或导入叫 FocusScope 的元件
+import { Label } from "@finyard";
+export global Bridge { }
+component FocusScope inherits Rectangle { }
+export component Main inherits FocusScope {
+    Label { text: "继承的是自己写的 FocusScope"; }
+}

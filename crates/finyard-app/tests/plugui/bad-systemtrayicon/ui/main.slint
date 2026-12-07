@@ -1,0 +1,7 @@
+// 要报：不能用 SystemTrayIcon
+import { Label } from "@finyard";
+export global Bridge { }
+export component Main inherits FocusScope {
+    Label { text: "状态栏图标"; }
+    SystemTrayIcon { }
+}

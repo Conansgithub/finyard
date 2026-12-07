@@ -1,0 +1,5 @@
+// 任务 27：本地 Label 包装导入的同名 Label。定义里看到的是导入的，后面的 Main 看到的是本地的，没有环
+import { Label } from "@finyard";
+component Label inherits Label { }
+export global Bridge { }
+export component Main inherits FocusScope { Label { } }

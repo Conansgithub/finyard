@@ -1,0 +1,8 @@
+// badui：写错的界面文件。Main 里少了一个右花括号，还导入了不准导入的库
+import { Button } from "std-widgets.slint";
+export global Bridge {
+    in property <int> n;
+}
+export component Main inherits FocusScope {
+    Rectangle {
+}

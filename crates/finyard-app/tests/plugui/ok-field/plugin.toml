@@ -1,0 +1,8 @@
+id = "test.field"
+name = "输入框和列表"
+version = "0.1.0"
+
+[ui]
+file = "ui/main.slint"
+min_width = 300
+min_height = 200

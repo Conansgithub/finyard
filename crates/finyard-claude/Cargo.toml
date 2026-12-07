@@ -1,0 +1,25 @@
+[package]
+name = "finyard-claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 库部分实现 Claude Code 进程交互、条目解析、存储与排队引擎，可脱离核心独立测试
+# finyard-claude 为插件可执行文件，由 scripts/stage.sh 组装到 plugins/claude/bin/
+[[bin]]
+name = "finyard-claude"
+path = "src/bin/finyard-claude.rs"
+
+# 模拟 claude 可执行文件，仅用于离线集成测试，不随程序发行
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake-claude.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+# 用它的 reap（收掉一棵树、核对身份发信号）和 procinfo（本地日期、footprint）
+finyard-core = { path = "../finyard-core" }
+serde_json.workspace = true
+libc.workspace = true

@@ -1,0 +1,14 @@
+// ticker：插件每 100 毫秒把 seq 加一，界面只显示它
+import { Theme, Label, LabelKind } from "@finyard";
+export global Bridge {
+    // 插件收到的主题是不是深色（换主题的检查用）
+    in property <bool> dark;
+    in property <int> seq;
+}
+export component Main inherits FocusScope {
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        alignment: start;
+        Label { text: "序号 " + Bridge.seq; kind: LabelKind.big; }
+    }
+}

@@ -1,0 +1,44 @@
+// SelectText 离屏测试夹具：最小化的消息列表与输入框。
+// 每一块是一段正文或者一个代码块（mono）。一条回答里有正文又有代码块时，就是相邻的几块。
+import { Theme, Label, LabelKind, TextField, ListView, SelectText, Button } from "@finyard";
+export struct Block {
+    text: string,
+    mono: bool,
+}
+export global Bridge {
+    in property <[Block]> msgs;
+    // 「复制整条」用：藏着的那一份
+    in property <string> whole;
+    callback sent(string);
+}
+component Msg {
+    in property <int> index;
+    in property <Block> b;
+    accessible-role: list-item;
+    accessible-label: "消息";
+    accessible-value: root.index;
+    VerticalLayout {
+        padding-left: Theme.unit * 3;
+        padding-right: Theme.unit * 3;
+        padding-bottom: Theme.unit * 2;
+        SelectText { text: root.b.text; mono: root.b.mono; nowrap: root.b.mono; }
+    }
+}
+export component Main inherits FocusScope {
+    hidden := SelectText { visible: false; text: Bridge.whole; width: 0; height: 0; }
+    VerticalLayout {
+        padding: Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        ListView {
+            for m[i] in Bridge.msgs: Msg { index: i; b: m; }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: "复制整条"; clicked => { hidden.copy-all(); } }
+        }
+        TextField {
+            placeholder: "说点什么，回车发送";
+            accepted(s) => { Bridge.sent(s); }
+        }
+    }
+}

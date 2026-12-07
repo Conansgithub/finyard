@@ -1,0 +1,62 @@
+# 浅色。值照设计说明 E4 的表（需求方 2026-11-14 定）。
+dark = false
+
+[colors]
+desk = "#E2DED4"
+sheet = "#F2F0E9"
+sheet-focus = "#FCFBF7"
+well = "#E9E6DD"
+card = "#FFFFFF"
+edge = "#CBC6B9"
+border = "#D8D4C9"
+border-strong = "#837E74"
+text = "#1C1B18"
+text-2 = "#55514A"
+text-3 = "#625E56"
+ink = "#1C1B18"
+on-ink = "#FCFBF7"
+on-ink-2 = "#B5B0A4"
+ink-line = "#45423C"
+ink-hover = "#34322D"
+ink-press = "#000000"
+call = "#0D6E66"
+on-call = "#FFFFFF"
+call-on-ink = "#3CCFBE"
+call-hover = "#0B625B"
+call-press = "#09544E"
+alert = "#C02E17"
+on-alert = "#FFFFFF"
+alert-on-ink = "#FF6A4D"
+alert-hover = "#AB2814"
+alert-press = "#962311"
+
+[fonts]
+font-family = "PingFang SC"
+font-mono = "Menlo"
+font-small = 12
+line-small = 16
+font-size = 13
+line-size = 20
+font-read = 14
+line-read = 24
+font-strong = 16
+line-strong = 24
+font-title = 20
+line-title = 28
+font-big = 40
+line-big = 40
+font-line-base = 1.4
+
+[sizes]
+unit = 4
+line-width = 1
+edge-width = 2
+radius-ctl = 6
+radius-card = 8
+radius-sheet = 12
+title-bar-height = 32
+divider-width = 8
+row-height = 52
+row-height-small = 28
+control-height = 28
+field-height = 32

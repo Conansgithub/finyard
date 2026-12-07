@@ -1,0 +1,14 @@
+[package]
+name = "finyard-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 只给测试用：从外面量 finyard（窗口出现、内存、各项检查）。不随程序发行。
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+# 读 shot 存的图（pixels）
+png = "0.18"

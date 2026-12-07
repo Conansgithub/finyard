@@ -1,0 +1,13 @@
+// 合规的主窗口小样：只用 Theme 的键、0、乘除用的纯数字、transparent、条件式；下划线写法归一后是合法的键；遮罩那一处的 78%。
+import { Theme, Label, StatusMark, Icon } from "finyard.slint";
+export component W inherits Window {
+    in property <bool> on;
+    property <color> c: on ? Theme.ink : transparent;
+    background: c;
+    Rectangle { border-radius: Theme.radius_ctl; padding-left: 0; border-width: -Theme.unit; x: 13px; width: 100px; }
+    StatusMark { status: 1; since: "10:12"; }
+    Icon { color: Theme.ink; }
+    scrim := Rectangle { background: Theme.desk.with-alpha(0.78); }
+    states [ hot when on : { background: Theme.well; } ]
+    animate background { duration: 120ms; }
+}
