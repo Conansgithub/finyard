@@ -1,0 +1,34 @@
+# 仅供本机测试 SSH 插件用的服务器（不要连真实服务器）。
+# 启停：scripts/test-sshd.sh up|down|restart
+services:
+  sshd:
+    build: .
+    image: finyard-test-sshd
+    container_name: finyard-test-sshd
+    environment:
+      TEST_PASSWORD: ${TEST_PASSWORD:-finyard-test-pw}
+    ports:
+      - "127.0.0.1:2422:22"
+      - "127.0.0.1:2423:2200" # 只开键盘问答
+    # 挂载配置以禁用按来源惩罚（30-finyard-test.conf）及键盘问答配置
+    volumes:
+      - ./30-finyard-test.conf:/etc/ssh/sshd_config.d/30-finyard-test.conf:ro
+      - ./sshd_config_ki:/etc/ssh/sshd_config_ki:ro
+    command:
+      - sh
+      - -c
+      - echo "tester:$${TEST_PASSWORD}" | chpasswd && echo "restricted:$${TEST_PASSWORD}" | chpasswd && /usr/sbin/sshd -f /etc/ssh/sshd_config_ki && exec /usr/sbin/sshd -D -e
+
+  # 不暴露宿主机端口：仅经 sshd 跳板可达（主机名 inner）
+  inner:
+    image: finyard-test-sshd
+    container_name: finyard-test-sshd-inner
+    environment:
+      TEST_PASSWORD: ${TEST_PASSWORD:-finyard-test-pw}
+    volumes:
+      - ./30-finyard-test.conf:/etc/ssh/sshd_config.d/30-finyard-test.conf:ro
+    hostname: inner
+    command:
+      - sh
+      - -c
+      - echo "tester:$${TEST_PASSWORD}" | chpasswd && echo "restricted:$${TEST_PASSWORD}" | chpasswd && exec /usr/sbin/sshd -D -e

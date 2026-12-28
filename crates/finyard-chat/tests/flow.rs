@@ -1,6 +1,7 @@
 //! 对话插件的进程级检查（第 2 步工序 6 修改 C）：起真的 `finyard-chat`，测试自己当主程序和 Claude Code 插件，
 //! 一条一条按协议回，能把回包的先后、迟到、断订阅摆成想要的样子。不开窗口、不起 claude。
 //! 每项有总时限；插件是这一项自己起的子进程，结束时关它的标准输入，等它退出，2 秒不退按进程号杀掉。
+mod common;
 use finyard_plugin::serde_json::{self, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -27,7 +28,7 @@ struct Plug {
     calls: Vec<Value>,
     views: BTreeMap<u64, ViewState>,
     pings: u64,
-    /// 照主程序核对列表（C4：改完以后整张不超过 2000 行）拒掉的操作
+    /// 照主程序核对（C4：改完以后整张不超过 2000 行）拒掉的、要降级画的
     rejected: Vec<String>,
 }
 
@@ -75,29 +76,9 @@ impl Plug {
 
     fn take(&mut self, m: Value) {
         match m["t"].as_str().unwrap_or("") {
-            "set" => {
+            "ui" | "list" => {
                 let v = self.views.entry(m["view"].as_u64().unwrap()).or_default();
-                v.props.insert(m["name"].as_str().unwrap().into(), m["value"].clone());
-            }
-            "list" => {
-                let v = self.views.entry(m["view"].as_u64().unwrap()).or_default();
-                let name = m["name"].as_str().unwrap().to_string();
-                let cur = v.props.entry(name.clone()).or_insert(json!([]));
-                let mut next = cur.clone();
-                if let Some(r) = m.get("reset") {
-                    next = r.clone();
-                } else if let Some(a) = m.get("append") {
-                    next.as_array_mut().unwrap().extend(a.as_array().unwrap().iter().cloned());
-                } else {
-                    let i = m["row"].as_u64().unwrap() as usize;
-                    next[i] = m["value"].clone();
-                }
-                // 主程序按改完以后的整张核对，超了这一条丢掉
-                if rows(&next) > 2000 {
-                    self.rejected.push(format!("{name}：改完 {} 行", rows(&next)));
-                } else {
-                    *cur = next;
-                }
+                self.rejected.extend(common::apply(&mut v.props, &m));
             }
             "call" | "sub" => self.calls.push(m.clone()),
             _ => {}
@@ -231,6 +212,9 @@ impl Plug {
 
 impl Drop for Plug {
     fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(self.rejected.is_empty(), "主程序会拒收，或者降级画：{:?}", self.rejected);
+        }
         drop(self.w.take());
         let end = Instant::now() + Duration::from_secs(2);
         while Instant::now() < end {
@@ -292,18 +276,19 @@ fn open_conv(p: &mut Plug, view: u64, conv: &str, its: Vec<Value>, rev: u64, mor
 
 // ---------------- p4 第 1 条：嵌套的数组也算行数 ----------------
 
-/// 150 个会话，每个带 20 格的动静条：按主程序的数法超过 2000 行。插件发出去的会话列表不许超过 2000 行、800 KiB；
-/// 往下滚能看到后面的，点「回到最近的」回到第一个。
+/// 1000 个会话，每个带 20 格的动静条：一棵树放不下（最多 500 个节点）。插件发出去的树不许超，会话列表不许超过 800 KiB；
+/// 往下滚能看到后面的，一个都不漏，每一屏从头看起、开头是刚看过的；点「回到最近的」回到第一个。
 #[test]
 fn sessions_fit_row_limit() {
-    let sums: Vec<Value> = (0..150).map(|i| sum(&format!("c{i:03}"), 1000 - i, i + 1)).collect();
+    let sums: Vec<Value> = (0..1000).map(|i| sum(&format!("c{i:03}"), 2000 - i, i + 1)).collect();
     let (mut p, _) = Plug::up_with_list(sums);
     p.drain(200);
     let check = |p: &Plug| {
         let s = p.prop(1, "sessions");
-        let r = rows(&s);
+        let r = common::nodes::count(&p.prop(1, "ui"));
         let b = serde_json::to_string(&s).unwrap().len();
-        assert!(r <= 2000, "会话列表 {r} 行，超过 2000");
+        assert!(r <= common::nodes::MAX_NODES, "一棵树 {r} 个节点，放不下");
+        assert!(p.rejected.is_empty(), "{:?}", p.rejected);
         assert!(b <= 800 * 1024, "会话列表 {b} 字节");
         s
     };
@@ -311,17 +296,27 @@ fn sessions_fit_row_limit() {
     assert_eq!(s[1]["conv"], "c000", "第一个不是最近的：{}", s[1]);
     assert_eq!(p.prop(1, "more"), json!(true), "装不下的没标「更多」");
     // 往下滚到底：后面的放进来
-    let mut seen_last = false;
+    let convs = |s: &Value| -> Vec<String> {
+        let all = s.as_array().unwrap().iter().filter(|r| r["group"] == false);
+        all.map(|r| r["conv"].as_str().unwrap().to_string()).collect()
+    };
+    let mut seen: BTreeSet<String> = convs(&s).into_iter().collect();
+    let mut last = s;
     for _ in 0..10 {
+        let list = |p: &Plug| p.prop(1, "ui")["children"].as_array().unwrap().iter().find(|n| n["type"] == "list").unwrap()["seq"].clone();
+        let seq = list(&p);
         p.cb(1, "load-more", json!([]));
         p.drain(100);
         let s = check(&p);
-        if s.as_array().unwrap().iter().any(|r| r["conv"] == "c149") {
-            seen_last = true;
+        assert_ne!(list(&p), seq, "换了一屏没从头看起");
+        assert!(convs(&last).contains(&convs(&s)[0]), "换了一屏，开头不是刚看过的");
+        seen.extend(convs(&s));
+        last = s;
+        if seen.contains("c999") {
             break;
         }
     }
-    assert!(seen_last, "往下滚到不了最后一个会话");
+    assert_eq!(seen.len(), 1000, "往下滚到不了最后一个会话，或者漏了");
     assert_eq!(p.prop(1, "more"), json!(false));
     assert_eq!(p.prop(1, "sess-top"), json!(true), "前面丢掉了，没给「回到最近的」");
     p.cb(1, "to-top", json!([]));
@@ -526,19 +521,41 @@ fn copy_fetches_whole_turn() {
         })
         .collect();
     open_conv(&mut p, 1, "a", all[7..].to_vec(), 12, true);
-    p.cb(1, "copy", json!([12]));
+    p.cb(1, "copy", json!([12, 7]));
     let h = p.call("history", 3000);
     assert_eq!(h["args"]["before"], 8);
     p.ok(&h, json!({"items": all[3..7].to_vec(), "rev": 12, "more": true}));
     let h2 = p.call("history", 3000);
     assert_eq!(h2["args"]["before"], 4);
     p.ok(&h2, json!({"items": all[0..3].to_vec(), "rev": 12, "more": false}));
-    p.wait("copy-seq", 3000, |m| m["t"] == "set" && m["name"] == "copy-seq");
+    let c = p.wait("写剪贴板", 3000, |m| m["t"] == "clip");
     let want: String = (2..=11).map(|n| format!("段{n};")).collect();
-    assert_eq!(p.prop(1, "copy-text"), json!(want));
+    assert_eq!((&c["text"], &c["token"]), (&json!(want), &json!(7)));
 }
 
-/// 整轮超过属性上限（1000 KiB）：不复制，弹一条通知说清楚。
+/// 拿全这一轮用了太久，凭条过期了：不悄悄失败，说一声；再点一次不用重新拿，马上复制。
+#[test]
+fn copy_too_late_says_so() {
+    let (mut p, _) = Plug::up_with_list(vec![sum("a", 1, 1)]);
+    let end = json!({"n": 3, "rev": 3, "kind": "turn_end", "at_ms": 1, "result": "ok", "turn_usd": 0.0, "ms": 1});
+    open_conv(&mut p, 1, "a", vec![end], 3, true);
+    p.cb(1, "copy", json!([3, 1]));
+    let h = p.call("history", 3000);
+    std::thread::sleep(Duration::from_millis(2100));
+    p.ok(
+        &h,
+        json!({"items": [item(1, "user", "问", 1), item(2, "text", "答", 2)], "rev": 3, "more": false}),
+    );
+    p.wait("说一声", 3000, |m| m["t"] == "notify");
+    assert!(p.notes().iter().any(|t| t.contains("再点一次")), "{:?}", p.notes());
+    assert!(!p.log.iter().any(|m| m["t"] == "clip"), "拿着过期的凭条写剪贴板");
+    p.cb(1, "copy", json!([3, 2]));
+    let c = p.wait("写剪贴板", 3000, |m| m["t"] == "clip");
+    assert_eq!((&c["text"], &c["token"]), (&json!("答"), &json!(2)));
+    p.no_call("history", 100);
+}
+
+/// 整轮超过一条消息的上限（1 MiB）：不复制，弹一条通知说清楚。
 #[test]
 fn copy_too_big_says_so() {
     let (mut p, _) = Plug::up_with_list(vec![sum("a", 1, 1)]);
@@ -547,10 +564,10 @@ fn copy_too_big_says_so() {
     its.extend((2..=70).map(|n| item(n, "text", &big, n)));
     its.push(json!({"n": 71, "rev": 71, "kind": "turn_end", "at_ms": 1, "result": "ok", "turn_usd": 0.0, "ms": 1}));
     open_conv(&mut p, 1, "a", its, 71, false);
-    p.cb(1, "copy", json!([71]));
+    p.cb(1, "copy", json!([71, 1]));
     p.wait("通知", 3000, |m| m["t"] == "notify");
     assert!(p.notes().iter().any(|t| t.contains("复制不了")), "没说复制不了：{:?}", p.notes());
-    assert!(p.prop(1, "copy-seq").is_null(), "超了还发了 copy-seq");
+    assert!(!p.log.iter().any(|m| m["t"] == "clip"), "超了还写剪贴板");
 }
 
 // ---------------- p4 第 9 条：连着 slow，等的时间翻倍 ----------------
@@ -775,23 +792,97 @@ fn unsent_queue_keeps_both() {
     p.err(&a, "broken");
     p.err(&b, "broken");
     p.drain(100);
-    assert_eq!(p.prop(1, "unsent"), json!(["A", "B"]), "没发出去的少了");
-    // 界面拿走 A（第 0 句），输入框里原来写的 C 排回去
-    p.cb(1, "took-unsent", json!([p.prop(1, "unsent-seq"), 0, "C"]));
+    assert!(
+        p.prop(1, "unsent").as_str().unwrap().starts_with("有 2 句"),
+        "没发出去的少了：{}",
+        p.prop(1, "unsent")
+    );
+    // 输入框里写着 C 时点「换回」：主程序拿出 C 交过来，放进最早的那句。一直点，几句轮着来，哪句都不丢
+    for (say, back) in [("C", "A"), ("A", "B"), ("B", "C"), ("C", "A")] {
+        swap(&mut p, say, back);
+        assert!(p.prop(1, "unsent").as_str().unwrap().starts_with("有 2 句"), "{}", p.prop(1, "unsent"));
+    }
+    // 连着点了两下，第二下时输入框已经是空的：还是请主程序放最早的那句（B），先回来的那次算数，只去掉一句
+    p.cb(1, "swap", json!(["A"]));
+    p.cb(1, "swap", json!([""]));
     p.drain(100);
-    assert_eq!(p.prop(1, "unsent"), json!(["B", "C"]));
-    // 界面看到的是旧版本（连着点了两下）：认不出拿的哪句，一句都不去掉，输入框里的照样排回去
-    let old = p.prop(1, "unsent-seq").as_i64().unwrap() - 1;
-    p.cb(1, "took-unsent", json!([old, 0, "A"]));
+    let seq = p.prop(1, "offer")["seq"].as_i64().unwrap();
+    assert_eq!(p.prop(1, "offer")["text"], "B");
+    p.cb(1, "took", json!([seq - 1]));
+    p.cb(1, "took", json!([seq - 100]));
     p.drain(100);
-    assert_eq!(p.prop(1, "unsent"), json!(["B", "C", "A"]));
+    assert!(p.prop(1, "unsent").as_str().unwrap().starts_with("有 2 句"), "{}", p.prop(1, "unsent"));
+    swap(&mut p, "B", "C");
+}
+
+/// 点一次「换回」：输入框里的 `say` 交给插件，插件请主程序放进 `back`，主程序放好了说一声。
+fn swap(p: &mut Plug, say: &str, back: &str) {
+    p.cb(1, "swap", json!([say]));
+    p.drain(100);
+    let o = p.prop(1, "offer");
+    assert!(o["text"] == back, "放回来的不是最早的那句");
+    p.cb(1, "took", json!([o["seq"]]));
+    p.drain(100);
+    assert!(p.prop(1, "offer").is_null(), "放好了还在请主程序放");
+}
+
+/// 撤回排着的一句：号照提供方给的原样带回去，数还是数，字符串还是字符串。
+#[test]
+fn unqueue_sends_the_id_as_given() {
+    let mut a = sum("a", 1, 1);
+    a["queued"] = json!([{"qid": 7, "preview": "甲"}, {"qid": "q-2", "preview": "乙"}]);
+    let (mut p, _) = Plug::up_with_list(vec![a]);
+    open_conv(&mut p, 1, "a", items(1, 3), 3, false);
+    let q = p.prop(1, "queued");
+    assert_eq!((&q[0]["preview"], &q[1]["preview"]), (&json!("甲"), &json!("乙")));
+    for (row, want) in [(0, json!(7)), (1, json!("q-2"))] {
+        p.cb(1, "unqueue", json!([q[row]["qid"]]));
+        let c = p.call("unqueue", 3000);
+        assert_eq!(c["args"]["qid"], want);
+        p.ok(&c, json!(null));
+    }
+    assert!(p.rejected.is_empty(), "{:?}", p.rejected);
+}
+
+/// 两个对话里条目号一样的两道题，「自己写」是两个输入框：换过去不带着上一个对话打了一半的字。
+#[test]
+fn own_answer_box_is_per_conversation() {
+    let (mut p, _) = Plug::up_with_list(vec![sum("a", 2, 1), sum("b", 1, 2)]);
+    let ask = json!({"n": 2, "rev": 2, "kind": "choice", "at_ms": 1, "req": "r", "state": "waiting",
+        "questions": [{"question": "几天", "header": "", "options": [{"label": "7"}], "multi": false}]});
+    let mut keys = vec![];
+    for conv in ["a", "b"] {
+        open_conv(&mut p, 1, conv, vec![item(1, "user", "问", 1), ask.clone()], 2, false);
+        p.cb(1, "write-opt", json!([2, 0]));
+        p.drain(100);
+        let card = p.prop(1, common::FEED)[1].clone();
+        let kids = card["children"].as_array().unwrap().iter();
+        let own = kids.clone().find(|k| k["type"] == "input").unwrap_or_else(|| panic!("没有输入框：{card}"));
+        assert_eq!(own["submit"]["args"][2], json!({"input": own["key"]}));
+        keys.push(own["key"].clone());
+    }
+    assert_ne!(keys[0], keys[1]);
+}
+
+/// 上一句还在路上时又交来一句（按得比变灰快）：主程序已经把字拿出来了，插件要留着，不能悄悄没了。
+#[test]
+fn second_words_while_starting_are_kept() {
+    let (mut p, _) = Plug::up_with_list(vec![]);
+    p.cb(1, "new-conv", json!([]));
+    p.cb(1, "folder", json!(["/tmp"]));
+    p.cb(1, "send", json!(["第一句"]));
+    p.cb(1, "send", json!(["第二句"]));
+    p.call("start", 3000);
+    p.no_call("start", 100);
+    assert_eq!(p.prop(1, "offer")["text"], "第二句");
+    assert!(p.prop(1, "unsent").as_str().unwrap().contains("一句没发出去"));
 }
 
 // ---------------- 第 3 轮 v3 新增：「换回」两段长字都不丢 ----------------
 
 /// 审查里的例子：A、C 各 16000 个 U+0001 加 4000 组「a 后接 7 个 U+0301」（各 2 万个字，转 JSON 约 15 万字节）。
 /// A 发出去失败（too_long）排着，输入框里是 C，点「换回」。界面回的这条要在主程序一条消息的上限（256 KiB）以内，
-/// 不然被丢掉，C 就没了。回完以后 A 在输入框（界面自己放的），C 排着。
+/// 不然被丢掉，C 就没了。回完以后 A 放回输入框，C 排着，再点一次又一字不差地回来。
 #[test]
 fn swap_back_long_keeps_both() {
     let long = |c: char| "\u{1}".repeat(16000) + &format!("{c}{}", "\u{301}".repeat(7)).repeat(4000);
@@ -803,17 +894,16 @@ fn swap_back_long_keeps_both() {
     let s = p.call("send", 3000);
     p.err(&s, "too_long");
     p.drain(100);
-    assert_eq!(p.prop(1, "unsent"), json!([a]));
-    // 照界面「换回」回的：看到的版本号、拿第 0 句、输入框里的 C
-    let msg = json!({"t":"cb","view":1,"name":"took-unsent","args":[p.prop(1, "unsent-seq"), 0, c]});
+    assert!(p.prop(1, "offer")["text"] == json!(a));
+    let msg = json!({"t":"cb","view":1,"name":"swap","args":[c]});
     let size = serde_json::to_string(&msg).unwrap().len() + 1;
     assert!(
         size as u64 <= finyard_plugin::proto::Limits::DEFAULT.host_line_bytes,
         "「换回」回的一条 {size} 字节，超了主程序一条消息的上限，会被丢掉"
     );
-    p.send(msg);
-    p.drain(100);
-    assert_eq!(p.prop(1, "unsent"), json!([c]), "输入框里原来的 C 没排上");
+    swap(&mut p, &c, &a);
+    swap(&mut p, &a, &c);
+    assert!(p.rejected.is_empty(), "主程序拒收了");
 }
 
 // ---------------- 第 2 轮 q4 第 5 条：一行一行改时中间也不许超过 2000 行 ----------------
@@ -948,15 +1038,15 @@ fn late_copy_keeps_latest() {
         end(8),
     ];
     open_conv(&mut p, 1, "a", its, 8, true);
-    p.cb(1, "copy", json!([5]));
+    p.cb(1, "copy", json!([5, 1]));
     let h = p.call("history", 3000);
-    p.cb(1, "copy", json!([8]));
-    p.wait("copy-seq", 3000, |m| m["t"] == "set" && m["name"] == "copy-seq");
-    assert_eq!(p.prop(1, "copy-text"), json!("B"));
+    p.cb(1, "copy", json!([8, 2]));
+    let c = p.wait("写剪贴板", 3000, |m| m["t"] == "clip");
+    assert_eq!((&c["text"], &c["token"]), (&json!("B"), &json!(2)));
     p.ok(
         &h,
         json!({"items": [item(1, "user", "问一", 1), item(2, "text", "A2", 2)], "rev": 8, "more": false}),
     );
     p.drain(200);
-    assert_eq!(p.prop(1, "copy-text"), json!("B"), "早点的复制盖掉了后一次");
+    assert_eq!(p.log.iter().filter(|m| m["t"] == "clip").count(), 1, "早点的复制盖掉了后一次");
 }

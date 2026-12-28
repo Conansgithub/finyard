@@ -1,18 +1,19 @@
 # finyard 架构设计
 
-本文档概述 finyard 的分层架构、工作区模块划分、插件进程隔离与守护机制、插件间能力依赖模型以及设计边界。
+本文档概述 finyard 的三层架构、工作区模块划分、插件进程隔离与守护机制、插件间能力依赖模型以及设计边界。
 
 ---
 
 ## 1. 分层与设计原则
 
-finyard 由两层底座与插件生态组成：
+finyard 由三层底座与插件生态组成：
 
-1. **核心层（`finyard-core`）**：负责插件发现与热监听、清单校验、进程启停与守护、协议消息路由与配额控制、单实例锁、设置存储及插件间能力转发。核心层**不依赖界面库（Slint）**，由编译器边界强制隔离。
-2. **界面层（`finyard-app`）**：负责主窗口、二叉树多分区切分与布局持久化、主题渲染、运行期校验与嵌入插件 `.slint` 界面、系统代办（确认框、通知条、文件夹选择框）以及基础元件库（`@finyard`）。
-3. **插件层（`plugins/` 与用户插件目录）**：所有具体业务（插件管理、主题、Agent 适配、对话界面、未来的终端/SSH/数据库等）均为独立插件。
+1. **核心层（`finyard-core`）**：负责插件发现与热监听、清单校验、进程启停与守护、协议消息路由与配额控制、单实例锁、设置存储及插件间能力转发。核心层**零 GUI 依赖**，由编译器边界强制隔离。
+2. **纯逻辑壳层（`finyard-shell`）**：负责多分区二叉树切分与布局持久化、55 项主题令牌映射、关闭前确认事务、通知条队列、声明式界面状态机（离树草稿、消息流、画布光标）、共享内存画布拷贝与限速以及外部控制协议解析。同样**零 GUI 依赖**，支持毫秒级纯单元测试。
+3. **桌面界面层（`finyard-app`）**：基于 **GPUI + GPUI Kit**（macOS Metal 原生加速）实现主窗口、多分区渲染与分隔线拖动、明/暗主题联动、全部 23 种声明式 JSON 组件、Markdown 语法高亮与虚拟化消息流、共享内存像素画布（`ShmCanvasElement`）、中文输入法适配、模态确认框/Toast 通知条及原生文件/目录选择框。
+4. **插件层（`plugins/` 与用户插件目录）**：所有具体业务（插件管理、主题、Agent 适配、对话界面、终端、SSH 等）均为独立插件。
 
-核心层与界面层之间仅通过明确的事件与请求通道交互：核心向界面推送带代次（generation）的状态与已解析 JSON 消息，界面向核心提交启用/停用/重启与回调请求。
+核心层、纯逻辑壳层与界面层之间仅通过明确的事件、命令（`ShellCommand`）与渲染边界（`ShellSink`）交互：核心向壳层推送带代次（generation）的状态与已解析 JSON 消息，界面层向壳层提交用户交互并执行平台副作用。
 
 ---
 
@@ -22,13 +23,21 @@ finyard 由两层底座与插件生态组成：
 
 | Crate | 产物 | 职责 |
 |---|---|---|
-| `crates/finyard-plugin` | 库 | 插件协议 v1 消息类型、配额常量（`proto`）及 Rust 插件开发 SDK（`sdk`） |
-| `crates/finyard-core` | 库 + `finyard-watcher` | 核心宿主逻辑与独立看门进程（仅依赖 `libc`，不链接 Slint） |
-| `crates/finyard-app` | `finyard` + `ui-check` | 桌面主程序、Slint 界面运行时、插件 UI 静态规则检查器与离屏测试套件 |
+| `crates/finyard-plugin` | 库 | 插件协议 v1 消息类型、配额常量（`proto`）、`agent` 能力契约类型（`agent`）、描述符通道（`chan`）、像素画布客户端（`surface`）及 Rust 插件开发 SDK（`sdk`） |
+| `crates/finyard-core` | 库 + `finyard-watcher` | 核心宿主逻辑与独立看门进程（后代追踪、描述符转交，零 GUI 依赖）；核心能力 `host.plugins`、`host.procs`、`host.worktree`、`host.needs`、`host.coord` |
+| `crates/finyard-shell` | 库 | 零 GUI 依赖的纯逻辑壳层（布局树、主题、关闭守护、通知队列、声明式状态机、共享内存画布状态机、控制协议解析与格式化） |
+| `crates/finyard-app` | 库 + `finyard` | 基于 GPUI + GPUI Kit 的桌面主程序：多分区壳层、23 种声明式组件与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 与零泄漏纹理释放）、虚拟屏零抢焦点启动支持及 `#[gpui_kit::test]` 自动化交互测试套件 |
 | `crates/finyard-plugins` | `manager` / `example` / `testkit` | 内置插件管理、示例插件以及集成测试辅助插件 |
 | `crates/finyard-claude` | 库 + `finyard-claude` / `fake-claude` | Claude Code 能力提供方插件（无界面，`provides = ["agent"]`）及离线模拟测试二进制 |
-| `crates/finyard-chat` | 库 + `finyard-chat` | 对话界面插件（`uses = ["agent"]`） |
-| `tools/finyard-probe` | `finyard-probe` | 外部进程级测试探针（用于真窗口与内存观测，不随主程序发行） |
+| `crates/finyard-acp` | 库 + `finyard-acp` | 统一的外部代理提供方插件（无界面，`provides = ["agent"]`）：经 ACP 接 `agy`、Claude Code 等多种编程代理，一个会话一个代理进程，按空闲时长回收与唤醒，并接 `host.coord` 收交办、报事实；内置的 `freehand` 不起代理进程，另可经 `agents.json` 和官方 ACP 注册表接更多代理 |
+| `crates/finyard-freehand` | 库 | 极简编程智能体的核心：一个循环、一个 `bash` 工具、模型能改的上下文，直连模型的 API；由 `finyard-acp` 接成内置后端 `freehand` |
+| `crates/finyard-chat` | 库 + `finyard-chat` | 对话界面插件（`uses = ["agent", "host.worktree"]`），同时接多个提供方 |
+| `crates/finyard-workspaces` | 库 + `finyard-workspaces` | 工作区总览插件（`uses = ["agent", "host.worktree"]`）：按 5 态看全部会话，建、看、清理 git 工作区 |
+| `crates/finyard-needs` | 库 + `finyard-needs` / `finyard-mcp` | 待处理插件（`uses = ["host.needs", "host.coord"]`）：看待处理、回答、翻记录；`finyard-mcp` 是挂给外部代理的协调工具桥（6 个工具，连回核心的代理通道） |
+| `crates/finyard-term` | 库 + `finyard-term` | 本地与远程终端插件（`uses = ["ssh.shell"]`，清单声明 `detached = "keep"`），通过共享内存像素画布逐行渲染 |
+| `crates/finyard-ssh` | 库 + `finyard-ssh` | SSH 主机管理与连接插件（`provides = ["ssh.shell"]`），支持跳板链、钥匙串存储与 `~/.ssh/config` 导入 |
+| `crates/finyard-fake-acp` | 库 + `fake-acp` | 讲 ACP（Agent Client Protocol）的模拟外部代理与测试用客户端，仅用于离线测试 |
+| `tools/finyard-probe` | `finyard-probe` | 外部进程级测试探针（用于虚拟屏零抢焦点真窗口验收、画布纹理与内存/时延观测，不随主程序发行） |
 
 ### 运行期数据目录
 
@@ -40,6 +49,8 @@ finyard 由两层底座与插件生态组成：
 | 用户插件 | `<FINYARD_HOME>/plugins/` | 启动时注册 macOS FSEvents 监听并首次扫描，后续按防抖合并（300 ms 静默 / 1 s 上限）增量重扫 |
 | 持久化设置 | `<FINYARD_HOME>/settings.json` | 当前主题 ID 与各插件启用/权限同意记录（单文件上限 1 MiB） |
 | 分区布局 | `<FINYARD_HOME>/layout.json` | 窗口尺寸与分区二叉树排法（单文件上限 1 MiB） |
+| 协调事件流 | `<FINYARD_HOME>/coord/events/<UTC 日期>.jsonl` | 交办、待处理、会话轮次的唯一事实来源，按天分片、只往后加（目录 `0700`、文件 `0600`） |
+| 代理通道套接字 | `<FINYARD_HOME>/coord/agent.sock` | 协调工具桥连回核心用，只有本人能连；路径超过系统上限时改放系统临时目录 |
 | 插件私有数据 | `<FINYARD_HOME>/data/<plugin_id>/` | 通过 `FINYARD_DATA_DIR` 注入各插件 |
 | 运行日志 | `<FINYARD_HOME>/logs/{host,watcher}.log`、`logs/plugins/<id>.log` | 按大小轮转（主日志 4 MiB、看门/插件日志 1 MiB，各保留 1 份旧档） |
 | 单实例锁 | `<FINYARD_HOME>/finyard.lock` | 启动即加 `flock(LOCK_EX | LOCK_NB)`，同一数据目录只允许一个主程序实例 |
@@ -56,11 +67,12 @@ finyard 由两层底座与插件生态组成：
 
 | 类型 | 清单声明 | 独立进程 | 典型示例 |
 |---|---|---|---|
-| **带进程带界面** | `[process]` + `[ui]` | 有 | 插件管理、示例插件、对话插件 |
-| **纯进程能力方** | `[process]` | 有 | Claude Code 适配插件 |
+| **带进程带界面** | `[process]` + `[ui]`（`mode = "declarative"`） | 有 | 插件管理、示例插件、终端、SSH、工作区、待处理、对话插件（全部采用声明式 JSON） |
+| **纯进程能力方** | `[process]` | 有 | Claude Code 适配插件、统一外部代理插件 |
 | **纯数据插件** | `[theme]` | 无 | 浅色/深色主题 |
 
 - 仅内置且声明 `uses = ["host.plugins"]` 的插件为**固定插件**（当前即插件管理），禁止停用或在正常运行时被重启，确保用户始终保有管理入口。
+- 用户目录里的插件清单声明了旧式 `[ui]` 界面文件（`file`）的，标 `manifest_error` 并提示改用声明式界面，不起进程（见第 6 节）。
 - 新放入用户目录的插件默认处于 `discovered`（已发现）状态，须由用户在确认框中显式点击启用后才运行；若其清单后续新增 `uses` 能力，重新启用前须再次确认。
 
 ### 状态与故障恢复
@@ -102,21 +114,39 @@ finyard 由两层底座与插件生态组成：
 
 ## 5. 插件间能力依赖（单层规则）
 
-核心支持插件向其他插件提供能力（例如 `finyard.claude` 提供 `agent`，`finyard.chat` 消费 `agent`），采用**严格单层依赖**：
+核心支持插件向其他插件提供能力（例如 `finyard.acp`、`finyard.claude` 提供 `agent`，`finyard.chat`、`finyard.workspaces` 消费 `agent`），采用**严格单层依赖**：
 
 - **规则**：凡 `provides` 非空的插件，其 `uses` 中不得包含其他插件提供的能力（只允许使用底座能力）。
 - **双重校验**：读取 `plugin.toml` 时静态校验；运行期每次转发 `call`/`sub` 时按该代次启动时锁定的清单快照二次校验。
 - **不经过界面线程的低延迟路由**：插件间的 `call`（带 `to`）、`sub`、`unsub`、`served`、`emit` 由读线程直接分流至插件表线程转发，绕开界面线程轮询周期。
 - **背压与隔离**：转发通道设有独立内容上限（192 KiB/条）与发出队列水位保护，避免一个慢消费或洪泛插件拖垮另一个插件或主程序。
+- **需要跨插件协调的能力放在核心**：待处理（`host.needs`）与代理间协调（`host.coord`）若做成中转插件会同时「提供能力」又「使用 `agent`」，违反单层规则；因此事件流、状态与认人在核心（`crates/finyard-core/src/coord/`），界面与工作流仍在插件。人通道、插件通道、代理通道分开认人，代理没有任何回答待处理的入口（见 `docs/protocol.md`）。
+
+### 一件交办怎么走
+
+```
+代理 A ──assign──▶ finyard-mcp ──代理通道（令牌）──▶ 核心：写事件流，状态 sent
+                                                      │ deliver（host.coord）
+                                                      ▼
+                            finyard.acp：开一次性会话 B，压着这句话 ──delivered──▶ 核心：令牌生效，状态 working
+                                                      │ 说给代理
+                                                      ▼
+代理 B ──report_progress──▶ 核心：只记一笔，不叫醒 A
+代理 B ──report_result───▶ 核心：状态 returned ──deliver（下文）──▶ finyard.acp ──▶ A 开新一轮
+B 这一轮结束 ──▶ finyard.acp 停掉 B 的进程，收光它的后代（自己按快照收一遍，再请核心 `host.procs` 收一遍）
+```
+
+代理要权限走 `need_open` 进待处理，人在待处理插件里点了，核心经 `deliver`（`permit`）送回去；代次、轮次对不上的不交给代理。没有下文、送不到、超时、轮数用完、代理退了，都变成待处理里的一件异常，由人定。
 
 ---
 
-## 6. 界面嵌入与安全边界
+## 6. 界面渲染与安全边界
 
-- 插件界面文件（`.slint`）由 `finyard-app` 在主程序界面线程通过 `slint-interpreter` 动态编译并嵌入分区，因此受主程序信任边界约束：
-  - 仅允许从 `@finyard` 与插件自身目录导入 `.slint`，禁止导入外部路径、字体或图片，总文件体积上限 512 KiB；
-  - 静态语法检查禁止使用绕过分区裁剪或易触发软件渲染器溢出的内置元件（如 `TextInput`、`StyledText`、`Tooltip`、`PopupWindow`、`ContextMenuArea`、`MenuBar`、`SystemTrayIcon`），插件须使用 `@finyard` 提供的安全封装组件（如 `TextField`、`SelectText`、`Label`）；
-  - 限制表达式嵌套深度（128 层）、组件引用链深度（64 层）与展开元件总数（65,536 个），防止恶意或异常模板拖死编译。
+- **统一声明式 JSON 协议**：全部 7 个有界面的内置插件与所有第三方插件走同一条声明式路径——清单写 `[ui]` 与 `mode = "declarative"`，插件仅发送结构化 JSON 树、增量消息流（`feed`）或共享内存像素画布（`canvas`），由 GPUI + GPUI Kit 编译期原生组件渲染。主程序不再内置界面解释器，插件代码不进入主程序进程。
+- **严格配额与降级保护**：层级深度（6 层）、节点数（500）、消息流节点数（2000）、画布数量（4 块）及每段文本字节数均在主程序侧强校验，不合规节点降级为安全占位并限频回发 `warn`。
+- **像素画布渲染与零泄漏释放**：共享内存像素经后台拷贝线程按行条带原子读出后异步唤醒 GPUI 界面线程，在 `ShmCanvasElement` 中增量合成 BGRA8 后备缓冲并以 1:1 物理像素（HiDPI 零模糊）提交 Metal 纹理；换帧、清零、离树、切换插件与退出 5 个出口均显式调用 `cx.drop_image` 释放旧纹理，杜绝显存泄漏。
+- **旧式界面清单门禁**：核心扫描用户插件目录时，若清单 `[ui]` 仍声明旧式界面文件路径（`file`），一律标记 `manifest_error` 并拒绝启动；界面层亦仅支持声明式视图。
+- **给界面让出 CPU**：外部代理（`finyard-acp` 起的各种代理、`finyard-claude` 起的 `claude`）启动时把自己的 CPU 优先级调低一档（`nice` 比起它的插件高 10），它们起的编译、测试跟着低，机器忙时先顾主程序和界面。系统不让调只记一行日志，不影响启动；主程序、界面线程和插件自己不降。
 - **非目标与能力边界**：
   - 不提供沙箱隔离（插件进程拥有与当前用户同等的本机权限，因此用户插件须显式确认启用）；
   - 不内置 WebView 或网页渲染引擎；

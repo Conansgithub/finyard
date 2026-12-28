@@ -3,7 +3,7 @@
 //!
 //! 状态跟着 `changed` 事件走；内存和选中那个插件的日志每 5 秒问一次，只在有视图开着时问。
 //! 动作一律用不等回包的 `call_then`：点了开关，那一行马上显示成新状态，别的行照常能点。
-//! 每个视图记着上次发出去的值，没变的不再发。
+//! 界面是一棵声明式的树（`docs/decl-ui.md`），清单在 `plugins/manager/`。每个视图记着上次发出去的那棵，没变就不再发。
 
 use finyard_plugin::proto::Level;
 use finyard_plugin::serde_json::{Value, json};
@@ -15,14 +15,11 @@ const CAP: &str = "host.plugins";
 const POLL: Duration = Duration::from_secs(5);
 const LOG_LINES: u64 = 200;
 
-/// 一个视图：选中了谁、上次发出去的东西。
+/// 一个视图：选中了谁、上次发出去的那棵树。
 #[derive(Default)]
 struct View {
     sel: Option<String>,
-    /// 上次发的属性
-    props: HashMap<&'static str, Value>,
-    /// 上次发的列表
-    rows: Vec<Value>,
+    sent: Value,
     /// 选中那个插件的日志：哪个插件、行、第一行是第几行
     log_of: Option<String>,
     log: Vec<String>,
@@ -40,6 +37,9 @@ struct Mgr {
     views: BTreeMap<u64, View>,
     started: bool,
 }
+
+/// `keep` 的插件在详情里多写的一行。
+const KEEP_LINE: &str = "退出后，它起的、自己脱离出去的后台进程会留下。";
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
@@ -128,7 +128,11 @@ fn group_of(st: &str) -> Option<usize> {
     })
 }
 
-const GROUPS: [(&str, i32); 5] = [("等你", 1), ("出了问题", 2), ("在跑", 0), ("已停", 0), ("主题", 0)];
+const GROUPS: [(&str, &str); 5] = [("等你", "call"), ("出了问题", "alert"), ("在跑", "plain"), ("已停", "plain"), ("主题", "plain")];
+
+fn act(name: &str, args: Value) -> Value {
+    json!({"name": name, "args": args})
+}
 
 impl Mgr {
     /// 显示的状态：点了还没结论的按点的算。
@@ -153,9 +157,7 @@ impl Mgr {
             }
             items.sort_by_key(|(k, r)| (name_of(r), (*k).clone()));
             let (gt, tone) = GROUPS[g];
-            out.push(json!({"key": "", "group": true, "gtext": gt, "gcount": items.len().to_string(), "tone": tone,
-                "status": 0, "since": "", "title": "", "version": "", "sub": "", "hl": "", "hlend": false,
-                "sw": false, "on": false, "button": "", "sel": false}));
+            out.push(json!({"type": "group", "key": gt, "text": gt, "count": items.len().to_string(), "tone": tone}));
             for (k, r) in items.iter() {
                 out.push(self.row(k, r, sel == Some(k.as_str())));
             }
@@ -173,10 +175,11 @@ impl Mgr {
         let status;
         let sub: String;
         let (mut hl, mut hlend) = (String::new(), false);
-        let (mut sw, mut on, mut button) = (false, false, "");
+        // 开关画不画、是不是开着；按钮只给没在用的主题
+        let (mut sw, mut on, mut button) = (false, false, Value::Null);
         match st {
             "discovered" => {
-                status = 4;
+                status = "ask";
                 sub = "新放进来的".into();
                 hl = "等你启用".into();
                 hlend = true;
@@ -185,9 +188,9 @@ impl Mgr {
             }
             "error" | "unresponsive" | "manifest_error" | "duplicate" | "gone" => {
                 status = match st {
-                    "error" => 6,
-                    "unresponsive" => 5,
-                    _ => 7,
+                    "error" => "error",
+                    "unresponsive" => "hang",
+                    _ => "unusable",
                 };
                 hl = state_word(st).into();
                 let reason = s(r, "reason").lines().next().unwrap_or("").to_string();
@@ -200,7 +203,7 @@ impl Mgr {
                 on = true;
             }
             "running" | "starting" => {
-                status = if st == "running" { 0 } else { 1 };
+                status = if st == "running" { "run" } else { "start" };
                 let tail = match r["mem"].as_u64() {
                     Some(m) if st == "running" => mb(m),
                     _ => state_word(st).into(),
@@ -213,17 +216,17 @@ impl Mgr {
                 on = true;
             }
             "stopped" => {
-                status = 2;
+                status = "stopped";
                 sub = "你停用的".into();
                 sw = true;
             }
             _ => {
                 // 主题：正在用的那一套画对勾，没有按钮
                 let used = r["in_use"] == true;
-                status = if used { 3 } else { 2 };
+                status = if used { "done" } else { "stopped" };
                 sub = if used { format!("{src} · 正在用") } else { src.into() };
                 if !used {
-                    button = "用这套";
+                    button = json!({"text": "用这套", "action": act("use-theme", json!([key]))});
                 }
             }
         }
@@ -233,9 +236,15 @@ impl Mgr {
         }
         // 主题那一行右边是按钮，不写钟点
         let since = if st == "enabled" { String::new() } else { since };
-        json!({"key": key, "group": false, "gtext": "", "gcount": "", "tone": 0,
-            "status": status, "since": since, "title": name_of(r), "version": s(r, "version"),
-            "sub": sub, "hl": hl, "hlend": hlend, "sw": sw, "on": on, "button": button, "sel": sel})
+        // 开关的事件里写着点了要变成什么：没有结论以前画的还是现在这样
+        let switch = if sw {
+            json!({"on": on, "action": act("toggle", json!([key, !on]))})
+        } else {
+            Value::Null
+        };
+        json!({"type": "row", "key": key, "text": name_of(r), "note": s(r, "version"), "status": status, "since": since,
+            "sub": sub, "hl": hl, "hl_end": hlend, "selected": sel, "action": act("select", json!([key])),
+            "switch": switch, "button": button})
     }
 
     fn counts(&self) -> String {
@@ -257,54 +266,68 @@ impl Mgr {
         parts.join(" · ")
     }
 
-    fn detail(&self, view: &View) -> Value {
+    /// 右边：选中那个插件的详情。说明、原因写的是「最多几行」：地方不够时主程序先压它们，按钮留在看得见的地方。
+    fn detail(&self, view: &View) -> Vec<Value> {
         let Some((key, r)) = view.sel.as_deref().and_then(|k| self.recs.get_key_value(k)) else {
-            return json!({"has": false, "name": "", "meta": "", "desc": "", "card": 0, "ctitle": "", "csince": "",
-                "ctext": "", "cfix": "", "b1": "", "b1kind": 0, "b2": "", "path": "", "mem": "", "proc": "", "haslog": false});
+            return vec![json!({"type": "text", "text": "选一个插件看它的详情", "shade": "faint"})];
         };
         let st = self.st(key, r);
         let fixed = r["fixed"] == true;
-        let since = r["state_since_unix_ms"].as_u64().map(clock).unwrap_or_default();
         let mut meta = vec![s(r, "version").to_string()];
         if !s(r, "author").is_empty() {
             meta.push(s(r, "author").into());
         }
         meta.push(s(r, "dir").into());
         let meta: Vec<String> = meta.into_iter().filter(|m| !m.is_empty()).collect();
-        let reason = s(r, "reason");
-        // 卡片：0 没有、1 等你、2 出了问题；b1 的种类：0 普通、2 回应、3 处理
-        let mut cfix = "";
-        let (card, ctitle, ctext, b1, b1kind, b2) = match st {
-            "discovered" => (1, "等你启用".to_string(), "新放进来的，还没有运行过。".to_string(), "启用", 2, ""),
-            "error" => (2, "出错".into(), reason.to_string(), "重启", 3, "停用"),
-            "unresponsive" => {
-                let t = if reason.is_empty() {
-                    "插件 3 秒没有回应，可能在忙。"
-                } else {
-                    reason
-                };
-                (2, "没响应".into(), t.to_string(), "重启", 3, "停用")
-            }
-            "manifest_error" => {
-                cfix = "改好清单它会自己再认";
-                (2, "清单有错".into(), reason.to_string(), "", 0, "")
-            }
-            "duplicate" => {
-                cfix = "删掉多余的那一份";
-                (2, "重名".into(), reason.to_string(), "", 0, "")
-            }
-            "gone" => {
-                cfix = "把文件夹放回来，或者停用它";
-                let why = if reason.is_empty() { "这个插件的文件夹不在了。" } else { reason };
-                (2, "不在了".into(), why.to_string(), "", 0, "停用")
-            }
-            // 固定的插件在跑时不能重启，也不画这个按钮
-            "running" | "starting" if fixed => (0, String::new(), String::new(), "", 0, ""),
-            "running" | "starting" => (0, String::new(), String::new(), "重启", 0, ""),
-            _ => (0, String::new(), String::new(), "", 0, ""),
+        let mut out = vec![
+            json!({"type": "text", "text": name_of(r), "style": "strong", "lines": 1, "label": "详情:名字"}),
+            json!({"type": "text", "text": meta.join(" · "), "style": "small", "shade": "faint", "lines": 1, "label": "详情:版本"}),
+        ];
+        // 清单写了 detached = "keep" 的：先写这一行，说明再长也挤不掉它
+        let desc = match (r["keep"].as_bool() == Some(true), s(r, "description")) {
+            (true, "") => KEEP_LINE.to_string(),
+            (true, d) => format!("{KEEP_LINE}\n{d}"),
+            (false, d) => d.to_string(),
         };
+        if !desc.is_empty() {
+            out.push(json!({"type": "text", "text": desc, "shade": "dim", "max_lines": 2, "label": "详情:说明"}));
+        }
+        let button = |text: &str, tone: &str| json!({"type": "button", "text": text, "tone": tone, "action": act("act", json!([text]))});
         // 固定的插件停不了：出错、没响应时只留「重启」
-        let b2 = if fixed { "" } else { b2 };
+        let stop = || (!fixed).then(|| button("停用", "plain"));
+        let why = |or: &str| if s(r, "reason").is_empty() { or } else { s(r, "reason") }.to_string();
+        // 要人管的画一张卡片：标题、原因、该怎么办、按钮
+        let card = match st {
+            "discovered" => Some(("新放进来的，还没有运行过。".into(), "", vec![button("启用", "call")])),
+            "error" => Some((why(""), "", vec![button("重启", "alert")].into_iter().chain(stop()).collect())),
+            "unresponsive" => {
+                let b = vec![button("重启", "alert")].into_iter().chain(stop()).collect();
+                Some((why("插件 3 秒没有回应，可能在忙。"), "", b))
+            }
+            "manifest_error" => Some((why(""), "改好清单它会自己再认", vec![])),
+            "duplicate" => Some((why(""), "删掉多余的那一份", vec![])),
+            "gone" => Some((why("这个插件的文件夹不在了。"), "把文件夹放回来，或者停用它", stop().into_iter().collect())),
+            _ => None,
+        };
+        if let Some((why, fix, buttons)) = card {
+            // 原因、该怎么办一共最多 6 行
+            let lines = if fix.is_empty() { 6 } else { 5 };
+            let mut kids = vec![json!({"type": "text", "text": why, "max_lines": lines, "label": "详情:原因"})];
+            if !fix.is_empty() {
+                kids.push(json!({"type": "text", "text": fix, "label": "详情:该怎么办"}));
+            }
+            if !buttons.is_empty() {
+                kids.push(json!({"type": "toolbar", "children": buttons}));
+            }
+            let (tone, since) = (if st == "discovered" { "call" } else { "alert" }, r["state_since_unix_ms"].as_u64().map(clock));
+            out.push(
+                json!({"type": "card", "key": "card", "text": state_word(st), "tone": tone, "since": since.unwrap_or_default(),
+                "label": "详情:卡片", "children": kids}),
+            );
+        } else if matches!(st, "running" | "starting") && !fixed {
+            // 固定的插件在跑时不能重启，也不画这个按钮
+            out.push(button("重启", "plain"));
+        }
         let pid = r["pid"].as_i64();
         let mem = match (pid, r["mem"].as_u64()) {
             (Some(_), Some(m)) => mb(m),
@@ -314,45 +337,43 @@ impl Mgr {
             Some(p) => format!("进程号 {p} · 第 {} 代", r["generation"]),
             None => "没在跑".into(),
         };
-        let haslog = matches!(s(r, "kind"), "ui" | "process");
-        json!({"has": true, "name": name_of(r), "meta": meta.join(" · "), "desc": s(r, "description"),
-            "card": card, "ctitle": ctitle, "csince": since, "ctext": ctext, "cfix": cfix, "b1": b1, "b1kind": b1kind, "b2": b2,
-            "path": s(r, "path"), "mem": mem, "proc": proc, "haslog": haslog})
+        for (k, v) in [("文件夹", s(r, "path")), ("内存", &mem), ("进程", &proc)] {
+            out.push(json!({"type": "kv", "text": k, "value": v}));
+        }
+        // 一行日志都没有（没运行过、刚选中还没问回来）时不画这一块
+        if matches!(s(r, "kind"), "ui" | "process") && !view.log.is_empty() {
+            let lines: Vec<Value> = view.log.iter().map(|l| log_line(l)).collect();
+            out.push(json!({"type": "group", "text": "日志"}));
+            out.push(json!({"type": "log", "key": "log", "first": view.log_first, "lines": lines, "label": "详情:日志"}));
+        }
+        out
     }
 
-    /// 把一个视图该显示的发出去，没变的不发。
+    fn page(&self, view: &View) -> Value {
+        let mut kids = vec![
+            json!({"type": "header", "text": "插件"}),
+            json!({"type": "text", "text": self.counts(), "style": "small", "shade": "faint", "lines": 1, "label": "插件管理:数"}),
+            json!({"type": "divider"}),
+        ];
+        // 主程序自己的毛病，一样一行
+        kids.extend(self.health.iter().map(|h| {
+            let since = h["since_unix_ms"].as_u64().map(|t| format!("{} 起　", clock(t))).unwrap_or_default();
+            json!({"type": "banner", "text": format!("{since}{}", s(h, "text")), "tone": "alert", "label": "插件管理:毛病"})
+        }));
+        kids.push(json!({"type": "split", "label": "插件管理:详情",
+            "left": [{"type": "list", "key": "rows", "label": "插件列表", "children": self.rows(view.sel.as_deref())}],
+            "right": self.detail(view)}));
+        json!({"type": "page", "children": kids})
+    }
+
+    /// 把一个视图该显示的发出去，没变就不发。
     fn render(&mut self, cx: &Ctx<Mgr>, view: u64) -> Result<(), Error> {
         let Some(v) = self.views.get(&view) else { return Ok(()) };
-        let rows = self.rows(v.sel.as_deref());
-        let health: Vec<Value> = self
-            .health
-            .iter()
-            .map(|h| json!({"since": h["since_unix_ms"].as_u64().map(|t| format!("{} 起", clock(t))).unwrap_or_default(), "text": s(h, "text")}))
-            .collect();
-        let props: [(&'static str, Value); 4] = [
-            ("counts", json!(self.counts())),
-            ("health", json!(health)),
-            ("d", self.detail(v)),
-            ("log-first", json!(v.log_first)),
-        ];
-        let log: Vec<Value> = v.log.iter().map(|l| log_line(l)).collect();
-        let v = self.views.get_mut(&view).expect("刚找到");
-        for (k, val) in props.into_iter().chain([("log", json!(log))]) {
-            if v.props.get(k) != Some(&val) {
-                cx.set(view, k, &val)?;
-                v.props.insert(k, val);
-            }
+        let page = self.page(v);
+        if v.sent != page {
+            cx.ui(view, &page)?;
+            self.views.get_mut(&view).expect("刚找到").sent = page;
         }
-        if v.rows.len() != rows.len() {
-            cx.list_reset(view, "rows", &rows)?;
-        } else {
-            for (i, (a, b)) in v.rows.iter().zip(&rows).enumerate() {
-                if a != b {
-                    cx.list_row(view, "rows", i as u32, b)?;
-                }
-            }
-        }
-        v.rows = rows;
         Ok(())
     }
 
@@ -458,7 +479,7 @@ impl Mgr {
     }
 
     /// 启用：你放进来的插件第一次启用先问一声（E10）。要不要问、框上写什么，看记录里核心给的 `ask`；
-    /// 答了「启用」时把框上那一份的 `copy` 带上，核心核对过还是那一份才启用（任务 18）。
+    /// 答了「启用」时把框上那一份的 `copy` 带上，核心核对过还是那一份才启用。
     fn enable(&mut self, cx: &Ctx<Mgr>, view: u64, key: &str) -> Result<(), Error> {
         let Some(r) = self.recs.get(key) else { return Ok(()) };
         let (id, name) = (s(r, "id").to_string(), name_of(r));
@@ -545,12 +566,19 @@ impl Mgr {
         if !(method == "disable" && self.recs.get(key).is_some_and(|r| s(r, "state") == "gone")) {
             self.opt.insert(key.into(), show);
         }
-        let (key, name) = (key.to_string(), name.to_string());
+        let (key, name, rid) = (key.to_string(), name.to_string(), id.to_string());
         let args = match copy {
             Some(c) => json!({"id": id, "copy": c}),
             None => json!({"id": id}),
         };
         cx.call_then(CAP, method, args, move |m, cx, r| {
+            // 写进日志：出了问题好查，检查也看它（m_action_failed）
+            let code = match &r {
+                Ok(_) => "ok".to_string(),
+                Err(Error::Remote(c)) => c.code.clone(),
+                Err(e) => e.to_string(),
+            };
+            eprintln!("{method} {rid} 的回包：{code}");
             if m.opt.get(&key) == Some(&show) {
                 m.opt.remove(&key);
             }
@@ -650,12 +678,6 @@ fn main() {
         .on("toggle", |m, cx, view, args| {
             let key = args.first().and_then(Value::as_str).unwrap_or("").to_string();
             let on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-            // 界面上的开关已经自己拨过去了：这一行一定重发一次，回到该显示的样子
-            if let Some(v) = m.views.get_mut(&view) {
-                for row in v.rows.iter_mut().filter(|r| s(r, "key") == key) {
-                    *row = Value::Null;
-                }
-            }
             let Some(r) = m.recs.get(&key) else { return m.render(cx, view) };
             if r["fixed"] == true {
                 // 固定的插件不画开关；万一点到了也不发 call
@@ -668,6 +690,7 @@ fn main() {
                 _ => m.render(cx, view),
             }
         })
+        // 卡片、详情里的按钮：参数是按钮上的字
         .on("act", |m, cx, view, args| {
             let what = args.first().and_then(Value::as_str).unwrap_or("");
             let Some(key) = m.views.get(&view).and_then(|v| v.sel.clone()) else {

@@ -1,0 +1,722 @@
+//! 工作区总览插件（`finyard.workspaces`）：登记的 git 仓库、它们的工作区（`git worktree`）、全部代理的会话，按 5 态放在一张表里。
+//!
+//! - 会话经 `finyard_chat::fleet` 从全部 `agent` 提供方拿，只看不改；打开、开新对话请对话插件做（`finyard_chat::jump`）。
+//! - 工作区只经核心的 `host.worktree` 列、建、看、删，自己不跑 `git`。核心同时最多跑 4 个，这里最多占 2 个，
+//!   回 `busy` 的等一会儿再来；人点的排在定时刷新的前面。
+//! - 清理工作区分两步：先普通确认，不带 `force` 去删；核心说有没提交的改动，再给人看有多少、要人再点一次危险确认，
+//!   而且真删之前再看一眼，和给人看的不一样就重新问。
+//! - 没开视图时不问 `git`、不画，只收会话的事件。
+use finyard_chat::fleet::{self, Fleet, Moved, Owner};
+use finyard_chat::jump::{self, Jump};
+use finyard_chat::place::git_root;
+use finyard_chat::{code, now_ms, s, why};
+use finyard_plugin::agent::State5;
+use finyard_plugin::proto::Level;
+use finyard_plugin::serde_json::{Value, json};
+use finyard_plugin::{Answer, App, Ctx, Error};
+use finyard_workspaces::{Board, Key, Repo, Since, Status, Wt, name_all, repos, ui};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const WORKTREE: &str = "host.worktree";
+/// 核心一次最多 50 秒，协议说自己的超时设到 60 秒。
+const GIT_WAIT: Duration = Duration::from_secs(60);
+/// 同时最多几个 `host.worktree` 的调用。
+const GIT_AT_ONCE: usize = 2;
+/// 回 `busy` 以后隔多久再来、最多来几次。
+const BUSY_WAIT: Duration = Duration::from_millis(500);
+const BUSY_TRIES: u32 = 40;
+/// 开着视图时隔多久把全部工作区问一遍（人在别处用 `git` 改的也跟得上）。
+const ROUND: Duration = Duration::from_secs(60);
+/// 有东西变了就马上画，但两次之间至少隔这么久：会话出字时摘要来得很密，合在一起画。
+const DRAW_GAP: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(250);
+/// 请对话插件打开以后等多久还没拿走，就告诉人自己去开一个对话分区。
+const JUMP_WAIT: Duration = Duration::from_millis(1500);
+/// 每个提供方自己往下拿几页会话。再早的在对话插件里翻。
+const PAGES: usize = 5;
+
+type Then = Box<dyn FnOnce(&mut Ws, &Ctx<Ws>, Result<Value, Error>) -> Result<(), Error>>;
+
+/// 一个排着的 `host.worktree` 调用。
+struct Git {
+    method: &'static str,
+    args: Value,
+    tries: u32,
+    /// 回过 `busy` 的，到这时才再来
+    after: Option<Instant>,
+    then: Then,
+}
+
+/// 「新建工作区」那张表。
+#[derive(Clone, Default)]
+struct Form {
+    root: String,
+    branch: String,
+    err: String,
+    /// 正在建
+    busy: bool,
+}
+
+#[derive(Default)]
+struct View {
+    /// 0 会话（5 态总览）、1 工作区（按仓库）
+    tab: i64,
+    sel: String,
+    form: Option<Form>,
+    /// 开一次表加一：主程序把输入框清空、给它焦点
+    form_seq: i64,
+    /// 上次发出去的那棵树
+    tree: Value,
+}
+
+#[derive(Default)]
+struct Ws {
+    fleet: Fleet,
+    since: Since,
+    repos: Vec<Repo>,
+    /// 自己的数据目录。`None` 是没有（不是主程序起的）或者不能写，这次登记的只在内存里
+    dir: Option<PathBuf>,
+    /// 启动时读登记出的错，等有视图了再说
+    trouble: Option<String>,
+    views: BTreeMap<u64, View>,
+    git: VecDeque<Git>,
+    running: usize,
+    /// 正在建的路径：几个一起建时不撞名
+    making: HashSet<String>,
+    /// 正在清理的工作区
+    cleaning: HashSet<String>,
+    round: Option<Instant>,
+    dirty: bool,
+    drawn: Option<Instant>,
+    /// 上次因为有东西变了而画的时刻。每秒走字的那次不算：不然正好撞上的变化要白等一轮
+    changed_at: Option<Instant>,
+    jumped: Option<(PathBuf, Instant)>,
+}
+
+impl Owner for Ws {
+    fn fleet(&mut self) -> &mut Fleet {
+        &mut self.fleet
+    }
+
+    fn fleet_changed(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        // 刚干完活的会话：它那个工作区多半有了新改动
+        let done = self.since.track(&self.fleet, now_ms());
+        if !done.is_empty() && !self.views.is_empty() {
+            let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+            let paths: Vec<String> = done.iter().filter_map(|id| b.find_sess(id)?.wt).map(|at| b.wt(at).path.clone()).collect();
+            for p in paths {
+                self.look(cx, p)?;
+            }
+        }
+        self.changed(cx)
+    }
+}
+
+impl Ws {
+    // ---------------- 画 ----------------
+
+    /// 有东西变了：离上次画够久就现在画，不够的等下一次 `tick`。
+    fn changed(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        if self.changed_at.is_some_and(|t| t.elapsed() < DRAW_GAP) {
+            self.dirty = true;
+            return Ok(());
+        }
+        self.changed_at = Some(Instant::now());
+        self.draw(cx)
+    }
+
+    fn draw(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        self.dirty = false;
+        if self.views.is_empty() {
+            return Ok(());
+        }
+        self.drawn = Some(Instant::now());
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        let (counts, banner) = (b.counts(), self.fleet.banner(None));
+        for (view, v) in &mut self.views {
+            let rows = if v.tab == 0 { b.overview(&v.sel) } else { b.spaces(&v.sel) };
+            let form = v.form.as_ref().map(|f| ui::Form {
+                repos: self.repos.iter().map(|r| (r.root.as_str(), r.name.as_str())).collect(),
+                root: &f.root,
+                named: !f.branch.is_empty(),
+                busy: f.busy,
+                path: repos::plan(&f.root, &f.branch, |p| taken(&self.making, p)).unwrap_or_default(),
+                err: &f.err,
+                seq: v.form_seq,
+            });
+            let tree = ui::page(&ui::Page {
+                tab: v.tab,
+                counts: &counts,
+                banner: &banner,
+                rows: &rows,
+                detail: &b.detail(&v.sel),
+                form,
+            });
+            if v.tree != tree {
+                cx.ui(*view, &tree)?;
+                v.tree = tree;
+            }
+        }
+        Ok(())
+    }
+
+    /// 每 250 毫秒：攒着的画出来，「干了 40 秒」一秒走一次；到点的重试和刷新。
+    fn tick(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        self.pump(cx)?;
+        if let Some((dir, _)) = self.jumped.take_if(|j| j.1.elapsed() >= JUMP_WAIT)
+            && jump::waiting(&dir)
+        {
+            cx.notify(Level::Info, "在任意一个分区里选「对话」，就会直接打开")?;
+        }
+        if self.views.is_empty() {
+            return Ok(());
+        }
+        if self.round.is_none_or(|t| t.elapsed() >= ROUND) {
+            self.refresh(cx)?;
+        }
+        if self.dirty || self.drawn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.draw(cx)
+        } else {
+            Ok(())
+        }
+    }
+
+    // ---------------- 调 host.worktree ----------------
+
+    /// 排一个。`first` 是人点的，放在最前面。同样的问法（`list`、`status`）已经排着的不再排。
+    fn ask(&mut self, cx: &Ctx<Ws>, first: bool, method: &'static str, args: Value, then: Then) -> Result<(), Error> {
+        let g = Git {
+            method,
+            args,
+            tries: 0,
+            after: None,
+            then,
+        };
+        if first {
+            self.git.push_front(g);
+        } else if !self.git.iter().any(|x| x.method == g.method && x.args == g.args) {
+            self.git.push_back(g);
+        }
+        self.pump(cx)
+    }
+
+    /// 有空位就发出去。
+    fn pump(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        let now = Instant::now();
+        while self.running < GIT_AT_ONCE
+            && let Some(i) = self.git.iter().position(|g| g.after.is_none_or(|t| t <= now))
+        {
+            let g = self.git.remove(i).expect("刚找到");
+            self.running += 1;
+            cx.call_then_timeout(WORKTREE, g.method, g.args.clone(), GIT_WAIT, move |m: &mut Ws, cx, r| {
+                m.running -= 1;
+                match r {
+                    // 别人占满了：放回去等一会儿
+                    Err(e) if code(&e) == "busy" && g.tries < BUSY_TRIES => m.git.push_front(Git {
+                        tries: g.tries + 1,
+                        after: Some(Instant::now() + BUSY_WAIT),
+                        ..g
+                    }),
+                    r => (g.then)(m, cx, r)?,
+                }
+                m.pump(cx)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 全部仓库重问一遍。
+    fn refresh(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        self.round = Some(Instant::now());
+        let roots: Vec<String> = self.repos.iter().map(|r| r.root.clone()).collect();
+        roots.into_iter().try_for_each(|r| self.reload(cx, r))
+    }
+
+    /// 问一个仓库有哪些工作区，接着问每一个的状态。
+    fn reload(&mut self, cx: &Ctx<Ws>, root: String) -> Result<(), Error> {
+        let args = json!({"repo_root": root});
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            // 问的时候人把它取消登记了
+            let Some(repo) = m.repos.iter_mut().find(|x| x.root == root) else {
+                return Ok(());
+            };
+            match r {
+                Ok(v) => {
+                    repo.take_list(&v);
+                    let paths: Vec<String> = repo.wts.iter().filter(|w| !w.gone).map(|w| w.path.clone()).collect();
+                    for p in paths {
+                        m.look(cx, p)?;
+                    }
+                }
+                Err(e) => repo.err = explain(&e),
+            }
+            m.changed(cx)
+        };
+        self.ask(cx, false, "list", args, Box::new(then))
+    }
+
+    /// 问一个工作区的状态。
+    fn look(&mut self, cx: &Ctx<Ws>, path: String) -> Result<(), Error> {
+        let args = json!({"worktree_path": path});
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            let Some(w) = m.repos.iter_mut().flat_map(|x| &mut x.wts).find(|w| w.path == path) else {
+                return Ok(());
+            };
+            match r {
+                Ok(v) => w.take_status(&v),
+                Err(e) => (w.st, w.err) = (None, explain(&e)),
+            }
+            m.changed(cx)
+        };
+        self.ask(cx, false, "status", args, Box::new(then))
+    }
+
+    // ---------------- 仓库 ----------------
+
+    /// 登记 `path` 所在的仓库。从哪个工作区、哪个子文件夹选的都一样，记的是主工作区。
+    fn adopt(&mut self, cx: &Ctx<Ws>, view: u64, path: &str) -> Result<(), Error> {
+        let Some(root) = git_root(Path::new(path)) else {
+            return cx.notify(Level::Warn, "这个文件夹不在 git 仓库里，没登记");
+        };
+        let args = json!({"repo_root": root.to_string_lossy()});
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            let v = match r {
+                Ok(v) => v,
+                Err(e) => return cx.notify(Level::Error, &format!("没登记成：{}", explain(&e))),
+            };
+            let main = s(&v["list"][0], "path").to_string();
+            if main.is_empty() {
+                return cx.notify(Level::Error, "没登记成：核心没给出主工作区");
+            }
+            if !m.repos.iter().any(|x| x.root == main) {
+                if m.repos.len() >= repos::MAX {
+                    return cx.notify(Level::Warn, &format!("最多登记 {} 个仓库，先去掉用不着的", repos::MAX));
+                }
+                m.repos.push(Repo::new(&main));
+                name_all(&mut m.repos);
+                m.save(cx)?;
+            }
+            if let Some(v) = m.views.get_mut(&view) {
+                (v.tab, v.sel) = (1, String::new());
+            }
+            let repo = m.repos.iter_mut().find(|x| x.root == main).expect("刚登记");
+            repo.take_list(&v);
+            if let (Some(w), Some(v)) = (repo.wts.first(), m.views.get_mut(&view)) {
+                v.sel = format!("w:{}", w.id);
+            }
+            let paths: Vec<String> = repo.wts.iter().filter(|w| !w.gone).map(|w| w.path.clone()).collect();
+            for p in paths {
+                m.look(cx, p)?;
+            }
+            m.draw(cx)
+        };
+        self.ask(cx, true, "list", args, Box::new(then))
+    }
+
+    /// 不再登记：只是不列了，仓库和工作区一个文件都不动。
+    fn forget(&mut self, cx: &Ctx<Ws>, root: &str) -> Result<(), Error> {
+        self.repos.retain(|r| r.root != root);
+        name_all(&mut self.repos);
+        self.save(cx)?;
+        self.draw(cx)
+    }
+
+    fn save(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let roots: Vec<&str> = self.repos.iter().map(|r| r.root.as_str()).collect();
+        match repos::save(dir, &roots) {
+            Ok(()) => Ok(()),
+            Err(e) => cx.notify(Level::Error, &format!("登记的仓库没存上，下次启动要重新登记：{e}")),
+        }
+    }
+
+    // ---------------- 新建 ----------------
+
+    /// 打开「新建工作区」。仓库默认用选中那一行的。
+    fn form(&mut self, cx: &Ctx<Ws>, view: u64) -> Result<(), Error> {
+        let Some(v) = self.views.get(&view) else { return Ok(()) };
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        let at = match Key::parse(&v.sel) {
+            Key::Sess(id) => b.find_sess(&id).and_then(|x| x.wt).map(|at| at.0),
+            Key::Wt(id) => b.find_wt(id).map(|at| at.0),
+            Key::Repo(root) => self.repos.iter().position(|r| r.root == root),
+            Key::None => None,
+        };
+        let Some(root) = self.repos.get(at.unwrap_or(0)).map(|r| r.root.clone()) else {
+            return cx.notify(Level::Info, "先登记一个仓库");
+        };
+        let v = self.views.get_mut(&view).expect("刚看过");
+        v.form = Some(Form { root, ..Form::default() });
+        v.form_seq += 1;
+        self.draw(cx)
+    }
+
+    /// 建一个工作区。`chat` 是建好就在里面开新对话。
+    fn create(&mut self, cx: &Ctx<Ws>, view: u64, branch: &str, base: &str, chat: bool) -> Result<(), Error> {
+        let Some(f) = self.views.get_mut(&view).and_then(|v| v.form.as_mut()).filter(|f| !f.busy) else {
+            return Ok(());
+        };
+        let (branch, base, root) = (branch.trim().to_string(), base.trim(), f.root.clone());
+        f.branch.clone_from(&branch);
+        let making = &self.making;
+        let Some(path) = repos::plan(&root, &branch, |p| taken(making, p)) else {
+            f.err = if branch.is_empty() {
+                "写一个分支名".into()
+            } else {
+                "这个分支名排不出文件夹名，换一个".into()
+            };
+            return self.draw(cx);
+        };
+        (f.busy, f.err) = (true, String::new());
+        let mut args = json!({"repo_root": root, "branch": branch, "path": path});
+        if !base.is_empty() {
+            args["base"] = json!(base);
+        }
+        self.making.insert(path.clone());
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            m.making.remove(&path);
+            let v = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    let text = explain(&e);
+                    // 表还开着就写在表里，关了的（人走开了）发通知
+                    match m.views.get_mut(&view).and_then(|v| v.form.as_mut()).filter(|f| f.busy) {
+                        Some(f) => (f.busy, f.err) = (false, text),
+                        None => cx.notify(Level::Error, &format!("工作区 {branch} 没建成：{text}"))?,
+                    }
+                    // 超时的可能其实建好了：重问一遍
+                    m.reload(cx, root)?;
+                    return m.draw(cx);
+                }
+            };
+            let mut w = Wt {
+                id: s(&v, "wt_id").into(),
+                path: s(&v, "path").into(),
+                ..Wt::default()
+            };
+            w.take_status(&v);
+            let (id, cwd) = (w.id.clone(), w.path.clone());
+            if let Some(repo) = m.repos.iter_mut().find(|x| x.root == root)
+                && !repo.wts.iter().any(|x| x.id == id)
+            {
+                repo.wts.push(w);
+            }
+            if let Some(v) = m.views.get_mut(&view).filter(|v| v.form.as_ref().is_some_and(|f| f.busy)) {
+                v.form = None;
+                (v.tab, v.sel) = (1, format!("w:{id}"));
+            }
+            m.reload(cx, root)?;
+            if chat {
+                m.jump(cx, Jump::New { cwd })?;
+            }
+            m.draw(cx)
+        };
+        self.ask(cx, true, "create", args, Box::new(then))?;
+        self.draw(cx)
+    }
+
+    // ---------------- 清理 ----------------
+
+    /// 清理一个工作区，第一步：普通确认。
+    fn clean(&mut self, cx: &Ctx<Ws>, view: u64, id: &str) -> Result<(), Error> {
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        let Some(at) = b.find_wt(id) else { return Ok(()) };
+        let (w, root) = (b.wt(at), &b.repos[at.0].root);
+        if w.main || self.cleaning.contains(&w.path) {
+            return Ok(());
+        }
+        let name = b.place(at);
+        let mut text = format!("会删掉文件夹：\n{}\n", w.path);
+        text += &if w.detached {
+            format!(
+                "它不在任何分支上（{}）：只在这里提交过的，删了以后很难找回来。要留就先取消，给它建一个分支。",
+                w.name
+            )
+        } else {
+            format!("分支 {} 和已经提交的都留着。", w.name)
+        };
+        // 这些不算改动，核心不会拦，得先说
+        text += "\n被 git 忽略的文件（例如 .env、编译出来的）会一起删掉。";
+        // 进程还在的会话，和其中正忙着的
+        let live = b.here(at).filter(|x| x.st != State5::Stopped).count();
+        let busy = b.here(at).filter(|x| !matches!(x.st, State5::Stopped | State5::Idle)).count();
+        if busy > 0 {
+            text += &format!("\n\n有 {busy} 个会话正在里面干活或者等着，删了它们接着干会出错。");
+        } else if live > 0 {
+            text += &format!("\n\n里面有 {live} 个会话的进程还开着，删了以后接着说话会出错。");
+        }
+        let t = Target {
+            view,
+            root: root.clone(),
+            path: w.path.clone(),
+            name: name.clone(),
+            left: if w.detached { "" } else { "，分支还在" },
+        };
+        cx.confirm(
+            view,
+            &format!("清理工作区 {name}？"),
+            &text,
+            &["清理", "取消"],
+            (busy > 0 || w.detached).then_some(0),
+            Some(1),
+            move |m: &mut Ws, cx, a| if a == Answer::Button(0) { m.remove(cx, t, false) } else { Ok(()) },
+        )?;
+        Ok(())
+    }
+
+    /// 真的去删。`force` 只在人答过第二个确认框以后才是真。
+    fn remove(&mut self, cx: &Ctx<Ws>, t: Target, force: bool) -> Result<(), Error> {
+        if !self.cleaning.insert(t.path.clone()) {
+            return Ok(());
+        }
+        let args = json!({"repo_root": t.root, "path": t.path, "force": force});
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            m.cleaning.remove(&t.path);
+            match r {
+                Ok(_) => {
+                    for x in &mut m.repos {
+                        x.wts.retain(|w| w.path != t.path);
+                    }
+                    cx.notify(Level::Info, &format!("清理好了：{}{}", t.name, t.left))?;
+                    m.reload(cx, t.root)?;
+                    m.draw(cx)
+                }
+                Err(e) if code(&e) == "dirty" => m.recheck(cx, t, None),
+                Err(e) => {
+                    cx.notify(Level::Error, &format!("{} 没清理：{}", t.name, explain(&e)))?;
+                    m.reload(cx, t.root)
+                }
+            }
+        };
+        self.ask(cx, true, "remove", args, Box::new(then))
+    }
+
+    /// 有没提交的改动：看现在有多少，给人看、要人再点一次。`seen` 是人刚点了「删」的那一份，和现在一样才真删。
+    fn recheck(&mut self, cx: &Ctx<Ws>, t: Target, seen: Option<Status>) -> Result<(), Error> {
+        let args = json!({"worktree_path": t.path});
+        let then = move |m: &mut Ws, cx: &Ctx<Ws>, r: Result<Value, Error>| {
+            let now = match r {
+                Ok(v) => Status::from_value(&v),
+                Err(e) => return cx.notify(Level::Error, &format!("{} 没清理：看不了有哪些改动，{}", t.name, explain(&e))),
+            };
+            if now.changes.total() == 0 {
+                return m.remove(cx, t, false);
+            }
+            if seen.as_ref() == Some(&now) {
+                return m.remove(cx, t, true);
+            }
+            let text = format!(
+                "{}\n{}{}。\n\n删了找不回来。想留着就先取消，提交以后再清理。",
+                t.path,
+                if seen.is_some() { "刚才又变了，现在是：" } else { "" },
+                now.changes.text()
+            );
+            let title = format!("{} 有没提交的改动，连它们一起删？", t.name);
+            let (view, name) = (t.view, t.name.clone());
+            let then = move |m: &mut Ws, cx: &Ctx<Ws>, a| if a == Answer::Button(0) { m.recheck(cx, t, Some(now)) } else { Ok(()) };
+            match cx.confirm(view, &title, &text, &["连改动一起删", "取消"], Some(0), Some(1), then) {
+                Ok(_) => Ok(()),
+                // 视图关了，没地方问：不删
+                Err(_) => cx.notify(Level::Warn, &format!("{name} 没清理：有没提交的改动")),
+            }
+        };
+        self.ask(cx, true, "status", args, Box::new(then))
+    }
+
+    // ---------------- 去对话插件 ----------------
+
+    fn jump(&mut self, cx: &Ctx<Ws>, j: Jump) -> Result<(), Error> {
+        let Some(dir) = jump::chat_inbox() else {
+            return cx.notify(Level::Warn, "对话插件没起来，去插件管理看看");
+        };
+        if let Err(e) = jump::send(&dir, &j) {
+            return cx.notify(Level::Error, &format!("没法请对话插件打开：{e}"));
+        }
+        self.jumped = Some((dir, Instant::now()));
+        Ok(())
+    }
+
+    fn open(&mut self, cx: &Ctx<Ws>, key: &str) -> Result<(), Error> {
+        match Key::parse(key) {
+            Key::Sess(id) if self.fleet.sum(&id).is_some() => self.jump(cx, Jump::Open(id)),
+            _ => Ok(()),
+        }
+    }
+
+    /// 详情里的按钮。
+    fn act(&mut self, cx: &Ctx<Ws>, view: u64, what: &str) -> Result<(), Error> {
+        let Some(sel) = self.views.get(&view).map(|v| v.sel.clone()) else {
+            return Ok(());
+        };
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        // 选中那一行的文件夹、工作区、仓库
+        let (cwd, at) = match Key::parse(&sel) {
+            Key::Sess(id) => b.find_sess(&id).map_or((String::new(), None), |x| (s(x.sm, "cwd").to_string(), x.wt)),
+            Key::Wt(id) => b.find_wt(id).map_or((String::new(), None), |at| (b.wt(at).path.clone(), Some(at))),
+            _ => (String::new(), None),
+        };
+        let wt = at.map(|at| b.wt(at).id.clone());
+        let root = match Key::parse(&sel) {
+            Key::Repo(r) => Some(r.to_string()),
+            _ => at.map(|at| b.repos[at.0].root.clone()),
+        };
+        match what {
+            "open" => self.open(cx, &sel),
+            "chat" if !cwd.is_empty() => self.jump(cx, Jump::New { cwd }),
+            "adopt" if !cwd.is_empty() => self.adopt(cx, view, &cwd),
+            "clean" => wt.map_or(Ok(()), |id| self.clean(cx, view, &id)),
+            "forget" => root.map_or(Ok(()), |r| self.forget(cx, &r)),
+            "goto" => {
+                if let (Some(id), Some(v)) = (wt, self.views.get_mut(&view)) {
+                    (v.tab, v.sel) = (1, format!("w:{id}"));
+                }
+                self.draw(cx)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// 要清理的那一个。人答确认框要好一会儿，中间列表可能变了，所以认路径不认第几个。
+struct Target {
+    view: u64,
+    root: String,
+    path: String,
+    name: String,
+    /// 清理好以后补的那半句
+    left: &'static str,
+}
+
+/// 这个路径不能用：磁盘上有了（断头的符号链接也算），或者正在建。
+fn taken(making: &HashSet<String>, p: &str) -> bool {
+    making.contains(p) || std::fs::symlink_metadata(p).is_ok()
+}
+
+/// `host.worktree` 的错误说成人看得懂的。核心的话已经说清楚的照用。
+fn explain(e: &Error) -> String {
+    match (code(e), e) {
+        ("branch_exists", _) => "这个分支已经有了。起点空着就会签出它".into(),
+        ("busy", _) => "别的 git 操作占满了，等一会儿再试".into(),
+        ("denied" | "unknown_cap", _) => "核心不让用工作区能力，去插件管理看看".into(),
+        ("no_git", _) => "本机没有 git，或者版本太旧（要 2.36 以上）".into(),
+        (_, Error::Timeout) => "等了一分钟没回音".into(),
+        _ => why(e),
+    }
+}
+
+fn arg(a: &[Value], i: usize) -> &str {
+    a.get(i).and_then(Value::as_str).unwrap_or("")
+}
+
+fn main() {
+    let dir = std::env::var_os("FINYARD_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    let mut ws = Ws { dir, ..Ws::default() };
+    ws.fleet.eager = PAGES;
+    match ws.dir.as_deref().map_or(Ok(vec![]), repos::load) {
+        Ok(roots) => ws.repos = roots.iter().map(|r| Repo::new(r)).collect(),
+        Err(why) => ws.trouble = Some(why),
+    }
+    name_all(&mut ws.repos);
+    App::new(ws)
+        .on_open(|m, cx, view, _, _| {
+            m.views.insert(view, View::default());
+            if let Some(t) = m.trouble.take() {
+                cx.notify(Level::Warn, &t)?;
+            }
+            fleet::start_all(m, cx)?;
+            // 关着的时候没问过 git：现在补上
+            m.refresh(cx)?;
+            m.draw(cx)
+        })
+        .on_close(|m, _, view| {
+            m.views.remove(&view);
+            Ok(())
+        })
+        .on_peer(|m, cx, p| {
+            match m.fleet.peer(p) {
+                None => return Ok(()),
+                Some(Moved::Fresh) => fleet::start(m, cx, &p.id)?,
+                Some(Moved::Lost | Moved::Same) => {}
+            }
+            m.fleet_changed(cx)
+        })
+        .on_sub_event(|m, cx, sub, name, data| {
+            if m.fleet.event(sub, name, data).is_some() {
+                m.fleet_changed(cx)
+            } else {
+                Ok(())
+            }
+        })
+        .on_unsub(|m, cx, sub, reason| if m.fleet.unsub(sub, reason).is_some() { m.changed(cx) } else { Ok(()) })
+        .on("show", |m, cx, view, a| {
+            let tab = a.first().and_then(Value::as_i64).unwrap_or(0);
+            if let Some(v) = m.views.get_mut(&view) {
+                (v.tab, v.form) = (tab.clamp(0, 1), None);
+            }
+            m.draw(cx)
+        })
+        .on("select", |m, cx, view, a| {
+            if let Some(v) = m.views.get_mut(&view) {
+                (v.sel, v.form) = (arg(a, 0).into(), None);
+            }
+            m.draw(cx)
+        })
+        .on("open", |m, cx, _, a| m.open(cx, arg(a, 0)))
+        .on("act", |m, cx, view, a| m.act(cx, view, arg(a, 0)))
+        // 详情里列的会话：点了在总览里选中它
+        .on("find", |m, cx, view, a| {
+            if let (Key::Sess(_), Some(v)) = (Key::parse(arg(a, 0)), m.views.get_mut(&view)) {
+                (v.tab, v.sel, v.form) = (0, arg(a, 0).into(), None);
+            }
+            m.draw(cx)
+        })
+        .on("refresh", |m, cx, _, _| m.refresh(cx))
+        .on("add-repo", |m, cx, view, _| {
+            let start = m
+                .repos
+                .last()
+                .and_then(|r| Path::new(&r.root).parent())
+                .map(|p| p.to_string_lossy().into_owned());
+            cx.pick_folder(view, "选一个本地 git 仓库", start.as_deref(), move |m: &mut Ws, cx, r| match r {
+                Ok(path) => m.adopt(cx, view, &path),
+                Err(why) => {
+                    if why != "cancel" {
+                        eprintln!("选择框没弹：{why}");
+                    }
+                    Ok(())
+                }
+            })?;
+            Ok(())
+        })
+        .on("form-open", |m, cx, view, _| m.form(cx, view))
+        .on("form-close", |m, cx, view, _| {
+            if let Some(v) = m.views.get_mut(&view) {
+                v.form = None;
+            }
+            m.draw(cx)
+        })
+        .on("form-repo", |m, cx, view, a| {
+            let root = arg(a, 0);
+            if m.repos.iter().any(|r| r.root == root)
+                && let Some(f) = m.views.get_mut(&view).and_then(|v| v.form.as_mut()).filter(|f| !f.busy)
+            {
+                (f.root, f.err) = (root.into(), String::new());
+            }
+            m.draw(cx)
+        })
+        .on("form-edit", |m, cx, view, a| {
+            if let Some(f) = m.views.get_mut(&view).and_then(|v| v.form.as_mut()).filter(|f| !f.busy) {
+                (f.branch, f.err) = (arg(a, 0).into(), String::new());
+            }
+            m.draw(cx)
+        })
+        .on("create", |m, cx, view, a| {
+            let chat = a.get(2).and_then(Value::as_bool).unwrap_or(false);
+            m.create(cx, view, arg(a, 0), arg(a, 1), chat)
+        })
+        .every(Duration::from_secs(1), fleet::tick)
+        .every(TICK, |m, cx| m.tick(cx))
+        .run();
+}

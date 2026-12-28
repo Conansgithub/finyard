@@ -3,7 +3,7 @@
 use crate::items::*;
 use crate::proc;
 use crate::store::{Store, merge_meta};
-use finyard_core::procinfo::local_day;
+use finyard_core::procinfo::{self, local_day};
 use finyard_core::reap::{self, Ident, Look};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -20,6 +20,9 @@ pub type Reply = Box<dyn FnOnce(Result<Value, Err>) + Send>;
 /// 发订阅事件：（订阅号，事件名，内容）。
 pub type Sink = Arc<dyn Fn(u64, &str, Value) + Send + Sync>;
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 一个 `claude` 退了以后，请主程序收掉它的后代：（进程号，唯一编号）。不等回答。
+pub type Reap = Arc<dyn Fn(i32, u64) + Send + Sync>;
 
 /// 插件的错误码（Q2）和小库的 `down`。
 #[derive(Debug, Clone, PartialEq)]
@@ -58,7 +61,7 @@ pub struct Timing {
     pub path_wait: Duration,
     /// 测试入口：读存盘时每本底账之前先睡这么久（`FINYARD_CLAUDE_LOAD_DELAY_MS`，平常 0）
     pub load_delay: Duration,
-    /// 会改东西的调用排了这么久才轮到，就不做了：调用方多半已经超时、把字还给人了（审查 r2 q2 第 3 条）
+    /// 会改东西的调用排了这么久才轮到，就不做了：调用方多半已经超时、把字还给人了
     pub stale_call: Duration,
 }
 
@@ -94,6 +97,8 @@ pub struct Config {
     pub log: Log,
     /// 和 claude 之间的每一行（`>` 发出、`<` 收到）。只给真 claude 的先验用，插件里不开
     pub trace: Option<Log>,
+    /// 插件里接到 `host.procs` 的 `reap`；没有就不调
+    pub reap: Option<Reap>,
 }
 
 impl Config {
@@ -125,6 +130,7 @@ impl Config {
             },
             log,
             trace: None,
+            reap: None,
         }
     }
 }
@@ -144,7 +150,7 @@ enum Msg {
     Path(Option<String>),
 }
 
-/// 读线程交给管对话的线程、还没处理的行：最多这么多条、这么多字节（审查 p2 第 4 条、p3 第 5 条）。
+/// 读线程交给管对话的线程、还没处理的行：最多这么多条、这么多字节。
 /// 到了读线程就停下等，不再读 claude 的标准输出：claude 写不进管道就慢下来，插件的内存不涨。
 /// 至少放一行（一行最多 32 MiB），不然超过字节上限的一行永远交不出去。
 const IN_LINES: usize = 256;
@@ -178,12 +184,12 @@ impl Budget {
 #[derive(Clone)]
 pub struct Agent {
     tx: Sender<Msg>,
-    /// 收到 bye 就打上：读存盘读到一半也能看到，不用等读完（审查 r2 q2 第 3 条）
+    /// 收到 bye 就打上：读存盘读到一半也能看到，不用等读完
     bye: Arc<AtomicBool>,
 }
 
 impl Agent {
-    /// 起管对话的线程，读存盘（Q1「插件起来时」）在那个线程上做，不占握手的时限（审查 p3 第 9 条）。
+    /// 起管对话的线程，读存盘（Q1「插件起来时」）在那个线程上做，不占握手的时限。
     /// 读完之前来的调用、订阅、bye 在通道里排着，读完按先后处理。
     pub fn start(cfg: Config, sink: Sink) -> std::io::Result<Agent> {
         let (tx, rx) = mpsc::channel();
@@ -259,7 +265,7 @@ const SHOWN_QS: usize = 4;
 const SHOWN_OPTS: usize = 6;
 /// 选择题的答案合起来最多这么多字节。
 const ANSWER_MAX: usize = 1 << 20;
-/// claude 给的编号（`request_id`、工具的 `id`）最长这么多字节：要拿来对，不能截短，超了不认（审查 p2 第 6 条、p3 第 8 条）。
+/// claude 给的编号（`request_id`、工具的 `id`）最长这么多字节：要拿来对，不能截短，超了不认。
 const ID_MAX: usize = 256;
 
 /// Q8：不发的命令。
@@ -325,7 +331,7 @@ enum Req {
     Init,
     Check,
     Interrupt,
-    /// 成功了才记成选的模型（审查 p2 第 14 条）
+    /// 成功了才记成选的模型
     SetModel(String),
 }
 
@@ -338,7 +344,9 @@ struct Proc {
     reqs: HashMap<String, Req>,
     stop: Option<Stop>,
     saved: Vec<Ident>,
-    /// 进程退了、收完了：让读线程别再等（脱离出去的后代可能还拿着标准输出，审查 p3 第 13 条）
+    /// 起来时记下的唯一编号（`reap` 要它；查不到就不调）
+    uid: Option<u64>,
+    /// 进程退了、收完了：让读线程别再等
     read_cancel: Arc<AtomicBool>,
     termed: bool,
     eof: bool,
@@ -370,12 +378,12 @@ struct Conv {
     items: Option<Vec<Map<String, Value>>>,
     rev: u64,
     dirty: BTreeSet<u64>,
-    /// 还没写进底账的条目（写盘失败了，留着重试，审查 p2 第 7 条、p3 第 1 条）
+    /// 还没写进底账的条目
     unsaved: BTreeSet<u64>,
     /// 上一次写盘失败的原因；写成了就清掉
     save_err: Option<String>,
     /// 还没写成的结账：`turn_end` 的 n → 结账那一刻要一起写的 meta（Q5 第 1 步）。
-    /// 每笔带着自己的基数，连着几轮写不进去也不会拆开（审查 r2 q2 第 1 条、q3 第 4 条）
+    /// 每笔带着自己的基数，连着几轮写不进去也不会拆开
     bills: BTreeMap<u64, Map<String, Value>>,
     pending: BTreeMap<u64, String>,
     turns: u64,
@@ -394,9 +402,9 @@ struct Conv {
     interrupted: bool,
     turn_seq: u64,
     turn_t0: Instant,
-    /// 交给 claude 的这一句（排队号，字）：放回排队时用原来的号（审查 p2 第 12 条）
+    /// 交给 claude 的这一句（排队号，字）：放回排队时用原来的号
     current: Option<(u64, String)>,
-    /// 启动中换的模型：起来以后按模型列表查过再发 set_model，成功了才记（审查 p2 第 13 条、r2 q2 第 4 条）
+    /// 启动中换的模型：起来以后按模型列表查过再发 set_model，成功了才记
     model_pending: Option<String>,
     queue: VecDeque<(u64, String)>,
     next_qid: u64,
@@ -640,9 +648,9 @@ struct Eng {
     timers: Vec<(Instant, Timer)>,
     /// 登录 shell 的 PATH：`None` 还在问；`Some(None)` 问完了没拿到
     path: Option<Option<String>>,
-    /// 收到 bye 时让问 PATH 的那个线程马上收掉登录 shell（审查 p3 第 6 条）
+    /// 收到 bye 时让问 PATH 的那个线程马上收掉登录 shell
     path_cancel: Arc<AtomicBool>,
-    /// 等 PATH 问完才能起 claude 的对话（审查 p2 第 1 条：等它，但不卡住管对话的线程）
+    /// 等 PATH 问完才能起 claude 的对话
     path_waiting: Vec<String>,
     next_gen: u64,
     next_req: u64,
@@ -731,7 +739,7 @@ impl Eng {
             if !self.cfg.timing.load_delay.is_zero() {
                 std::thread::sleep(self.cfg.timing.load_delay);
             }
-            // 读两本底账之间看一次 bye：读得很慢时也能及时关（审查 r2 q2 第 3 条）
+            // 读两本底账之间看一次 bye：读得很慢时也能及时关
             if self.bye_flag.load(Ordering::SeqCst) {
                 self.load_aborted = true;
                 return read;
@@ -797,7 +805,7 @@ impl Eng {
 
     /// 用到才读进内存。读进来时底账里没收尾的一律收尾（Q1）。
     /// 读不了就回错，这个对话不读进来、也不往底账追加：不能当成一本空底账，
-    /// 不然新条目从 n=1 写起，以后重读时盖掉原来的（审查 p2 第 8 条、p3 第 2 条）。
+    /// 不然新条目从 n=1 写起，以后重读时盖掉原来的。
     fn ensure_loaded(&mut self, id: &str) -> Result<(), Err> {
         let Some(c) = self.convs.get_mut(id) else { return Ok(()) };
         c.last_used = Instant::now();
@@ -878,7 +886,7 @@ impl Eng {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            // 调用、订阅不提前发 delta（出字合并照样 33 毫秒一条，审查 p2 第 17 条）：
+            // 调用、订阅不提前发 delta
             // 给出去的条目去掉还没发的那段字，那段字之后照样以 delta 接上（`snap`）
             Msg::Call(_, _, reply, _) | Msg::Sub(_, _, _, reply) if self.load_aborted => {
                 reply(Err(err("down", "Claude Code 插件在关")));
@@ -886,7 +894,7 @@ impl Eng {
             Msg::Call(method, args, reply, at) => {
                 self.flush_all();
                 // 会改东西的调用排得太久（读存盘慢、机器很忙）：调用方的时限多半已经过了，字已经还给人，
-                // 再做就发两遍。不做，回 broken，对话插件把字还到输入框、弹「没发出去」（审查 r2 q2 第 3 条）
+                // 再做就发两遍。不做，回 broken，对话插件把字还到输入框、弹「没发出去」
                 let waited = at.elapsed();
                 let r = if !matches!(method.as_str(), "history" | "list") && waited >= self.cfg.timing.stale_call {
                     self.log(&format!("调用 {method} 排了 {} ms 才轮到，不做", waited.as_millis()));
@@ -993,7 +1001,7 @@ impl Eng {
 
     /// 每秒一次：空着停、从内存放掉、动静条往左挪。
     fn tick(&mut self) {
-        // 过了午夜：今天的花费从 0 起，info 变了会发出去（审查 p2 第 16 条）
+        // 过了午夜：今天的花费从 0 起，info 变了会发出去
         self.roll_day();
         let t = self.cfg.timing.clone();
         let ids: Vec<String> = self.convs.keys().cloned().collect();
@@ -1019,7 +1027,7 @@ impl Eng {
                 && c.queue.is_empty()
                 && c.dirty.is_empty()
                 && c.unsaved.is_empty()
-                // 只有 meta 没存成也不放：下次读回来会是旧的（审查 r2 q2 第 6 条）
+                // 只有 meta 没存成也不放：下次读回来会是旧的
                 && c.meta_new.is_empty()
                 && c.bills.is_empty()
                 && c.save_err.is_none()
@@ -1066,7 +1074,7 @@ impl Eng {
             c.pending.remove(&n);
             let it = &mut c.items.as_mut().unwrap()[n as usize - 1];
             it.insert("rev".into(), rev.into());
-            // 各字段都有上限（Q4），这里再兜一次：一个条目超过 128 KiB 就换成一行说明，不存、不发原样的（审查 p2 第 6 条、p3 第 8 条）
+            // 各字段都有上限（Q4），这里再兜一次：一个条目超过 128 KiB 就换成一行说明，不存、不发原样的
             if json_len(&Value::Object(it.clone())) > ITEM_MAX {
                 let kind = gs(it, "kind").to_string();
                 (self.cfg.log)(&format!("对话 {id}：条目 {n}（{kind}）超过 128 KiB，换成说明"));
@@ -1355,7 +1363,7 @@ impl Eng {
     }
 
     /// 把一句话交给 claude：占上「在忙」。进程在就写，不在就起（续上）。
-    /// 起不来：这一句放回排队的最前面（原来的号），摘要 broken（审查 p2 第 3 条、p3 第 10 条）。
+    /// 起不来：这一句放回排队的最前面（原来的号），摘要 broken。
     fn dispatch(&mut self, id: &str, text: (u64, String)) -> Result<(), Err> {
         let c = self.convs.get_mut(id).unwrap();
         c.busy = true;
@@ -1461,7 +1469,7 @@ impl Eng {
                 .and_then(Value::as_array)
                 .ok_or_else(|| err("bad_args", "选择题要给 answers"))?;
             let qs = raw.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-            // 只认给人看过的题和选项（最多 4 道、每道 6 个，Q4）；序号不许重复；单选只许一个（审查 p2 第 5 条）
+            // 只认给人看过的题和选项（最多 4 道、每道 6 个，Q4）；序号不许重复；单选只许一个
             if ans.is_empty() || ans.len() > qs.len().min(SHOWN_QS) {
                 return Err(err("bad_args", "answers 的个数不对"));
             }
@@ -1503,7 +1511,7 @@ impl Eng {
             input["answers"] = Value::Object(map);
             (json!({"behavior": "allow", "updatedInput": input}), "answered", Some(shown))
         };
-        // 整个回包先算大小，装得下才撤卡：回包带着原题、原来的输入，可能比答案大得多（审查 r2 q2 第 5 条）
+        // 整个回包先算大小，装得下才撤卡：回包带着原题、原来的输入，可能比答案大得多
         let msg = json!({"type": "control_response", "response": {"subtype": "success", "request_id": req, "response": resp}});
         if json_len(&msg) + 1 > RESP_MAX {
             return Err(err("too_long", "回给 Claude 的这一条太大了，卡片留着"));
@@ -1519,8 +1527,8 @@ impl Eng {
         Ok(json!({}))
     }
 
-    /// 换模型（Q2）。`model` 要是模型列表里的 `value`（还没拿到过列表时只查长度）；`set_model` 和 `/model` 都走这里（审查 p2 第 14 条）。
-    /// 进程在跑：发 set_model，成功了才记下。正在启动：先记下，起来以后先发 set_model 再发话（审查 p2 第 13 条）。停着：记下，下次带 `--model`。
+    /// 换模型（Q2）。`model` 要是模型列表里的 `value`（还没拿到过列表时只查长度）；`set_model` 和 `/model` 都走这里。
+    /// 进程在跑：发 set_model，成功了才记下。正在启动：先记下，起来以后先发 set_model 再发话。停着：记下，下次带 `--model`。
     fn set_model(&mut self, id: &str, m: &str) -> Result<(), Err> {
         if m.is_empty() || m.len() > 200 {
             return Err(err("bad_args", "model 要是 1 到 200 字节的字符串"));
@@ -1723,10 +1731,11 @@ impl Eng {
             }
         }
         cmd.env("PATH", &path);
+        procinfo::yield_cpu(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("起不了 claude（{}）：{e}", bin.display()))?;
         let pid = child.id() as i32;
-        // 起到一半不成（查不到身份、线程起不来）：收掉、回收，再回失败（审查 p2 第 19 条、p3 第 14 条）。
-        // 查到了身份：照 Q6 收整棵树，换过会话的后代一起（审查 r2 q2 第 8 条、q3 第 5 条）；查不到只能杀它自己
+        // 起到一半不成（查不到身份、线程起不来）：收掉、回收，再回失败。
+        // 查到了身份：照 Q6 收整棵树，换过会话的后代一起；查不到只能杀它自己
         let log = self.cfg.log.clone();
         let undo = |mut child: Child, ident: Option<&Ident>, why: String| {
             match ident {
@@ -1741,6 +1750,7 @@ impl Eng {
             Look::Found(i) => i,
             other => return Err(undo(child, None, format!("claude 刚起就查不到身份（{other:?}）"))),
         };
+        let uid = finyard_plugin::proc_uid(pid as u32);
         let pg = self.next_gen;
         self.next_gen += 1;
         let out = child.stdout.take().unwrap();
@@ -1800,7 +1810,7 @@ impl Eng {
             cancel.store(true, Ordering::SeqCst);
             return Err(undo(child, Some(&ident), format!("起不了等退出的线程：{e}")));
         }
-        (self.cfg.log)(&format!("claude 起来了：对话 {id}，进程号 {pid}，第 {pg} 个"));
+        (self.cfg.log)(&format!("claude 起来了：对话 {id}，进程号 {pid}，第 {pg} 个，{}", procinfo::nice_note(pid)));
         let c = self.convs.get_mut(id).unwrap();
         c.proc = Some(Proc {
             pg,
@@ -1811,6 +1821,7 @@ impl Eng {
             reqs: HashMap::new(),
             stop: None,
             saved: vec![],
+            uid,
             read_cancel: cancel,
             termed: false,
             eof: false,
@@ -1848,7 +1859,7 @@ impl Eng {
                 self.convs.get_mut(id).unwrap().note("exited", "claude 不读输入，结束了");
                 self.begin_stop(id, Stop::Deaf);
             }
-            // 写线程已经写失败退了（审查 p2 第 10 条、p3 第 15 条）：这一句没发到
+            // 写线程已经写失败退了：这一句没发到
             Push::Dead => {
                 self.log(&format!("对话 {id}：写线程已经没了，写不进 claude 的输入，停掉它"));
                 self.convs.get_mut(id).unwrap().note("exited", "写不进 Claude 的输入，结束了");
@@ -1873,7 +1884,7 @@ impl Eng {
     fn write_user(&mut self, id: &str) {
         let c = self.convs.get_mut(id).unwrap();
         let Some((_, text)) = c.current.clone() else { return };
-        // 命令表可能是这个进程刚回的：写进管道之前按它再认一次（Q8，审查 p2 第 2 条：没有 claude.json 时 /settings 这类别名漏过去）
+        // 命令表可能是这个进程刚回的：写进管道之前按它再认一次
         if self.slash_canon(&text).is_some_and(|(n, _)| intercepted(&n)) {
             self.release(id);
             self.slash(id, &text);
@@ -1978,7 +1989,7 @@ impl Eng {
             return;
         }
         let c = self.convs.get_mut(id).unwrap();
-        // 知道它退了：这个对话马上算「在关」，不再把话交给它；退完、收完再续上（审查 p2 第 11 条）
+        // 知道它退了：这个对话马上算「在关」，不再把话交给它；退完、收完再续上
         c.closing = true;
         let p = c.proc.as_mut().unwrap();
         p.exited = true;
@@ -1996,6 +2007,10 @@ impl Eng {
         let Some(mut p) = c.proc.take() else { return };
         p.read_cancel.store(true, Ordering::SeqCst);
         let (killed, failed) = proc::kill_leftovers(&p.saved);
+        // 脱离出去、没记下的后代：请主程序按它跟住的那份收（X3）
+        if let (Some(reap), Some(uid)) = (&self.cfg.reap, p.uid) {
+            reap(p.ident.pid, uid);
+        }
         let st = p.child.wait().map_or_else(|e| format!("回收出错：{e}"), |s| s.to_string());
         let failed = if failed.is_empty() {
             String::new()
@@ -2007,7 +2022,7 @@ impl Eng {
             p.ident.pid, p.stop
         ));
         drop(p.stdin.take());
-        // 还没写进管道的那一句先放回排队，再收拾：不然下面的收尾放掉「在忙」时把它也丢了（审查 r2 q2 第 2 条）
+        // 还没写进管道的那一句先放回排队，再收拾：不然下面的收尾放掉「在忙」时把它也丢了
         if c.busy && !c.written {
             if let Some(t) = c.current.take() {
                 c.queue.push_front(t);
@@ -2062,7 +2077,7 @@ impl Eng {
         for id in &ids {
             self.begin_stop(id, Stop::Bye);
         }
-        // 登录 shell 还在问：让它马上收掉，等那个线程回了才算退完（审查 p3 第 6 条）
+        // 登录 shell 还在问：让它马上收掉，等那个线程回了才算退完
         self.path_cancel.store(true, Ordering::SeqCst);
         self.try_finish_bye();
     }
@@ -2103,7 +2118,7 @@ impl Eng {
                 c.set_meta("session", sid.into());
             }
         }
-        // claude 自己开的一轮（后台命令跑完时，任务 4 的真 claude 实测）：不在忙时来了 system/init、system/status、
+        // claude 自己开的一轮：不在忙时来了 system/init、system/status、
         // 流里的消息、assistant，就占上「在忙」，到它的 result 照常收尾再放开。这期间来的 send 排队，不写进它那一轮
         let starts = matches!(ty.as_str(), "stream_event" | "assistant")
             || (ty == "system" && matches!(m.get("subtype").and_then(Value::as_str), Some("init" | "status")));
@@ -2456,7 +2471,7 @@ impl Eng {
         let bi = c.blocks.iter().position(|b| b.msg == mid && !b.full);
         let bi = match bi {
             Some(i) => i,
-            // 只看流事件建的块（index 不是 MAX）：纯全文的消息每个文字块各建一个（审查 p2 第 20 条）
+            // 只看流事件建的块（index 不是 MAX）：纯全文的消息每个文字块各建一个
             None if c.blocks.iter().any(|b| b.msg == mid && b.index != u64::MAX) => {
                 // 全文比文字块多：不校正，留着增量拼出来的字
                 (self.cfg.log)(&format!("对话 {id}：消息 {mid} 的全文比文字块多，不校正"));
@@ -2529,7 +2544,7 @@ impl Eng {
     fn abort_turn(&mut self, id: &str, result: &str) {
         self.tidy(id);
         let c = self.convs.get_mut(id).unwrap();
-        // 任务 4 实测：续上后的累计花费不含没出 result 的那一段
+        // 实测：续上后的累计花费不含没出 result 的那一段
         c.note("error", "这一轮花了多少没拿到");
         let ms = c.turn_t0.elapsed().as_millis() as u64;
         c.add(
@@ -2546,7 +2561,7 @@ impl Eng {
         let c = self.convs.get_mut(id).unwrap();
         let session = c.m("session");
         let base = c.meta.get("bases").and_then(|b| b.get(&session)).and_then(Value::as_f64).unwrap_or(0.0);
-        // 累计花费没有、不是数、是负的：这一轮花了多少不知道，基数不动（审查 p2 第 15 条）。
+        // 累计花费没有、不是数、是负的：这一轮花了多少不知道，基数不动。
         // 比基数小的照原来的算：当成累计从头数了
         let usd = match r["total_cost_usd"].as_f64().filter(|t| t.is_finite() && *t >= 0.0) {
             Some(total) => {
@@ -2763,7 +2778,7 @@ enum Push {
 }
 
 impl Writer {
-    /// 写失败时告诉管对话的线程（带这是第几个 claude），由它停掉这个进程（审查 p2 第 10 条、p3 第 15 条）。
+    /// 写失败时告诉管对话的线程（带这是第几个 claude），由它停掉这个进程。
     fn start(mut w: ChildStdin, log: Log, to: Sender<Msg>, id: String, pg: u64) -> std::io::Result<Writer> {
         let (tx, rx) = mpsc::sync_channel::<String>(WRITE_MSGS);
         let bytes = Arc::new(AtomicUsize::new(0));
@@ -2869,7 +2884,7 @@ fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> std::io::Re
 mod pipe_tests {
     use super::*;
 
-    /// 审查 p2 第 4 条、p3 第 5 条：读线程交出来、管对话的线程还没处理的行有上限。到了读线程就等，处理掉一行才接着交。
+    /// p2 第 4 条、p3 第 5 条：读线程交出来、管对话的线程还没处理的行有上限。到了读线程就等，处理掉一行才接着交。
     #[test]
     fn budget_blocks_reader() {
         let b: Arc<Budget> = Arc::default();
@@ -2899,7 +2914,7 @@ mod pipe_tests {
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
-    /// 审查 p2 第 16 条：过了午夜（这里把记着的日期改成别的一天来演），每秒一次的 tick 把今天的花费清零。
+    /// p2 第 16 条：过了午夜（这里把记着的日期改成别的一天来演），每秒一次的 tick 把今天的花费清零。
     #[test]
     fn day_rolls_over_in_tick() {
         let d = std::env::temp_dir().join(format!("fyc-day-{}", std::process::id()));
@@ -2912,6 +2927,7 @@ mod pipe_tests {
             timing: Timing::default(),
             log: Arc::new(|_| {}),
             trace: None,
+            reap: None,
         };
         let (tx, _rx) = mpsc::channel();
         let mut e = Eng::new(cfg, Arc::new(|_, _, _| {}), tx).unwrap();
@@ -2925,7 +2941,7 @@ mod pipe_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 审查 r2 q2 第 6 条：只有 meta 没存成（改名后写盘失败）时，过了放掉的时限也不从内存放掉。
+    /// r2 q2 第 6 条：只有 meta 没存成（改名后写盘失败）时，过了放掉的时限也不从内存放掉。
     #[test]
     fn unsaved_meta_not_unloaded() {
         let d = std::env::temp_dir().join(format!("fyc-unload-{}", std::process::id()));
@@ -2941,6 +2957,7 @@ mod pipe_tests {
             },
             log: Arc::new(|_| {}),
             trace: None,
+            reap: None,
         };
         let (tx, _rx) = mpsc::channel();
         let mut e = Eng::new(cfg, Arc::new(|_, _, _| {}), tx).unwrap();

@@ -1,0 +1,21 @@
+[package]
+name = "finyard-freehand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 极简智能体核心：一个循环、一个 bash 工具、一份模型自己能改的上下文。没有界面，不认识插件协议，可以单独测。
+[dependencies]
+# 用它的 reap（核对身份发信号、先冻后杀）和协调通道的工具表、端点写法
+finyard-core = { path = "../finyard-core" }
+# 用它的 CoordEnv、进程唯一编号、起子进程前关掉漏下的描述符
+finyard-plugin = { path = "../finyard-plugin" }
+serde_json.workspace = true
+libc.workspace = true
+base64 = "0.22"
+# TLS 用 rustls，密码学用 ring（登录的 PKCE、核对 ID 令牌的签名也用它），根证书读系统的
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"

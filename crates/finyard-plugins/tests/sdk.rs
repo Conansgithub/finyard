@@ -1,9 +1,11 @@
-//! 假的主程序：起 `testkit`，隔着管道和它说话，核对小库守住了任务 9 的每一条。
+//! 假的主程序：起 `testkit`，隔着管道和它说话，核对小库守住了的每一条。
 //! 每一步等待都有时限，到点就失败；进程在 `Drop` 里杀掉并回收。
 
 use finyard_plugin::proto::{HostMsg, Limits};
 use finyard_plugin::serde_json::{self, Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -32,12 +34,28 @@ fn lines(r: impl std::io::Read + Send + 'static) -> Receiver<(Instant, String)> 
 
 impl Host {
     fn spawn() -> Host {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_testkit"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Host::spawn_with(&[], None, None)
+    }
+
+    /// `fd3`：放到插件的 3 号（不带「执行时关闭」）；`chan`：设不设 `FINYARD_CHAN`，设成什么。
+    fn spawn_with(args: &[&str], fd3: Option<OwnedFd>, chan: Option<&str>) -> Host {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_testkit"));
+        c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(v) = chan {
+            c.env("FINYARD_CHAN", v);
+        }
+        if let Some(fd) = &fd3 {
+            let raw = fd.as_raw_fd();
+            // SAFETY: fork 之后 exec 之前只调 dup2、fcntl。
+            unsafe {
+                c.pre_exec(move || {
+                    let r = if raw == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(raw, 3) };
+                    if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+                });
+            }
+        }
+        let mut child = c.spawn().unwrap();
+        drop(fd3);
         let out = lines(child.stdout.take().unwrap());
         let errs = lines(child.stderr.take().unwrap());
         let (tx, err) = channel();
@@ -399,5 +417,101 @@ fn eof_wakes_waiting_calls() {
         let st = h.wait_exit(Duration::from_secs(1)).expect("1 秒内没退出");
         eprintln!("{name}：关管道后 {:?} 退出", t0.elapsed());
         assert_eq!(st.code(), Some(0));
+    }
+}
+
+// ---- 递描述符的通道----
+
+/// 读端在 `t` 内读到结尾（写端都关了）、中间没读到东西。
+fn eof_within(r: &mut std::io::PipeReader, t: Duration) -> bool {
+    // SAFETY: 设非阻塞再读。
+    unsafe {
+        let fl = libc::fcntl(r.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(r.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    let end = Instant::now() + t;
+    let mut b = [0u8; 64];
+    while Instant::now() < end {
+        match r.read(&mut b) {
+            Ok(0) => return true,
+            Ok(_) => return false,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    false
+}
+
+fn serve_msg(id: u64) -> Vec<u8> {
+    json!({"t": "serve", "id": id, "from": "test", "cap": "test.fd", "method": "w", "args": {}})
+        .to_string()
+        .into_bytes()
+}
+
+/// `v_chan_old`：没有 FINYARD_CHAN、3 号空着：小库不认通道，照常握手、处理标准输入来的消息（没带描述符的 `serve` 回错）。
+#[test]
+fn chan_old_no_env() {
+    let mut h = Host::spawn_with(&["fdrecv"], None, None);
+    h.handshake();
+    h.send(json!({"t": "serve", "id": 3, "from": "test", "cap": "test.fd", "method": "w", "args": {}}));
+    let v = h.recv();
+    assert_eq!(v["t"], "served", "{v}");
+    assert_eq!(v["err"]["code"], "bad_args", "{v}");
+}
+
+/// FINYARD_CHAN=3、可是 3 号是个管道：小库写一行日志、关掉 3 号、当没有通道，照常握手。
+#[test]
+fn chan_bad_fd3() {
+    let (mut r, w) = std::io::pipe().unwrap();
+    let mut h = Host::spawn_with(&["fdrecv"], Some(w.into()), Some("3"));
+    h.handshake();
+    assert!(h.stderr_line("finyard-plugin：FINYARD_CHAN 不对").contains("当没有通道"));
+    assert!(eof_within(&mut r, Duration::from_secs(1)), "小库没关掉 3 号");
+}
+
+/// `v_chan_eof`：有通道、通道上什么都没有时关掉标准输入：插件 1 秒内退出。
+#[test]
+fn chan_eof() {
+    let (_host, plug) = finyard_plugin::chan::pair().unwrap();
+    let mut h = Host::spawn_with(&["fdrecv"], Some(plug), Some("3"));
+    h.handshake();
+    let t0 = Instant::now();
+    h.stdin = None;
+    let st = h.wait_exit(Duration::from_secs(1));
+    assert!(st.is_some_and(|s| s.success()), "1 秒内没退出：{st:?}");
+    eprintln!("关掉标准输入到退出 {:?}", t0.elapsed());
+}
+
+/// 开工时处理（3a）：主循环在同步调用里等着，通道上排满 16 个描述符（第 17 个当场丢），这时结束（`bye`、标准输入结束各一回）：
+/// 同步调用回「断了」，排着的描述符都关了、一个都没被处理，插件 1 秒内退出。
+#[test]
+fn chan_end_while_call_waits() {
+    for bye in [true, false] {
+        let (host, plug) = finyard_plugin::chan::pair().unwrap();
+        let mut h = Host::spawn_with(&["fdrecv"], Some(plug), Some("3"));
+        h.handshake();
+        h.cb(1, "callwait", json!([]));
+        let call = h.recv();
+        assert_eq!(call["t"], "call", "{call}");
+        let mut ends = vec![];
+        for i in 0..17 {
+            let (r, w) = std::io::pipe().unwrap();
+            finyard_plugin::chan::send(host.as_fd(), &serve_msg(100 + i), w.as_fd()).unwrap();
+            ends.push(r);
+        }
+        assert!(eof_within(&mut ends[16], Duration::from_secs(1)), "排不下的第 17 个没当场关");
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        if bye {
+            h.send(json!({"t": "bye"}));
+        } else {
+            h.stdin = None;
+        }
+        assert_eq!(h.stderr_line("CALLWAIT "), "CALLWAIT Err(Closed)");
+        let st = h.wait_exit(Duration::from_secs(1));
+        assert!(st.is_some_and(|s| s.success()), "bye={bye}：1 秒内没退出：{st:?}");
+        eprintln!("bye={bye}：结束到退出 {:?}", t0.elapsed());
+        for (i, r) in ends.iter_mut().enumerate().take(16) {
+            assert!(eof_within(r, Duration::from_secs(1)), "bye={bye}：第 {i} 个没关，或者被处理了");
+        }
     }
 }

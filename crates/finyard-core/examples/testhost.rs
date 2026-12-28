@@ -2,9 +2,10 @@
 //!
 //! 用法：`FINYARD_HOME=<目录> testhost <finyard-watcher 的路径> [--builtin <内置插件目录>]`
 //! 不给 `--builtin` 就是不加载内置插件。用户插件目录 `<根>/plugins/` 照 A4 监听。
+//! 环境变量 `TESTHOST_USER_SLINT=1`：用户目录里带 `.slint` 界面的也收（正式的主程序一律不收）。
 //! 标准输入一行一条命令：
-//!   start <id> <可执行文件> [参数…]   不经插件表直接起（任务 10 的检查用）；插件文件夹是可执行文件所在的目录
-//!   enable <id> | disable <id> | again <id>   人点启用、停用、重启（任务 11）
+//!   start <id> <可执行文件> [参数…] 不经插件表直接起；插件文件夹是可执行文件所在的目录
+//!   enable <id> | disable <id> | again <id> 人点启用、停用、重启
 //!   theme <id>                         人换主题
 //!   list                               打 `LIST <json>`：核心的插件表
 //!   cb <id> <名字> <json 参数>          给这个插件当前这一代发一条 `cb`
@@ -48,6 +49,7 @@ fn main() {
         watcher,
         builtin,
         ui_gate: false,
+        user_slint: std::env::var("TESTHOST_USER_SLINT").is_ok_and(|v| v == "1"),
         count_calls: false,
     })
     .expect("起核心");
@@ -84,14 +86,17 @@ fn main() {
         while let Ok(cmd) = crx.try_recv() {
             let w: Vec<&str> = cmd.split_whitespace().collect();
             match w.as_slice() {
-                ["start", id, exe, args @ ..] => {
+                // `startkeep`：清单写了 detached = "keep" 的那种，不跟后代
+                [cmd @ ("start" | "startkeep"), id, exe, args @ ..] => {
                     let exe = PathBuf::from(exe);
+                    let track = *cmd == "start";
                     host.request(Request::Start(Spec {
                         id: id.to_string(),
                         dir: exe.parent().unwrap().to_path_buf(),
                         exe,
                         args: args.iter().map(|a| a.to_string()).collect(),
                         wait_arrival: false,
+                        track,
                     }))
                 }
                 // F4：主线程 panic。发行版是 panic = "abort"，进程立刻死掉，看门进程收掉插件
@@ -133,6 +138,45 @@ fn main() {
                     blasts.push((id.to_string(), g, n.parse().unwrap(), "y".repeat(bytes.parse().unwrap())));
                 }
                 ["slowpop", n] => per_round = n.parse().unwrap(),
+                // 经通道递 n 个管道的写端（各带一条 `serve`，能力 test.fd），递一个失败就停。
+                // 每个成功递过去的，读端读到结尾时打 `FDLINE <id> <第几个> <读到的>`（什么都没读到是 `FDEOF`）
+                ["sendfd", id, method, rest @ ..] => {
+                    let g = gens.get(*id).copied().unwrap_or(0);
+                    let n: usize = rest.first().and_then(|n| n.parse().ok()).unwrap_or(1);
+                    let (mut ok, mut err) = (0, None);
+                    for k in 0..n {
+                        let (mut r, w) = std::io::pipe().expect("建管道");
+                        let msg = HostMsg::Serve {
+                            id: 9000 + k as u64,
+                            from: "testhost".into(),
+                            from_gen: 0,
+                            cap: "test.fd".into(),
+                            method: method.to_string(),
+                            args: serde_json::json!({}),
+                            sub: false,
+                            conn: false,
+                        };
+                        match host.send_fd(id, g, &msg, std::os::fd::AsFd::as_fd(&w)) {
+                            Ok(()) => {
+                                ok += 1;
+                                let id = id.to_string();
+                                std::thread::spawn(move || {
+                                    let mut got = String::new();
+                                    let _ = std::io::Read::read_to_string(&mut r, &mut got);
+                                    match got.trim() {
+                                        "" => say(&format!("FDEOF {id} {k}")),
+                                        l => say(&format!("FDLINE {id} {k} {l}")),
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                err = Some(format!("{:?} {e}", e.raw_os_error()));
+                                break;
+                            }
+                        }
+                    }
+                    say(&format!("SENDFD {id} ok={ok} err={}", err.unwrap_or_else(|| "-".into())));
+                }
                 ["stats"] => {
                     let me = std::process::id() as i32;
                     say(&format!(
@@ -226,7 +270,7 @@ fn pline(e: &plugins::Event) -> String {
         plugins::Event::SettingsBad(finyard_core::home::SetAside::Moved(p)) => format!("SETTINGS_BAD {}", p.display()),
         plugins::Event::SettingsBad(finyard_core::home::SetAside::Stuck(why)) => format!("SETTINGS_STUCK {why}"),
         plugins::Event::Refused { what, id, why } => format!("REFUSED {what} {id} {why}"),
-        plugins::Event::NeedUi { id, dir } => format!("NEED_UI {id} {}", dir.display()),
+        plugins::Event::NeedUi { id, dir, ask } => format!("NEED_UI {id} {} ask={ask}", dir.display()),
     }
 }
 
@@ -236,7 +280,7 @@ fn line(e: &Event) -> String {
         Event::State { id, generation, state } => format!("STATE {id} {generation} {state:?}"),
         Event::Spawned { id, generation, pid } => format!("SPAWNED {id} {generation} {pid}"),
         Event::Released { id, generation, ms } => format!("RELEASED {id} {generation} ms={ms:.1}"),
-        Event::Handshake { id, generation, ms } => format!("HANDSHAKE {id} {generation} ms={ms:.1}"),
+        Event::Handshake { id, generation, ms, .. } => format!("HANDSHAKE {id} {generation} ms={ms:.1}"),
         Event::FirstPong { id, generation, ms } => format!("PONG1 {id} {generation} ms={ms:.1}"),
         Event::GenEnd {
             id,
@@ -247,6 +291,7 @@ fn line(e: &Event) -> String {
         } => format!("GEN_END {id} {generation} crash={crash} at={at:.1} {reason}"),
         Event::Exited { id, generation, at, status } => format!("EXITED {id} {generation} at={at:.1} {status}"),
         Event::Reaped { ids, report } => format!("REAPED {} | {}", ids.join(","), report.line()),
+        Event::Track { id, generation, why } => format!("TRACK {id} {generation} {why}"),
         Event::ThreadStuck { id, generation } => format!("THREAD_STUCK {id} {generation}"),
         Event::ShutdownDone => "SHUTDOWN_DONE".into(),
         Event::Watcher(w) => match w {

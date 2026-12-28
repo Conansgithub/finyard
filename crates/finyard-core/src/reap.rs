@@ -321,8 +321,127 @@ pub fn reap_all(roots: &[Ident], deadline: Instant) -> Report {
     rep
 }
 
+// ---- 按系统的唯一编号认进程----
+
+const PROC_ALL_PIDS: u32 = 1;
+
+/// 进程的（唯一编号，父亲的唯一编号）。唯一编号在这次开机里不重复、exec 不变；父亲的编号过继给 1 号以后不变，
+/// 但过继以后它一 exec 就变成 1 号的，补扫另认父亲的进程版本号（[`uniq_ver`]）。
+/// 僵尸、已经没了：`Err(ESRCH)`。和小库的 `proc_uid` 是同一份代码。
+pub fn uniq(pid: i32) -> Result<(u64, u64), i32> {
+    finyard_plugin::proc_ids(pid)
+}
+
+/// （唯一编号，父亲的唯一编号，进程版本号，fork 那一刻父亲的进程版本号），见小库的 `proc_ids_ver`。
+pub fn uniq_ver(pid: i32) -> Result<(u64, u64, i32, i32), i32> {
+    finyard_plugin::proc_ids_ver(pid)
+}
+
+/// 全部进程（补扫用）。
+pub fn all_pids(deadline: Option<Instant>) -> Result<Vec<i32>, ListErr> {
+    listpids(PROC_ALL_PIDS, 0, deadline)
+}
+
+/// 核对编号后立刻发：进程号还在、唯一编号对得上才发。
+pub fn sig_uid(pid: i32, uid: u64, s: i32) -> Sent {
+    match uniq(pid) {
+        Ok((u, _)) if u == uid => sig(pid, s),
+        Ok(_) | Err(libc::ESRCH) => Sent::NoSuch,
+        Err(e) => Sent::Other(e),
+    }
+}
+
+/// 这个进程（编号对得上）还活着没有：成了僵尸、查不到、号码换人都算没了。到 `until` 之前每 5 毫秒再查一次
+/// （刚发的 SIGKILL 要一点时间才生效），`until` 已过只查一次。
+pub fn alive_uid(pid: i32, uid: u64, until: Instant) -> bool {
+    loop {
+        let same = uniq(pid).is_ok_and(|u| u.0 == uid);
+        if !same || bsdinfo(pid).is_ok_and(|i| i.pbi_status == SZOMB) {
+            return false;
+        }
+        if Instant::now() >= until {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 收后代：逐个按唯一编号核对、冻住；按父亲的编号一轮轮找冻住的那些的孩子，核对、冻住；
+/// 再逐个核对、杀掉。**不按组发信号。**截止只管「找」，到点不再找新的；最后杀的那一步不受截止管：
+/// 已经冻住的每一个都走完（最多 [`REAP_IDS_MAX`] 个），对得上就杀，对不上（号码已经换人）不动。
+pub fn reap_ids(ids: &[(i32, u64)], deadline: Instant) -> Report {
+    let t0 = Instant::now();
+    let mut rep = Report::default();
+    let mut frozen: BTreeMap<i32, u64> = BTreeMap::new();
+    let mut seen: BTreeSet<i32> = BTreeSet::new();
+    let freeze = |rep: &mut Report, frozen: &mut BTreeMap<i32, u64>, pid: i32, uid: u64| {
+        if frozen.len() >= REAP_IDS_MAX {
+            rep.skipped += 1;
+            return;
+        }
+        if rep.count(sig_uid(pid, uid, libc::SIGSTOP)) {
+            rep.stopped += 1;
+            frozen.insert(pid, uid);
+        }
+    };
+    for &(pid, uid) in ids {
+        seen.insert(pid);
+        freeze(&mut rep, &mut frozen, pid, uid);
+    }
+    let mut parents: Vec<(i32, u64)> = frozen.iter().map(|(&p, &u)| (p, u)).collect();
+    'scan: while !parents.is_empty() {
+        let mut next = vec![];
+        for (ppid, puid) in parents {
+            if Instant::now() >= deadline {
+                rep.unstable = true;
+                break 'scan;
+            }
+            let kids = match children(ppid, Some(deadline)) {
+                Ok(k) => k,
+                Err(ListErr::Deadline) => {
+                    rep.unstable = true;
+                    break 'scan;
+                }
+                Err(ListErr::Os(_)) => {
+                    rep.list_fail += 1;
+                    continue;
+                }
+            };
+            for k in kids {
+                if !seen.insert(k) {
+                    continue;
+                }
+                match uniq(k) {
+                    Ok((u, pu)) if pu == puid => {
+                        let before = frozen.len();
+                        freeze(&mut rep, &mut frozen, k, u);
+                        if frozen.len() > before {
+                            next.push((k, u));
+                        }
+                    }
+                    // 号码已经换人（父亲的编号对不上）
+                    Ok(_) => rep.skipped += 1,
+                    Err(libc::ESRCH) => rep.gone += 1,
+                    Err(_) => rep.other += 1,
+                }
+            }
+        }
+        parents = next;
+    }
+    for (&pid, &uid) in &frozen {
+        if rep.count(sig_uid(pid, uid, libc::SIGKILL)) {
+            rep.killed += 1;
+        }
+    }
+    rep.ms = t0.elapsed().as_millis() as u64;
+    rep
+}
+
+/// [`reap_ids`] 一次最多冻住这么多个。
+pub const REAP_IDS_MAX: usize = 4096;
+
 /// 等到进程退出，不回收（D2）。注册时它已经是僵尸会返回 ESRCH，同样算退出了。
-/// 建不起监听（描述符用光等）不是「退出了」（审查 1-6）：记日志，改成每 20 毫秒查一次它是不是僵尸了。
+/// 建不起监听（描述符用光等）不是「退出了」：记日志，改成每 20 毫秒查一次它是不是僵尸了。
 pub fn wait_exit_no_reap(pid: i32) {
     wait_exit_with(pid, kq_wait_exit)
 }
@@ -397,6 +516,39 @@ fn poll_exit(pid: i32) {
 mod tests {
     use super::*;
 
+    /// 孩子的父亲编号就是父亲的编号；`reap_ids` 收父亲和它的孩子；编号对不上的不碰。
+    #[test]
+    fn uniq_and_reap_ids() {
+        let me = std::process::id() as i32;
+        let (my_uid, _) = uniq(me).unwrap();
+        let mut a = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 60 & wait"]).spawn().unwrap();
+        let apid = a.id() as i32;
+        let (auid, apuid) = uniq(apid).unwrap();
+        assert_eq!(apuid, my_uid);
+        let end = Instant::now() + Duration::from_secs(3);
+        let kid = loop {
+            if let Some(&k) = children(apid, None).unwrap().first() {
+                break k;
+            }
+            assert!(Instant::now() < end, "sleep 没起来");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let (kuid, kpuid) = uniq(kid).unwrap();
+        assert_eq!(kpuid, auid);
+        // 编号对不上：不碰
+        let r = reap_ids(&[(apid, auid + 1)], Instant::now() + Duration::from_secs(1));
+        assert_eq!((r.stopped, r.killed), (0, 0));
+        assert_eq!(sig(apid, 0), Sent::Ok);
+        let r = reap_ids(&[(apid, auid)], Instant::now() + Duration::from_secs(1));
+        assert_eq!((r.stopped, r.killed), (2, 2), "{}", r.line());
+        let _ = a.wait();
+        let end = Instant::now() + Duration::from_secs(3);
+        while uniq(kid).is_ok_and(|u| u.0 == kuid) {
+            assert!(Instant::now() < end, "孙进程没收掉");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn identity_and_signals() {
         let me = std::process::id() as i32;
@@ -419,7 +571,7 @@ mod tests {
         assert!(children(1, None).unwrap().len() > 1);
     }
 
-    /// 审查 1-6：监听建不起来时改成定时查，活着的进程不当成退出了；退出以后才返回，而且不回收。
+    /// 1-6：监听建不起来时改成定时查，活着的进程不当成退出了；退出以后才返回，而且不回收。
     #[test]
     fn exit_poll_waits_for_real_exit() {
         let mut c = std::process::Command::new("/bin/sleep").arg("0.5").spawn().unwrap();
@@ -434,7 +586,7 @@ mod tests {
         assert!(c.wait().unwrap().success());
     }
 
-    /// 审查 1-6：kqueue 那条路照常：活着时等，退出后返回；注册时已是僵尸算退出了。
+    /// 1-6：kqueue 那条路照常：活着时等，退出后返回；注册时已是僵尸算退出了。
     #[test]
     fn exit_kqueue_waits() {
         let mut c = std::process::Command::new("/bin/sleep").arg("0.3").spawn().unwrap();

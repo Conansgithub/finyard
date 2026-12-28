@@ -4,18 +4,21 @@
 //! - 不给：`kit`，按回调名做各项检查要的事，结果写回属性。
 //! - `fds-child <设备号> <inode>`：`fds` 回调起的子进程。列自己的描述符，结果写到标准输出。
 //! - `kit-child`：`kit`，另起一个同组的子进程 `child`。
-//! - 不用小库、直接说协议的（任务 10 的检查用，见 `roles.rs`）：`flood`、`stall`、`stubborn`、
+//! - 不用小库、直接说协议的：`flood`、`stall`、`stubborn`、
 //!   `leave`、`victim`、`stale`、`spam`、`badmsg`、`fds`、`child`、`hoard`、`oldver`、`mute`、`caller`、`die`；
-//!   任务 18 加了 `methods`（1 万个不同方法名的 `call`）；任务 20 加了 `noline`（64 MiB 不带换行的数据），
+//!   加了 `methods`（1 万个不同方法名的 `call`）；加了 `noline`（64 MiB 不带换行的数据），
 //!   `stall ui`（等到视图开了、回了 `view_ready` 再不读）。
 //!
-//! - 带界面的（任务 12，界面文件在 `testui/`，见 `ui_roles.rs`）：`ticker`、`form`、`badmsg ui`、`stale ui`；
-//!   任务 13 加了 `asker`（确认框、通知条）；任务 16 加了 `slowgone`、`slowbad`（握手前动自己的文件夹）。
-//!   任务 18 加了 `badnames`（1 万个不同的错名字）。
+//! - 带界面的：`ticker`、`form`、`badmsg ui`、`stale ui`；
+//!   加了 `asker`（确认框、通知条）；加了 `slowgone`、`slowbad`（握手前动自己的文件夹）。
+//!   加了 `badnames`（1 万个不同的错名字）。
 //!   `badui` 就是 `form` 加一个写错的界面文件；`flood` 用上面那个。
 //!
-//! - 插件给插件（工序 3，见 `p2p_roles.rs`）：`p2p`（直接说协议）、`sdkprov`、`sdkcons`（用小库）；
-//!   工序 4 后一半加了 `agentcons`（调 Claude Code 插件的 `agent`）。
+//! - 插件给插件：`p2p`（直接说协议）、`sdkprov`、`sdkcons`（用小库）；
+//!   后一半加了 `agentcons`（调 Claude Code 插件的 `agent`）。
+//! - 递描述符的通道：`fdrecv`、`fdsdk`、`fdlist`。
+//! - 声明式界面：`decl`、`needprov`（decl_roles.rs）。
+//! - 跟住后代：`forker`、`forker-r`、`forker-sleep`。
 //!
 //! 后面的参数里可以带一个测试标记，测试靠它在全系统进程列表里找残留；这里不看它。
 
@@ -24,10 +27,22 @@ use finyard_plugin::serde_json::{Value, json};
 use finyard_plugin::{App, Ctx, Error, Sender};
 use std::time::{Duration, Instant};
 
+#[path = "testkit/canvas_roles.rs"]
+mod canvas_roles;
+#[path = "testkit/conn_roles.rs"]
+mod conn_roles;
+#[path = "testkit/decl_roles.rs"]
+mod decl_roles;
+#[path = "testkit/fd_roles.rs"]
+mod fd_roles;
 #[path = "testkit/p2p_roles.rs"]
 mod p2p_roles;
 #[path = "testkit/roles.rs"]
 mod roles;
+#[path = "testkit/ssh_roles.rs"]
+mod ssh_roles;
+#[path = "testkit/track_roles.rs"]
+mod track_roles;
 #[path = "testkit/ui_roles.rs"]
 mod ui_roles;
 
@@ -56,25 +71,30 @@ fn slow_target_ok(d: &std::path::Path) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // 插件程序真的换上了：留个记号（任务 10「登记超时」查它从没换上）。`fds` 要先列描述符，不在这里开文件
-    if args.get(1).is_some_and(|r| r != "fds")
+    // 插件程序真的换上了：留个记号。`fds` 要先列描述符，不在这里开文件
+    if args
+        .get(1)
+        .is_some_and(|r| !matches!(r.as_str(), "fds" | "fdsdk" | "fdlist" | "forker-r" | "forker-sleep"))
         && let Some(d) = std::env::var_os("FINYARD_DATA_DIR")
     {
-        // 内容是收到的参数，一行一个（任务 18「重启用新的参数」看它）
+        // 内容是收到的参数，一行一个
         let _ = std::fs::write(std::path::Path::new(&d).join(format!("started-{}", std::process::id())), args[1..].join("\n"));
     }
     match args.get(1).map(String::as_str) {
         Some("fds-child") => return fds_child(&args[2], &args[3]),
         Some("child") => return roles::child(),
+        // 终端的 z_term_fgswitch：在终端里前台跑，收到挂断以后把终端交给自己起的另一组，两组都不理挂断
+        Some("fgswitch") => return fgswitch(),
         Some("kit-child") => roles::spawn_child(false),
         Some("kit") | None => {}
-        // 带界面的（任务 12）
+        // 带界面的
         // 万一没人收，180 秒后自己退
-        Some(r @ ("ticker" | "form" | "asker" | "longset" | "badnames" | "badmsg" | "stale"))
-            if matches!(r, "ticker" | "form" | "asker" | "longset" | "badnames") || args.iter().any(|a| a == "ui") =>
+        Some(r @ ("ticker" | "form" | "asker" | "longset" | "badnames" | "badmsg" | "stale" | "canvas"))
+            if matches!(r, "ticker" | "form" | "asker" | "longset" | "badnames" | "canvas") || args.iter().any(|a| a == "ui") =>
         {
             roles::safety_timer();
             match r {
+                "canvas" => canvas_roles::canvas(),
                 "ticker" => ui_roles::ticker(),
                 "form" => ui_roles::form(),
                 "asker" => ui_roles::asker(),
@@ -85,18 +105,18 @@ fn main() {
             }
             return;
         }
-        // 任务 14 补一轮：用 ticker 的界面，视图一开就连发 50 条设 seq（1 到 50），之后不再发（编和画分两轮后消息不丢）
+        // 补一轮：用 ticker 的界面，视图一开就连发 50 条设 seq（1 到 50），之后不再发（编和画分两轮后消息不丢）
         Some("burst") => {
             roles::safety_timer();
             return ui_roles::burst();
         }
-        // 任务 14：握手前先等 1 秒的 ticker（插件管理「手脚要快」）
+        // 握手前先等 1 秒的 ticker（插件管理「手脚要快」）
         Some("slow") => {
             roles::safety_timer();
             std::thread::sleep(Duration::from_secs(1));
             return ui_roles::ticker();
         }
-        // 任务 16：握手之前先动自己的文件夹（slowgone 删掉整个文件夹，slowbad 把清单写坏），之后不握手，等着被结束。
+        // 握手之前先动自己的文件夹（slowgone 删掉整个文件夹，slowbad 把清单写坏），之后不握手，等着被结束。
         // 「握手当中文件夹没了、清单坏了」那两项用：动的时刻不靠检查程序抢
         Some(r @ ("slowgone" | "slowbad")) => {
             roles::safety_timer();
@@ -110,7 +130,7 @@ fn main() {
                     eprintln!("{r}：不动 {}：{why}", d.display());
                     std::process::exit(3);
                 }
-                // 测试入口（任务 25，T2）：看过以后、打开以前停住，让检查在这时把清单换成软链接。
+                // 测试入口：看过以后、打开以前停住，让检查在这时把清单换成软链接。
                 // 设了 FINYARD_TEST_SLOW_GATE=<目录>：先建 <目录>/checked，等 <目录>/go 出现（最多 5 秒）
                 if let Some(g) = std::env::var_os("FINYARD_TEST_SLOW_GATE").map(std::path::PathBuf::from) {
                     let _ = std::fs::write(g.join("checked"), "");
@@ -140,12 +160,12 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
-        // 任务 14：只有进程，起来先往标准错误写 300 行，之后每 2 秒写一行（插件管理看日志）。用小库的定时回调
+        // 只有进程，起来先往标准错误写 300 行，之后每 2 秒写一行（插件管理看日志）。用小库的定时回调
         Some("chatter") => {
             roles::safety_timer();
             return chatter(args.iter().any(|a| a == "long"));
         }
-        // 工序 3：插件给插件的一对测试插件（p2p_roles.rs）
+        // 插件给插件的一对测试插件（p2p_roles.rs）
         Some(r @ ("p2p" | "sdkprov" | "sdkcons" | "agentcons")) => {
             roles::safety_timer();
             match r {
@@ -153,6 +173,42 @@ fn main() {
                 "sdkprov" => p2p_roles::sdkprov(),
                 "agentcons" => p2p_roles::agentcons(),
                 _ => p2p_roles::sdkcons(),
+            }
+            return;
+        }
+        // 声明式界面（decl_roles.rs）
+        Some(r @ ("decl" | "needprov")) => {
+            roles::safety_timer();
+            return if r == "decl" { decl_roles::decl() } else { decl_roles::needprov() };
+        }
+        // 跟住后代（track_roles.rs）
+        Some("forker-r") => return track_roles::r_side(&args[2]),
+        Some("forker-sleep") => return track_roles::sleep_role(),
+        Some("forker") => {
+            roles::safety_timer();
+            return track_roles::forker();
+        }
+        // 转交连接（conn_roles.rs）
+        Some("connprov") => {
+            roles::safety_timer();
+            return conn_roles::connprov(&args[2..]);
+        }
+        Some("conncons") => {
+            roles::safety_timer();
+            return conn_roles::conncons(&args[2..]);
+        }
+        // SSH 插件的使用方（ssh_roles.rs）
+        Some("sshcons") => {
+            roles::safety_timer();
+            return ssh_roles::sshcons();
+        }
+        // 递描述符的通道（fd_roles.rs）
+        Some("fdlist") => return fd_roles::fdlist(),
+        Some(r @ ("fdrecv" | "fdsdk")) => {
+            roles::safety_timer();
+            match r {
+                "fdrecv" => fd_roles::fdrecv(&args[2..]),
+                _ => fd_roles::fdsdk(),
             }
             return;
         }
@@ -292,4 +348,35 @@ fn chatter(long: bool) {
             }
         })
         .run();
+}
+
+/// `z_term_fgswitch`：前台程序收到挂断以后把终端交给自己起的另一组（那一组也不理挂断），自己也不退。
+/// 两个都写一行 `FGSWITCH <进程号> <组号>` 到标准输出，检查按进程号核对它们都没了。
+fn fgswitch() {
+    static HUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn on_hup(_: libc::c_int) {
+        HUP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    // SAFETY: 处理函数只设一个原子量。
+    unsafe { libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t) };
+    println!("FGSWITCH {} {}", std::process::id(), unsafe { libc::getpgrp() });
+    loop {
+        if HUP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: fork 以后孩子只调 setpgid、signal、tcsetpgrp、sleep 这类系统调用。
+            unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    libc::setpgid(0, 0);
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                    libc::tcsetpgrp(0, libc::getpgrp());
+                    loop {
+                        libc::sleep(100);
+                    }
+                }
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }

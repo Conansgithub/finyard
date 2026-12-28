@@ -1,6 +1,6 @@
-//! 工序 3 的检查：插件给插件（`step2-details.md` 的 P 节，S 节「工序 3」）。不开窗口。
+//! 集成检查：插件间能力调用与订阅转发。不开窗口。
 //!
-//! 都标了 `ignore`，跑法见 `scripts/discovery.sh`（和任务 11 的检查一起，一项一项跑，每项跑完按标记查残留）。
+//! 都标了 `ignore`，跑法见 `scripts/discovery.sh`。
 //! 原始输出写到 `evidence/step1/p2p-<项>.txt`。
 //! 测试插件是 testkit 的 `p2p`（直接说协议）、`sdkprov`、`sdkcons`（用小库），见 `testkit/p2p_roles.rs`。
 //! 它们收到的东西写成 `set`，测试用主程序打成 `MSG <id> <代> {"t":"set",…,"name":"got","value":{…}}`。
@@ -638,6 +638,45 @@ fn routed_quota() {
     r.finish();
 }
 
+// ───────────────────────────── `agent` 的 `coord_env`
+
+/// 使用方自己写的顶层 `coord_env`，`agent` 的每个方法、每个订阅都到不了提供方，别的键照转；
+/// 不是 `agent` 的能力不归这条管（也证明提供方那边看得见这个键）。
+#[test]
+#[ignore]
+fn coord_env_is_stripped() {
+    let mut r = new("coord-env", &[]);
+    put(&r, PROV, "p2p", "provides = [\"agent\", \"other\"]");
+    put(&r, "test.c", "p2p", "uses = [\"agent\", \"other\"]");
+    enable(&mut r, &[PROV, "test.c"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let cases = [
+        ("call", "agent", "start"),
+        ("call", "agent", "send"),
+        ("call", "agent", "answer"),
+        ("call", "agent", "set_policy"),
+        ("call", "agent", "later_added"),
+        ("sub", "agent", "conv"),
+        ("sub", "agent", "start"),
+        ("call", "other", "start"),
+    ];
+    for (i, (t, cap, method)) in cases.into_iter().enumerate() {
+        let from = r.all().len();
+        let msg = json!({"t": t, "id": 1000 + i, "cap": cap, "to": PROV, "method": method,
+            "args": {"conv": "c1", "coord_env": {"token": "forged", "endpoint": "unix:/evil"}, "z": 1}});
+        cb(&mut r, "test.c", "send", json!([msg]));
+        let (_, v) = wait_got(&r, PROV, from, 1, 3000, is("serve")).remove(0);
+        let want = if cap == "agent" {
+            json!(["conv", "z"])
+        } else {
+            json!(["conv", "coord_env", "z"])
+        };
+        r.note(&format!("RESULT {t} {cap}/{method} 带了 coord_env：提供方收到的键 {}", v["keys"]));
+        assert_eq!((&v["method"], &v["keys"]), (&json!(method), &want), "{t} {cap}：{v}");
+    }
+    r.finish();
+}
+
 // ───────────────────────────── 清单
 
 /// 同一代里改清单不生效：在跑的使用方把 uses 删掉、改成提供方，这一代照样能调；重启以后被拒。
@@ -698,7 +737,7 @@ fn manifest_per_gen() {
     wait_state(&r, "test.later", "stopped", from, 5000);
     let e = entry(&list(&mut r), "test.later");
     assert!(e["ask"]["text"].as_str().unwrap_or("").contains("会用：跑 agent"));
-    // 审查 07-p1-2：不带 copy 的启用（发请求的人看到的是变之前「不用问」的那份）不能把新的 uses 记成同意过
+    // 07-p1-2：不带 copy 的启用（发请求的人看到的是变之前「不用问」的那份）不能把新的 uses 记成同意过
     let from = r.all().len();
     r.cmd("enable test.later");
     let refused = r.wait_from("REFUSED enable test.later ", from, 3000);
@@ -724,7 +763,7 @@ fn manifest_per_gen() {
     r.finish();
 }
 
-/// 审查 07-p1-1：插件回完 `hello` 紧跟着就调提供方。管家发完 `Handshake`、标「握手完」之前停 300 毫秒（钩子），
+/// 07-p1-1：插件回完 `hello` 紧跟着就调提供方。管家发完 `Handshake`、标「握手完」之前停 300 毫秒（钩子），
 /// 读线程这时已经读到了那条调用：要等握手的结论再转，不能当「发早了」丢掉（原来回 `warn early`，调用等到超时）。
 #[test]
 #[ignore]
@@ -742,7 +781,7 @@ fn call_right_after_hello() {
     r.finish();
 }
 
-/// 审查 07-p1-3：提供方在跑时把清单改成不提供了（不重启）。这一代照旧能调，`peer` 也要照这一代说，不能报「不在了」。
+/// 07-p1-3：提供方在跑时把清单改成不提供了（不重启）。这一代照旧能调，`peer` 也要照这一代说，不能报「不在了」。
 /// 重启以后这一代真不提供了，才报 `gone`。
 #[test]
 #[ignore]
@@ -773,7 +812,7 @@ fn peer_follows_running_gen() {
 
 /// Claude 插件那种用法：提供方每 33 毫秒发一条 1 KiB 的 `emit`，连着 30 秒。
 /// 核心这一段（主程序读线程读到 → 写线程写进使用方管道，`FINYARD_TRACE` 时量）最长不超过 5 毫秒；
-/// 端到端（提供方写出 → 使用方读到）p99 不超过 5 毫秒、最长不超过 50 毫秒（协调者 2026-11-20 定）。测试用主程序的界面线程（空循环）两轮之间超过 50 毫秒的，
+/// 端到端（提供方写出 → 使用方读到）p99 不超过 5 毫秒、最长不超过 50 毫秒。测试用主程序的界面线程（空循环）两轮之间超过 50 毫秒的，
 /// 这一次作废（打 `RESULT VOID`），由 `scripts/p2p-latency.sh` 隔 10 分钟再试，最多 4 次。这一项不用 nice 跑。
 #[test]
 #[ignore]
@@ -820,7 +859,7 @@ fn emit_latency() {
         p(&lat, 1.0)
     ));
     assert_eq!((lat.len(), core.len()), (909, 909));
-    // 协调者定的作废规则：空循环（底噪）两轮之间超过 50 毫秒，说明机器太忙，这一次不算过也不算不过
+    // 的作废规则：空循环（底噪）两轮之间超过 50 毫秒，说明机器太忙，这一次不算过也不算不过
     if gap > 50 {
         r.note(&format!("RESULT VOID 底噪 {gap} ms 超过 50 ms，这一次作废"));
     } else {
@@ -829,5 +868,473 @@ fn emit_latency() {
         assert!(p(&lat, 1.0) <= 50.0, "端到端最长 {} ms，超过 50 毫秒", p(&lat, 1.0));
         r.note("RESULT PASS");
     }
+    r.finish();
+}
+
+/// （X3）：`host.procs` 的 `reap` 和普通调用、订阅共用 16 个。10 个调用、5 个订阅（提供方都不回）
+/// 加 1 个 `reap`（测试入口让它停 3 秒才办）占满 16 个：第 17 个，不管是调用还是 `reap`，都回 `busy`。
+#[test]
+#[ignore]
+fn procs_busy() {
+    let mut r = new("procs-busy", &[("FINYARD_TEST_TRACK_HOLD_REAP_MS", "3000")]);
+    provider(&r, PROV, "p2p");
+    put(&r, "test.c", "p2p", "uses = [\"agent\", \"host.procs\"]");
+    enable(&mut r, &[PROV, "test.c"]);
+    cb(&mut r, PROV, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, "test.c", "calls", json!([PROV, "agent", "send", 10, 10]));
+    cb(&mut r, "test.c", "calls", json!([PROV, "agent", "send", 5, 10, true]));
+    let reap = |id: u64| json!([{"t": "call", "id": id, "cap": "host.procs", "method": "reap", "args": {"pid": 2, "uid": 1}}]);
+    cb(&mut r, "test.c", "send", reap(9001));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        got(&r, "test.c", from).iter().all(|x| x.1["t"] != "reply"),
+        "16 个以内就回了：{:?}",
+        got(&r, "test.c", from)
+    );
+    cb(&mut r, "test.c", "calls", json!([PROV, "agent", "send", 1, 10]));
+    let v = wait_got(&r, "test.c", from, 1, 3000, is("reply")).remove(0).1;
+    r.note(&format!("RESULT 10 个调用、5 个订阅、1 个 reap 占满以后第 17 个调用：{v}"));
+    assert_eq!(v["code"], "busy");
+    cb(&mut r, "test.c", "send", reap(9002));
+    let v = wait_got(&r, "test.c", from, 2, 3000, is("reply")).remove(1).1;
+    r.note(&format!("RESULT 第 17 个是 reap：{v}"));
+    assert_eq!((v["id"].as_u64(), v["code"].as_str()), (Some(9002), Some("busy")));
+    // 3 秒后第一个 reap 办了：pid 2 不是这一代起的
+    let v = wait_got(&r, "test.c", from, 3, 5000, is("reply")).remove(2).1;
+    r.note(&format!("RESULT 停了 3 秒的那个 reap：{v}"));
+    assert_eq!((v["id"].as_u64(), v["code"].as_str()), (Some(9001), Some("not_found")));
+    r.finish();
+}
+
+// ───────────────────────────── 转交连接
+
+const CP: &str = "test.cp";
+const CC: &str = "test.cc";
+const MB5: u64 = 5 * 1024 * 1024;
+
+/// `connprov`（提供 `test.conn`）和 `conncons`（用它），`cons_args` 是 `conncons` 多带的参数。
+fn conn_pair(r: &mut Run, cons_args: &str) {
+    put(r, CP, "connprov", "provides = [\"test.conn\"]");
+    put(r, CC, &format!("conncons{cons_args}"), "uses = [\"test.conn\"]");
+    enable(r, &[CP, CC]);
+    wait_got(r, CC, 0, 1, 3000, |v| v["t"] == "peer" && v["state"] == "up");
+}
+
+/// 核心（测试用主程序）开着几个描述符。等 300 毫秒让刚关的落定。
+fn host_fds(r: &mut Run) -> i64 {
+    std::thread::sleep(Duration::from_millis(300));
+    r.stats().1
+}
+
+/// 等核心的描述符数回到 `want`，最多 `ms` 毫秒（插件刚重起过，上一代的管道、看门进程收尾要一两秒）。返回最后看到的。
+fn host_fds_back(r: &mut Run, want: i64, ms: u64) -> i64 {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let n = host_fds(r);
+        if n == want || Instant::now() >= end {
+            return n;
+        }
+    }
+}
+
+/// 两个方向各 5 MB 对得上；核心的描述符数回到转交前；两边起的子进程拿不到连接；日志一行。
+#[test]
+#[ignore]
+fn conn_bytes() {
+    let mut r = new("conn-bytes", &[]);
+    conn_pair(&mut r, "");
+    let fds0 = host_fds(&mut r);
+    for round in 0..3 {
+        let from = r.all().len();
+        cb(&mut r, CC, "open", json!([CP, {"send": MB5}, MB5]));
+        let o = wait_got(&r, CC, from, 1, 5000, is("opened")).remove(0).1;
+        assert!(o["ok"].is_object(), "没拿到连接：{o}");
+        let ce = wait_got(&r, CC, from, 1, 5000, is("eof")).remove(0).1;
+        let pe = wait_got(&r, CP, from, 1, 5000, is("eof")).remove(0).1;
+        r.note(&format!(
+            "RESULT 第 {round} 次：拿到连接 {:.1} ms；使用方收完 {} 字节 {:.1} ms，对得上 {}；提供方收完 {} 字节，对得上 {}",
+            o["ms"].as_f64().unwrap_or(-1.0),
+            ce["n"],
+            ce["ms"].as_f64().unwrap_or(-1.0),
+            ce["same"],
+            pe["n"],
+            pe["same"]
+        ));
+        assert_eq!((ce["n"].as_u64(), ce["same"].as_bool()), (Some(MB5), Some(true)), "使用方收的：{ce}");
+        assert_eq!((pe["n"].as_u64(), pe["same"].as_bool()), (Some(MB5), Some(true)), "提供方收的：{pe}");
+    }
+    let serves: Vec<Value> = got(&r, CP, 0).into_iter().map(|x| x.1).filter(|v| v["t"] == "serve").collect();
+    let cgen = r
+        .all()
+        .iter()
+        .rev()
+        .find(|l| l.contains(&format!("SPAWNED {CC} ")))
+        .and_then(|l| l.split_whitespace().rev().nth(1).map(String::from));
+    r.note(&format!("RESULT 提供方收到的 serve：{serves:?}；使用方这一代 {cgen:?}"));
+    assert!(
+        serves.iter().all(|v| v["conn"] == true && Some(v["from_gen"].to_string()) == cgen),
+        "from_gen 不是使用方的代次"
+    );
+    let fds1 = host_fds(&mut r);
+    r.note(&format!("RESULT 核心的描述符：转交前 {fds0}，3 次以后 {fds1}"));
+    assert_eq!(fds0, fds1, "核心手里留了描述符");
+    // 拿着连接时两边起的子进程：只有 0、1、2
+    let from = r.all().len();
+    cb(&mut r, CC, "hold", json!([CP, {}]));
+    wait_got(&r, CC, from, 1, 3000, is("held"));
+    cb(&mut r, CC, "child", json!([]));
+    cb(&mut r, CP, "child", json!([]));
+    let a = wait_got(&r, CC, from, 1, 3000, is("child")).remove(0).1;
+    let b = wait_got(&r, CP, from, 1, 3000, is("child")).remove(0).1;
+    r.note(&format!("RESULT 拿着连接时子进程开着的：使用方的 {}，提供方的 {}", a["fds"], b["fds"]));
+    assert_eq!((a["fds"].as_str(), b["fds"].as_str()), (Some("[0, 1, 2]"), Some("[0, 1, 2]")));
+    let log = host_log(&r);
+    let line = log
+        .lines()
+        .find(|l| l.contains("转交连接：test.cc → test.cp test.conn/open"))
+        .unwrap_or("")
+        .to_string();
+    r.note(&format!("RESULT 日志：{line}"));
+    assert!(line.contains("：ok "), "host.log 没记转交成功");
+    r.finish();
+}
+
+/// 提供方回 `err`：使用方收到那个码；提供方读到结尾；核心的描述符数回到转交前。
+#[test]
+#[ignore]
+fn conn_err() {
+    let mut r = new("conn-err", &[]);
+    conn_pair(&mut r, "");
+    let fds0 = host_fds(&mut r);
+    cb(&mut r, CP, "mode", json!(["err"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "open", json!([CP, {}, 0]));
+    let o = wait_got(&r, CC, from, 1, 3000, is("opened")).remove(0).1;
+    let pe = wait_got(&r, CP, from, 1, 1000, is("eof")).remove(0).1;
+    let fds1 = host_fds(&mut r);
+    r.note(&format!("RESULT 回 err：使用方 {o}；提供方读到结尾 {pe}；核心描述符 {fds0} → {fds1}"));
+    assert_eq!(o["code"], "nope");
+    assert_eq!(fds0, fds1);
+    // 不拿连接就回 ok：使用方拿到的马上读到结尾
+    cb(&mut r, CP, "mode", json!(["notake"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "open", json!([CP, {}, 0]));
+    let ce = wait_got(&r, CC, from, 1, 1000, is("eof")).remove(0).1;
+    r.note(&format!("RESULT 提供方没拿连接：使用方 {ce}"));
+    assert_eq!(ce["n"], 0);
+    r.finish();
+}
+
+/// 没写 `uses` 的回 `denied`；整条超 8 KiB 回 `too_large`；调核心的 `call` 带 `conn` 回 `bad_args`。都没建套接字。
+#[test]
+#[ignore]
+fn conn_refused() {
+    let mut r = new("conn-refused", &[]);
+    put(&r, "test.cx", "conncons", "");
+    put(&r, "test.raw", "p2p", "");
+    conn_pair(&mut r, "");
+    enable(&mut r, &["test.cx", "test.raw"]);
+    let fds0 = host_fds(&mut r);
+    let from = r.all().len();
+    cb(&mut r, "test.cx", "open", json!([CP, {}, 0]));
+    cb(&mut r, CC, "open", json!([CP, {"pad": "x".repeat(9000)}, 0]));
+    cb(
+        &mut r,
+        "test.raw",
+        "send",
+        json!([{"t": "call", "id": 77, "cap": "host.plugins", "method": "list", "args": {}, "conn": true}]),
+    );
+    cb(
+        &mut r,
+        "test.raw",
+        "send",
+        json!([{"t": "sub", "id": 78, "cap": "test.conn", "to": CP, "method": "open", "args": {}, "conn": true}]),
+    );
+    let a = wait_got(&r, "test.cx", from, 1, 3000, is("opened")).remove(0).1;
+    let b = wait_got(&r, CC, from, 1, 3000, is("opened")).remove(0).1;
+    let c = wait_got(&r, "test.raw", from, 2, 3000, is("reply"));
+    let (c, d) = (c[0].1.clone(), c[1].1.clone());
+    let fds1 = host_fds(&mut r);
+    r.note(&format!(
+        "RESULT 没写 uses：{a}；超 8 KiB：{b}；调核心带 conn：{c}；订阅带 conn：{d}；核心描述符 {fds0} → {fds1}"
+    ));
+    assert_eq!((a["code"].as_str(), b["code"].as_str()), (Some("denied"), Some("too_large")));
+    assert_eq!((c["code"].as_str(), d["code"].as_str()), (Some("bad_args"), Some("bad_args")));
+    assert!(got(&r, CP, from).iter().all(|x| x.1["t"] != "serve"), "提供方收到了 serve");
+    assert_eq!(fds0, fds1);
+    r.finish();
+}
+
+/// 提供方收下不回，核心先到点（测试入口改成 2 秒）：核心关掉使用方那头、回 `timeout`，提供方读到结尾；名额放了（再发 16 个都回）。
+#[test]
+#[ignore]
+fn conn_noreply() {
+    let mut r = new("conn-noreply", &[("FINYARD_TEST_SERVE_MS", "2000")]);
+    conn_pair(&mut r, "");
+    let fds0 = host_fds(&mut r);
+    cb(&mut r, CP, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    let t = wait_got(&r, CC, from, 1, 4000, is("then")).remove(0);
+    let pe = wait_got(&r, CP, from, 1, 1000, is("eof")).remove(0);
+    r.note(&format!("RESULT 不回：使用方 {}；提供方读到结尾晚了 {:.0} ms", t.1, pe.0 - t.0));
+    assert_eq!(t.1["code"], "timeout");
+    assert!((pe.0 - t.0).abs() < 1000.0);
+    let from = r.all().len();
+    cb(&mut r, CC, "calls", json!([CP, 16]));
+    let v = wait_got(&r, CC, from, 16, 3000, is("plain"));
+    assert!(v.iter().all(|x| x.1["ok"] == true), "名额没放：{v:?}");
+    let fds1 = host_fds(&mut r);
+    r.note(&format!("RESULT 之后 16 个调用都回了；核心描述符 {fds0} → {fds1}"));
+    assert_eq!(fds0, fds1);
+    r.finish();
+}
+
+/// 使用方的小库丢了通道上来的回包（测试钩子）：提供方 1 秒内读到结尾；使用方等到超时；名额放了。
+#[test]
+#[ignore]
+fn conn_lost_reply() {
+    let mut r = new("conn-lost-reply", &[]);
+    conn_pair(&mut r, "\", \"dropreply");
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    let s = wait_got(&r, CP, from, 1, 3000, is("serve")).remove(0);
+    let pe = wait_got(&r, CP, from, 1, 1500, is("eof")).remove(0);
+    let t = wait_got(&r, CC, from, 1, 12000, is("then")).remove(0);
+    r.note(&format!(
+        "RESULT 回包丢了：提供方 {:.0} ms 后读到结尾；使用方 {:.0} ms 后 {}",
+        pe.0 - s.0,
+        t.0 - s.0,
+        t.1
+    ));
+    assert!(pe.0 - s.0 < 1000.0);
+    assert_eq!(t.1["code"], "local:Timeout");
+    let from = r.all().len();
+    cb(&mut r, CC, "calls", json!([CP, 16]));
+    let v = wait_got(&r, CC, from, 16, 3000, is("plain"));
+    assert!(v.iter().all(|x| x.1["ok"] == true), "名额没放：{v:?}");
+    r.finish();
+}
+
+/// 回包递不过去（测试入口当成使用方的通道满了）：使用方经标准输出收到 `slow`；提供方读到结尾；核心不留描述符。
+#[test]
+#[ignore]
+fn conn_reply_fail() {
+    let mut r = new("conn-reply-fail", &[("FINYARD_TEST_DELIVER_FAIL", "1")]);
+    conn_pair(&mut r, "");
+    let fds0 = host_fds(&mut r);
+    let from = r.all().len();
+    cb(&mut r, CC, "open", json!([CP, {}, 0]));
+    let o = wait_got(&r, CC, from, 1, 3000, is("opened")).remove(0).1;
+    let pe = wait_got(&r, CP, from, 1, 1000, is("eof")).remove(0).1;
+    let fds1 = host_fds(&mut r);
+    r.note(&format!("RESULT 递不过去：使用方 {o}；提供方 {pe}；核心描述符 {fds0} → {fds1}"));
+    assert_eq!(o["code"], "slow");
+    assert!(o["ms"].as_f64().unwrap_or(1e9) < 1000.0, "使用方等久了：{o}");
+    assert_eq!(fds0, fds1);
+    r.finish();
+}
+
+/// 一边没了，四种：使用方在等时被杀、提供方在回之前被杀、交付以后杀使用方、交付以后杀提供方。
+#[test]
+#[ignore]
+fn conn_gone() {
+    let mut r = new("conn-gone", &[]);
+    conn_pair(&mut r, "");
+    let fds0 = host_fds(&mut r);
+    // 1. 使用方在等的时候被杀：提供方 1 秒内读到结尾；之后它回的 ok 被丢掉
+    cb(&mut r, CP, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    let s = wait_got(&r, CP, from, 1, 3000, is("serve")).remove(0).1;
+    let k = r.all().len();
+    sig(r.pid_of(CC), libc::SIGKILL);
+    let t = mono_ms();
+    let pe = wait_got(&r, CP, from, 1, 1500, is("eof")).remove(0);
+    r.note(&format!("RESULT 使用方在等时被杀：提供方 {:.0} ms 后读到结尾", pe.0 - t));
+    assert!(pe.0 - t < 1000.0);
+    cb(&mut r, CP, "answer", json!([s["id"]]));
+    wait_got(&r, CP, from, 1, 3000, is("answered"));
+    // 重起的那一代握完手才发 peer up（不认 running 那一行：被杀的那一代也打过）
+    wait_got(&r, CC, k, 1, 8000, |v| v["t"] == "peer" && v["state"] == "up");
+    // 2. 提供方在回之前被杀：使用方收到 down
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    wait_got(&r, CP, from, 1, 3000, is("serve"));
+    sig(r.pid_of(CP), libc::SIGKILL);
+    let t = wait_got(&r, CC, from, 1, 3000, is("then")).remove(0).1;
+    r.note(&format!("RESULT 提供方回之前被杀：使用方 {t}"));
+    assert_eq!(t["code"], "down");
+    wait_got(&r, CC, from, 1, 8000, |v| v["t"] == "peer" && v["state"] == "up");
+    // 3. 交付以后杀使用方：提供方 1 秒内读到结尾
+    let from = r.all().len();
+    cb(&mut r, CC, "hold", json!([CP, {}]));
+    wait_got(&r, CC, from, 1, 3000, is("held"));
+    let k = r.all().len();
+    sig(r.pid_of(CC), libc::SIGKILL);
+    let t = mono_ms();
+    let pe = wait_got(&r, CP, from, 1, 1500, is("eof")).remove(0);
+    r.note(&format!("RESULT 交付以后杀使用方：提供方 {:.0} ms 后读到结尾", pe.0 - t));
+    assert!(pe.0 - t < 1000.0);
+    wait_got(&r, CC, k, 1, 8000, |v| v["t"] == "peer" && v["state"] == "up");
+    // 4. 交付以后杀提供方：使用方 1 秒内读到结尾，另外收到 peer down
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    wait_got(&r, CC, from, 1, 3000, is("then"));
+    sig(r.pid_of(CP), libc::SIGKILL);
+    let t = mono_ms();
+    let ce = wait_got(&r, CC, from, 1, 1500, is("eof")).remove(0);
+    let pd = wait_got(&r, CC, from, 1, 3000, |v| v["t"] == "peer" && v["state"] == "down").remove(0);
+    r.note(&format!(
+        "RESULT 交付以后杀提供方：使用方 {:.0} ms 后读到结尾，{:.0} ms 后 peer down",
+        ce.0 - t,
+        pd.0 - t
+    ));
+    assert!(ce.0 - t < 1000.0);
+    wait_got(&r, CC, from, 1, 8000, |v| v["t"] == "peer" && v["state"] == "up");
+    let fds1 = host_fds_back(&mut r, fds0, 5000);
+    r.note(&format!("RESULT 核心描述符 {fds0} → {fds1}（等上一代收尾，最多 5 秒）"));
+    assert_eq!(fds0, fds1);
+    r.finish();
+}
+
+/// 提供方收下不回，小库先到点（10 秒；核心改成 12 秒）：使用方先收到小库自己的超时；核心到点时提供方才读到结尾；名额放了。
+#[test]
+#[ignore]
+fn conn_noreply_sdk_first() {
+    let mut r = new("conn-noreply-sdk", &[("FINYARD_TEST_SERVE_MS", "12000")]);
+    conn_pair(&mut r, "");
+    cb(&mut r, CP, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    let s = wait_got(&r, CP, from, 1, 3000, is("serve")).remove(0);
+    let t = wait_got(&r, CC, from, 1, 12000, is("then")).remove(0);
+    let pe = wait_got(&r, CP, from, 1, 4000, is("eof")).remove(0);
+    r.note(&format!(
+        "RESULT 小库先到点：使用方 {:.0} ms 后 {}；提供方 {:.0} ms 后读到结尾",
+        t.0 - s.0,
+        t.1,
+        pe.0 - s.0
+    ));
+    assert_eq!(t.1["code"], "local:Timeout");
+    assert!(pe.0 - s.0 > 11000.0, "提供方早于核心到点就读到结尾了");
+    let from = r.all().len();
+    cb(&mut r, CC, "calls", json!([CP, 16]));
+    let v = wait_got(&r, CC, from, 16, 3000, is("plain"));
+    assert!(v.iter().all(|x| x.1["ok"] == true), "名额没放：{v:?}");
+    r.finish();
+}
+
+/// 名额顶满：一个使用方 16 个在等，第 17 个回 `busy`；4 个使用方各 16 个顶满提供方的 64 个，第 5 个的回 `busy`。
+/// 核心到点（2 秒）以后都放了：再要收得下。
+#[test]
+#[ignore]
+fn conn_quota() {
+    let mut r = new("conn-quota", &[("FINYARD_TEST_SERVE_MS", "2000")]);
+    put(&r, CP, "connprov", "provides = [\"test.conn\"]");
+    let cs = ["test.c1", "test.c2", "test.c3", "test.c4", "test.c5"];
+    for c in cs {
+        put(&r, c, "conncons", "uses = [\"test.conn\"]");
+    }
+    let mut ids = vec![CP];
+    ids.extend(cs);
+    enable(&mut r, &ids);
+    for c in cs {
+        wait_got(&r, c, 0, 1, 5000, |v| v["t"] == "peer" && v["state"] == "up");
+    }
+    cb(&mut r, CP, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    for _ in 0..17 {
+        cb(&mut r, "test.c1", "then", json!([CP, {}]));
+    }
+    let busy = wait_got(&r, "test.c1", from, 1, 1500, is("then")).remove(0);
+    r.note(&format!("RESULT 一个使用方第 17 个：{}", busy.1));
+    assert_eq!(busy.1["code"], "busy");
+    // 2 秒到点，16 个都回了 timeout；再来 4 个各 16 个顶满提供方
+    wait_got(&r, "test.c1", from, 17, 5000, is("then"));
+    let from = r.all().len();
+    for c in &cs[..4] {
+        for _ in 0..16 {
+            cb(&mut r, c, "then", json!([CP, {}]));
+        }
+    }
+    wait_got(&r, CP, from, 64, 5000, is("serve"));
+    cb(&mut r, "test.c5", "then", json!([CP, {}]));
+    let b = wait_got(&r, "test.c5", from, 1, 1500, is("then")).remove(0).1;
+    r.note(&format!("RESULT 提供方 64 个没回时再来一个：{b}"));
+    assert_eq!(b["code"], "busy");
+    // 都到点以后：再要一个，提供方收到、回了
+    for c in &cs[..4] {
+        wait_got(&r, c, from, 16, 5000, is("then"));
+    }
+    cb(&mut r, CP, "mode", json!(["ok"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, "test.c5", "then", json!([CP, {}]));
+    let ok = wait_got(&r, "test.c5", from, 1, 3000, is("then")).remove(0).1;
+    r.note(&format!("RESULT 都到点以后再要：{ok}"));
+    assert!(ok["ok"].is_object(), "名额没放：{ok}");
+    r.finish();
+}
+
+/// 提供方的小库真丢了 `serve`（测试钩子，走收进队列满了那条路）：小库撤了那个号；核心到点回 `timeout`；核心不留描述符。
+#[test]
+#[ignore]
+fn conn_lost_serve() {
+    let mut r = new("conn-lost-serve", &[("FINYARD_TEST_SERVE_MS", "2000")]);
+    put(&r, CP, "connprov\", \"dropserve", "provides = [\"test.conn\"]");
+    put(&r, CC, "conncons", "uses = [\"test.conn\"]");
+    enable(&mut r, &[CP, CC]);
+    wait_got(&r, CC, 0, 1, 3000, |v| v["t"] == "peer" && v["state"] == "up");
+    let fds0 = host_fds(&mut r);
+    let from = r.all().len();
+    cb(&mut r, CC, "then", json!([CP, {}]));
+    let t = wait_got(&r, CC, from, 1, 4000, is("then")).remove(0).1;
+    cb(&mut r, CP, "serving", json!([1]));
+    let sv = wait_got(&r, CP, from, 1, 3000, is("serving")).remove(0).1;
+    let fds1 = host_fds(&mut r);
+    r.note(&format!(
+        "RESULT 提供方丢了 serve：使用方 {t}；提供方的小库还记着这个号吗 {sv}；核心描述符 {fds0} → {fds1}"
+    ));
+    assert_eq!(t["code"], "timeout");
+    assert!(got(&r, CP, from).iter().all(|x| x.1["t"] != "serve"), "丢了的 serve 交给了处理函数");
+    assert_eq!(sv["on"], false, "小库没撤这个号");
+    assert!(
+        r.file(&format!("logs/plugins/{CP}.log")).contains("收进队列满了，通道上丢掉一条"),
+        "钩子没走到丢的那条路"
+    );
+    assert_eq!(fds0, fds1);
+    r.finish();
+}
+
+/// 不丢、只迟到的成功回包：使用方的同步调用 1 秒先超时；提供方之后回 `ok`，核心照样递过去，
+/// 小库没人要就关掉，提供方读到结尾。
+#[test]
+#[ignore]
+fn conn_late_reply() {
+    let mut r = new("conn-late-reply", &[]);
+    conn_pair(&mut r, "");
+    cb(&mut r, CP, "mode", json!(["none"]));
+    std::thread::sleep(Duration::from_millis(200));
+    let from = r.all().len();
+    cb(&mut r, CC, "late", json!([CP, 1000]));
+    let s = wait_got(&r, CP, from, 1, 3000, is("serve")).remove(0).1;
+    let t = wait_got(&r, CC, from, 1, 3000, is("late")).remove(0).1;
+    cb(&mut r, CP, "answer", json!([s["id"]]));
+    let a = mono_ms();
+    let pe = wait_got(&r, CP, from, 1, 2000, is("eof")).remove(0);
+    let log = host_log(&r);
+    r.note(&format!("RESULT 迟到的回包：使用方先 {t}；提供方回了以后 {:.0} ms 读到结尾", pe.0 - a));
+    assert_eq!(t["code"], "local:Timeout");
+    assert!(pe.0 - a < 1000.0);
+    assert!(log.contains("转交连接：test.cc → test.cp test.conn/open call：ok"), "核心没把迟到的回包递过去");
     r.finish();
 }

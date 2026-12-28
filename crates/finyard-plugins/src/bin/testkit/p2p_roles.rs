@@ -80,6 +80,10 @@ fn summary(l: &str, v: &Value) -> Value {
     if v["t"] == "serve" && v["sub"] == true {
         s["is_sub"] = true.into();
     }
+    // 提供方收到的 `args` 有哪几个顶层键（核心拿掉了什么，从这里看）
+    if let Some(a) = v["args"].as_object() {
+        s["keys"] = a.keys().cloned().collect::<Vec<_>>().into();
+    }
     if let Some(t) = v["data"]["t"].as_f64() {
         s["lat"] = json!(mono_ms() - t);
     }

@@ -1,0 +1,30 @@
+[package]
+name = "finyard-workspaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 内置工作区总览插件（finyard.workspaces），组装到 plugins/workspaces/bin/
+# 库部分是和管道解耦的数据：登记的仓库、工作区、5 态总览的行和详情，便于单独单测
+[[bin]]
+name = "finyard-workspaces"
+path = "src/main.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+# 多提供方会话（fleet）、请对话插件打开会话（jump）、时间和花费的写法
+finyard-chat = { path = "../finyard-chat" }
+# 只用它的 home：原子写、限长读小文件
+finyard-core = { path = "../finyard-core" }
+
+# 纯声明式协议与性能校验测试（不依赖具体 GUI 框架）
+[[test]]
+name = "ui"
+harness = false
+
+[dev-dependencies]
+finyard-shell = { path = "../finyard-shell" }
+serde_json.workspace = true
+libc.workspace = true

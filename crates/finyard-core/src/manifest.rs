@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// 清单最大 64 KiB（B1 没写上限，任务 21 定的，写在 `docs/protocol.md`）。
+/// 清单最大 64 KiB。
 pub const MAX_BYTES: u64 = 64 * 1024;
 
 /// 读 `plugin.toml` 的字节。没有清单返回 `Ok(None)`。
@@ -19,10 +19,32 @@ pub fn read_text(dir: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// 界面怎么来（`[ui] mode`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ui {
+    /// 插件自带的 `.slint` 文件，相对插件文件夹。只收内置插件的（[`crate::plugins::USER_SLINT`]）。
+    Slint(String),
+    /// 声明式：插件发 JSON 树，主程序画（`docs/decl-ui.md`）。用户放进来的也能用。
+    Decl,
+}
+
+/// 读 `[ui]` 一节。两种只能选一种：写了 `mode = "declarative"` 又写 `file` 算错。
+fn ui_mode(ui: &toml::Table) -> Result<Ui, String> {
+    let file = match ui.get("file") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or("[ui] file 要是字符串")?),
+    };
+    match ui.get("mode").map(|v| v.as_str()) {
+        None | Some(Some("slint")) => Ok(Ui::Slint(file.ok_or("缺 [ui] file")?.to_string())),
+        Some(Some("declarative")) if file.is_some() => Err("[ui] mode = \"declarative\" 不用界面文件，把 file 那一行删掉".into()),
+        Some(Some("declarative")) => Ok(Ui::Decl),
+        Some(_) => Err("[ui] mode 只能是 \"declarative\" 或 \"slint\"".into()),
+    }
+}
+
 pub struct UiPart {
     pub id: String,
-    /// 界面文件，相对插件文件夹。
-    pub file: String,
+    pub ui: Ui,
     pub min_width: f32,
     pub min_height: f32,
 }
@@ -36,7 +58,7 @@ pub fn ui_part(dir: &Path) -> Result<Option<UiPart>, String> {
         return Err(format!("id 不合规则：{id}"));
     }
     let ui = m.get("ui").and_then(|v| v.as_table()).ok_or("没有 [ui]，这个插件没有界面")?;
-    let file = ui.get("file").and_then(|v| v.as_str()).ok_or("缺 [ui] file")?;
+    let mode = ui_mode(ui)?;
     let size = |k: &str| match ui.get(k) {
         None => Ok(0.0),
         Some(v) => v
@@ -49,7 +71,7 @@ pub fn ui_part(dir: &Path) -> Result<Option<UiPart>, String> {
     };
     Ok(Some(UiPart {
         id: id.to_string(),
-        file: file.to_string(),
+        ui: mode,
         min_width: size("min_width")?,
         min_height: size("min_height")?,
     }))
@@ -66,7 +88,9 @@ pub struct Manifest {
     pub author: String,
     /// `[process]`：可执行文件（解开软链接后的绝对路径，已核对在插件文件夹里）和参数。
     pub process: Option<(PathBuf, Vec<String>)>,
-    pub ui: Option<String>,
+    /// `[process] detached = "keep"`：它起的、自己脱离出去的后台进程，退出后留下。默认 `reap`：收。
+    pub keep: bool,
+    pub ui: Option<Ui>,
     pub theme: Option<String>,
     pub uses: Vec<String>,
     /// 给别的插件提供的能力（P1）。
@@ -120,11 +144,20 @@ pub fn read(dir: &Path) -> Result<Option<Manifest>, String> {
         }
         Ok(p)
     };
+    let mut keep = false;
     let process = match table("process")? {
         None => None,
         Some(t) => {
             let exec = t.get("exec").and_then(|v| v.as_str()).ok_or("缺 [process] exec")?;
             let exe = inside("[process] exec", exec)?;
+            keep = match t.get("detached") {
+                None => false,
+                Some(v) => match v.as_str() {
+                    Some("reap") => false,
+                    Some("keep") => true,
+                    _ => return Err("[process] detached 只能是 \"reap\" 或 \"keep\"".into()),
+                },
+            };
             Some((exe, strs(t.get("args"), "[process] args")?))
         }
     };
@@ -139,9 +172,11 @@ pub fn read(dir: &Path) -> Result<Option<Manifest>, String> {
     let ui = match table("ui")? {
         None => None,
         Some(t) => {
-            let f = t.get("file").and_then(|v| v.as_str()).ok_or("缺 [ui] file")?;
-            inside("[ui] file", f)?;
-            Some(f.to_string())
+            let mode = ui_mode(t)?;
+            if let Ui::Slint(f) = &mode {
+                inside("[ui] file", f)?;
+            }
+            Some(mode)
         }
     };
     if ui.is_some() && process.is_none() {
@@ -170,6 +205,10 @@ pub fn read(dir: &Path) -> Result<Option<Manifest>, String> {
     if !provides.is_empty() && uses.iter().any(|u| !u.starts_with("host.")) {
         return Err("提供能力的插件不能再用别的插件（依赖只有一层）".into());
     }
+    // 人通道（回答待处理）不给提供方：跑外部代理的插件在结构上就够不着它，代理没法借它自己批准自己
+    if !provides.is_empty() && uses.iter().any(|u| u == crate::coord::CAP_NEEDS) {
+        return Err("提供能力的插件不能用 host.needs（回答待处理只给界面插件）".into());
+    }
     Ok(Some(Manifest {
         name: s("name", true)?,
         version: s("version", true)?,
@@ -180,6 +219,7 @@ pub fn read(dir: &Path) -> Result<Option<Manifest>, String> {
         id,
         protocol,
         process,
+        keep,
         ui,
         theme,
     }))
@@ -199,9 +239,14 @@ mod tests {
         write("id = \"t.ui\"\nname = \"n\"\nversion = \"1\"\n[ui]\nfile = \"ui/main.slint\"\nmin_width = 300\nmin_height = 120.5\n");
         let u = ui_part(&dir).unwrap().unwrap();
         assert_eq!(
-            (u.id.as_str(), u.file.as_str(), u.min_width, u.min_height),
-            ("t.ui", "ui/main.slint", 300.0, 120.5)
+            (u.id.as_str(), u.ui, u.min_width, u.min_height),
+            ("t.ui", Ui::Slint("ui/main.slint".into()), 300.0, 120.5)
         );
+        write("id = \"t.ui\"\n[ui]\nmode = \"declarative\"\nmin_width = 300\n");
+        let u = ui_part(&dir).unwrap().unwrap();
+        assert_eq!((u.ui, u.min_width), (Ui::Decl, 300.0));
+        write("id = \"t.ui\"\n[ui]\nmode = \"declarative\"\nfile = \"a\"\n");
+        assert!(ui_part(&dir).is_err());
         write("id = \"t.ui\"\n");
         assert!(ui_part(&dir).is_err());
         write("id = \"T\"\n[ui]\nfile = \"a\"\n");
@@ -211,7 +256,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 任务 21（审查 2-1）：管道、指向 /dev/zero 的软链接、很大的普通文件都马上算错，不卡、不吃内存。
+    /// 管道、指向 /dev/zero 的软链接、很大的普通文件都马上算错，不卡、不吃内存。
     #[test]
     fn refuses_pipe_device_and_big_file() {
         let dir = std::env::temp_dir().join(format!("fy-manifest-odd-{}", std::process::id()));
@@ -279,12 +324,43 @@ mod tests {
                 &ok.replace("uses = [\"host.plugins\"]", "provides = [\"agent\"]\nuses = [\"x\"]"),
                 "依赖只有一层",
             ),
+            (
+                &ok.replace("uses = [\"host.plugins\"]", "provides = [\"agent\"]\nuses = [\"host.coord\", \"host.needs\"]"),
+                "不能用 host.needs",
+            ),
             (&ok.replace("uses = [\"host.plugins\"]", "uses = [\"Agent\"]"), "能力名不合规则"),
             (&ok.replace("uses = [\"host.plugins\"]", "provides = [\"a_b\"]"), "能力名不合规则"),
         ];
+        // 声明式界面：不用界面文件；两种都写、不认识的写法说得出错在哪
+        for (ui, want) in [
+            ("mode = \"declarative\"\nmin_width = 300", Ok(Ui::Decl)),
+            ("file = \"t.toml\"", Ok(Ui::Slint("t.toml".into()))),
+            ("mode = \"slint\"\nfile = \"t.toml\"", Ok(Ui::Slint("t.toml".into()))),
+            ("mode = \"declarative\"\nfile = \"t.toml\"", Err("把 file 那一行删掉")),
+            ("mode = \"declarative\"\nfile = 5", Err("file 要是字符串")),
+            ("mode = \"slint\"", Err("缺 [ui] file")),
+            ("mode = \"html\"", Err("mode 只能是")),
+            ("mode = 1", Err("mode 只能是")),
+            ("file = \"../x\"", Err("[ui] file")),
+        ] {
+            w(&format!("{ok}[ui]\n{ui}\n"));
+            match (read(&dir), want) {
+                (Ok(Some(m)), Ok(u)) => assert_eq!(m.ui, Some(u)),
+                (Err(e), Err(why)) => assert!(e.contains(why), "{ui}：{e}"),
+                (got, want) => panic!("{ui}：要 {want:?}，得到 {got:?}"),
+            }
+        }
         // 提供方能用 host. 开头的
         w(&ok.replace("uses = [\"host.plugins\"]", "provides = [\"agent\"]\nuses = [\"host.plugins\"]"));
         assert_eq!(read(&dir).unwrap().unwrap().provides, ["agent"]);
+        // 提供方能用协调的插件通道和工作区；界面插件（不提供能力）能用人通道
+        w(&ok.replace(
+            "uses = [\"host.plugins\"]",
+            "provides = [\"agent\"]\nuses = [\"host.coord\", \"host.worktree\"]",
+        ));
+        assert_eq!(read(&dir).unwrap().unwrap().uses, ["host.coord", "host.worktree"]);
+        w(&ok.replace("uses = [\"host.plugins\"]", "uses = [\"host.needs\", \"host.coord\", \"agent\"]"));
+        assert_eq!(read(&dir).unwrap().unwrap().uses.len(), 3);
         for (text, why) in bad {
             w(text);
             let e = read(&dir).unwrap_err();

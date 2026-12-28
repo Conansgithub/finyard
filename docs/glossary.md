@@ -17,3 +17,7 @@
 - **连接（Connection）**：指向一台远程服务器或数据库的网络会话（用于区别于 Agent 对话的「会话」）。
 - **一轮（Turn）**：从发出一条用户消息到 Agent 完成处理并等待下一次输入的过程。
 - **不侵入（Non-intrusive）**：finyard 只读取外部 Agent 原有用户/项目配置，不修改其配置目录（如 `~/.claude`），仅对自身拉起的进程传入启动参数。
+- **描述符通道（Descriptor Channel）**：启动插件时附带的 3 号本机数据报套接字（`AF_UNIX`、`SOCK_DGRAM`，环境变量 `FINYARD_CHAN=3`），用于通过 `SCM_RIGHTS` 随 JSON 消息原子传递文件描述符（共享内存段或连接句柄）。
+- **像素画布（Canvas）**：供终端等高频自绘插件使用的声明式画布节点，通过共享内存按行将 RGBA 像素提交至 GPUI 主程序以 1:1 物理像素渲染。
+- **后代追踪（Descendant Tracking）**：核心定期记录插件派生的子进程并同步登记给看门进程，用于退出时回收未声明 `detached = "keep"` 的插件后代。
+- **虚拟屏测试模式（Virtual Display Mode）**：通过 `FINYARD_TEST_DISPLAY=virtual` 启动的真窗口自动化验证模式，将窗口定位至虚拟显示器并保持无焦点（`focus: false`），在不打扰物理屏前台应用的前提下完成完整渲染与交互回归。

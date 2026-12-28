@@ -1,0 +1,24 @@
+[package]
+name = "finyard-needs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 内置待处理插件（finyard.needs）：看待处理、拍板、翻记录。清单在 plugins/needs/
+[[bin]]
+name = "finyard-needs"
+path = "src/main.rs"
+
+# 协调工具桥：外部代理起的 MCP 小进程，只有 6 个工具，连回主程序的代理通道
+[[bin]]
+name = "finyard-mcp"
+path = "src/bin/finyard-mcp.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+# 工具表和参数核对（coord::tools），桥和核心用同一份
+finyard-core = { path = "../finyard-core" }
+serde_json.workspace = true
+libc.workspace = true

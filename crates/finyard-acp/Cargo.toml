@@ -1,0 +1,25 @@
+[package]
+name = "finyard-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 库部分是会话引擎、ACP 客户端、进程看管、存盘，可以脱离核心单独测。
+# finyard-acp 是插件的可执行文件，组装时放进 plugins/acp/bin/
+[[bin]]
+name = "finyard-acp"
+path = "src/bin/finyard-acp.rs"
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+# 用它的 reap（核对身份发信号、先冻后杀）和 procinfo（本地日期、内存）
+finyard-core = { path = "../finyard-core" }
+# 内置后端 `freehand` 的核心
+finyard-freehand = { path = "../finyard-freehand" }
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+finyard-fake-acp = { path = "../finyard-fake-acp" }

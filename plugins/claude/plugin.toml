@@ -3,6 +3,7 @@ name = "Claude Code"
 version = "0.1.0"
 protocol = 1
 provides = ["agent"]
-description = "在 finyard 里用 Claude Code。已知限制：claude 自己崩了时，它在后台跑的命令可能留下。"
+uses = ["host.procs"]
+description = "在 finyard 里用 Claude Code。"
 [process]
 exec = "bin/finyard-claude"

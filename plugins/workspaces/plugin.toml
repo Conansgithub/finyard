@@ -1,0 +1,17 @@
+id = "finyard.workspaces"
+name = "工作区"
+version = "0.1.0"
+description = "一眼看清哪些会话等你、在干活、等别的代理、空闲、已停；给任务开独立的 git 工作区，用完安全清理"
+author = "finyard"
+protocol = 1
+# agent：看全部会话；host.worktree：列、建、看、清理登记的仓库的工作区
+uses = ["agent", "host.worktree"]
+
+[process]
+exec = "bin/finyard-workspaces"
+
+[ui]
+mode = "declarative"
+# 1200×800 的窗口左右、上下对半切（分区 588×388）都要排得下
+min_width = 480
+min_height = 380

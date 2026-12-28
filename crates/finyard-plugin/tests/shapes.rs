@@ -38,7 +38,14 @@ fn host_to_plugin() {
         round::<HostMsg>(e);
     }
     let r: HostMsg = round(json!({"t":"reply","id":5,"ok":[]}));
-    assert!(matches!(r, HostMsg::Reply { id: 5, result: Outcome::Ok(_) }));
+    assert!(matches!(
+        r,
+        HostMsg::Reply {
+            id: 5,
+            result: Outcome::Ok(_),
+            conn: false
+        }
+    ));
 }
 
 #[test]
@@ -50,6 +57,7 @@ fn plugin_to_host() {
         json!({"t":"list","view":7,"name":"rows","reset":[{"a":1},{"a":2}]}),
         json!({"t":"list","view":7,"name":"rows","row":5,"value":{"a":3}}),
         json!({"t":"view_ready","view":7}),
+        json!({"t":"ui","view":7,"root":{"type":"page","children":[{"type":"text","text":"好"}]}}),
         json!({"t":"confirm","req":17,"view":7,"title":"删除？","text":"…","buttons":["删除","取消"],"danger":0,"cancel":1}),
         json!({"t":"confirm","req":18,"view":7,"title":"删除？","text":"…","buttons":["删除"],"danger":0}),
         json!({"t":"confirm","req":19,"view":7,"title":"保存？","text":"…","buttons":["保存","不保存"]}),
@@ -97,7 +105,7 @@ fn limits_match_c5() {
     assert_eq!(rows(&json!([{"a": [1, 2]}, {"a": []}])), 4);
 }
 
-/// 第 2 步工序 3：插件给插件的消息、列表往后加，照 `step2-details.md` 的 P2、R1 的例子。
+/// 插件给插件的消息、列表往后加，照 `step2-details.md` 的 P2、R1 的例子。
 #[test]
 fn p2p_shapes() {
     use finyard_plugin::proto::{ListOp, Outcome, short_ok};
@@ -106,8 +114,11 @@ fn p2p_shapes() {
         json!({"t":"event","cap":"host.plugins","name":"changed","data":{}}),
         json!({"t":"unsub","sub":6,"reason":"down"}),
         json!({"t":"peer","id":"finyard.claude","name":"Claude Code","caps":["agent"],"state":"up"}),
-        json!({"t":"serve","id":88,"from":"finyard.chat","cap":"agent","method":"send","args":{}}),
-        json!({"t":"serve","id":89,"from":"finyard.chat","cap":"agent","method":"conv","args":{},"sub":true}),
+        json!({"t":"serve","id":88,"from":"finyard.chat","from_gen":3,"cap":"agent","method":"send","args":{}}),
+        json!({"t":"serve","id":89,"from":"finyard.chat","from_gen":3,"cap":"agent","method":"conv","args":{},"sub":true}),
+        // V3：转交连接
+        json!({"t":"serve","id":90,"from":"finyard.term","from_gen":5,"cap":"ssh.shell","method":"open","args":{},"conn":true}),
+        json!({"t":"reply","id":5,"ok":{"session":"s17"},"conn":true}),
     ];
     for v in host {
         let m: HostMsg = serde_json::from_value(v.clone()).unwrap();
@@ -116,6 +127,7 @@ fn p2p_shapes() {
     let plugin = [
         json!({"t":"call","id":5,"cap":"agent","to":"finyard.claude","method":"send","args":{}}),
         json!({"t":"call","id":5,"cap":"host.plugins","method":"list","args":{}}),
+        json!({"t":"call","id":5,"cap":"ssh.shell","to":"finyard.ssh","method":"open","args":{},"conn":true}),
         json!({"t":"sub","id":6,"cap":"agent","to":"finyard.claude","method":"conv","args":{}}),
         json!({"t":"unsub","sub":6}),
         json!({"t":"unsub","sub":88,"reason":"no_conv"}),

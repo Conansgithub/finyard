@@ -118,7 +118,7 @@ fn memory_three_convs() {
     k.finish();
 }
 
-/// 审查 p3 第 9 条：读存盘慢（测试入口 `FINYARD_CLAUDE_LOAD_DELAY_MS=3000`，每本底账之前睡 3 秒，这里只有一本）时：
+/// p3 第 9 条：读存盘慢（测试入口 `FINYARD_CLAUDE_LOAD_DELAY_MS=3000`，每本底账之前睡 3 秒，这里只有一本）时
 /// ① 握手照常在核心的时限（1.5 秒）里完成；② 读完之前发来的 list、sub 读完后按先后回，内容对；
 /// ③ 读的时候停用，插件 3 秒内退干净，不留进程。
 #[test]
@@ -199,5 +199,43 @@ fn slow_load_through_host() {
     for m in [ms0, ms1, ms2] {
         assert!(m < 1500.0, "握手 {m} ms");
     }
+    k.finish();
+}
+
+/// （X3）：假 claude 后台起了一个 `setsid` 的 `sleep`，然后 claude 被 `kill -9`（不是插件停的，没记下后代）
+/// 插件在收尾时调 `host.procs` 的 `reap`，主程序按它跟住的那份收，1 秒内 `sleep` 没了。插件照常在跑。
+#[test]
+#[ignore]
+fn reap_after_claude_killed() {
+    let mut k = Kit::new("reapkill", &[C1], &[], Some(&[]));
+    let work = k.work.clone();
+    k.ok(C1, "start", json!({"cwd": work, "text": "fake:bg 300"}));
+    let claude = k.claude_pid(1);
+    let t = Instant::now();
+    let bg = loop {
+        if let Ok(s) = std::fs::read_to_string(work.join("bg.pid"))
+            && let Ok(p) = s.trim().parse::<i32>()
+        {
+            break p;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "后台命令没起来");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(alive(claude) && alive(bg));
+    k.note(&format!("kill -9 claude（进程号 {claude}），后台的 sleep 是 {bg}"));
+    let t0 = Instant::now();
+    // SAFETY: 只是发信号；claude 是这一项起的（进程号从插件日志里取）。
+    unsafe { libc::kill(claude, libc::SIGKILL) };
+    while alive(bg) {
+        assert!(t0.elapsed() < Duration::from_secs(3), "3 秒了后台的 sleep 还在");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let gone = t0.elapsed();
+    let l = k.wait_plugin_log("host.procs reap 回", 1, 3000).remove(0);
+    k.note(&format!("RESULT kill -9 claude 以后 {} ms 后台的 sleep 没了；{l}", gone.as_millis()));
+    assert!(gone < Duration::from_secs(1), "{gone:?}");
+    assert!(l.contains("\"reaped\": Number(1)"), "{l}");
+    assert!(alive(k.pid_of(CLAUDE)), "插件跟着没了");
     k.finish();
 }

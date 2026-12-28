@@ -6,7 +6,7 @@
 #   FINYARD_REAL_CLAUDE_ALT_MODEL  换模型测试目标模型（默认 claude-sonnet-4-5）
 #   FINYARD_USAGE_LOG              可选，若指定本地代理 usage.jsonl 路径并配合 FINYARD_BLOCKED_PROVIDER，可做额外路由校验
 #   FINYARD_BLOCKED_PROVIDER       可选，配合 FINYARD_USAGE_LOG 拦截不允许命中的供应商名
-# 用法：scripts/claude-real.sh [项 …]    不传参数时依次运行全部 real.rs 项（不含 p2p）
+# 用法：scripts/claude-real.sh [项 …]    不传参数时依次运行全部 real.rs 项（不含 p2p、p2p_reap）
 set -u
 cd "$(dirname "$0")/.."
 . "$HOME/.cargo/env"
@@ -16,12 +16,12 @@ ev=evidence/step2-04
 mkdir -p "$ev"
 tmp=$(mktemp -d)
 taskpolicy -b cargo build --offline -p finyard-claude --tests --bins || exit 1
-case " ${items[*]} " in *" p2p "*)
+case " ${items[*]} " in *" p2p "*|*" p2p_reap "*)
     taskpolicy -b cargo build --offline -p finyard-core --bins --examples || exit 1
     taskpolicy -b cargo build --offline -p finyard-plugins --bins || exit 1 ;;
 esac
 limit=1
-case " ${items[*]} " in *" p2p "*) limit=0.2 ;; esac
+case " ${items[*]} " in *" p2p "*|*" p2p_reap "*) limit=0.2 ;; esac
 
 fp() {
     python3 -I - "$1" <<'PY'
@@ -105,10 +105,12 @@ for it in "${items[@]}"; do
     fp "$tmp/fp-b.json"
     if cmp -s "$tmp/fp-a.json" "$tmp/fp-b.json"; then echo "指纹：$(python3 -I -c 'import json,sys;print(len(json.load(open(sys.argv[1]))))' "$tmp/fp-a.json") 个文件，前后一样"; else echo "!! 指纹变了"; exit 3; fi
     name=$(echo "$it" | sed -E 's/^r[0-9]+_//; s/sigterm_resume/resume/; s/stdin_close_resume/resume-stdin/; s/two_blocks/twoblocks/; s/cost_after_kill/cost/')
-    if [ "$it" = p2p ]; then mine=(); else mine=("$ev/real-$name.txt"); fi
+    case "$it" in p2p*) mine=() ;; *) mine=("$ev/real-$name.txt") ;; esac
     usage "$a" "$((b + 5))" ${mine[@]+"${mine[@]}"} || { echo "!! $it 路由校验未通过"; exit 3; }
-    if [ "$it" = p2p ]; then
-        c=$(grep -o '\\\?"total_usd\\\?":[0-9.e-]*' evidence/step2-05/p2p-real.txt | grep -o '[0-9.e-]*$' | sort -g | tail -1)
+    if [ "$it" = p2p ] || [ "$it" = p2p_reap ]; then
+        f=evidence/step2-05/p2p-real.txt
+        [ "$it" = p2p_reap ] && f=evidence/step2-05/p2p-real-reap.txt
+        c=$(grep -o '\\\?"total_usd\\\?":[0-9.e-]*' "$f" | grep -o '[0-9.e-]*$' | sort -g | tail -1)
         c=${c:-0}
     else
         c=$(cost "$ev/real-$name.txt" 2>/dev/null || echo 0)

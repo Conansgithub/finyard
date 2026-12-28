@@ -1,43 +1,75 @@
-//! 对话插件（`finyard.chat`，第 2 步工序 5）。经核心用 Claude Code 插件（`finyard.claude`）的 `agent` 能力（Q2、Q3）。
+//! 对话插件（`finyard.chat`，第 2 步工序 5）。经核心用全部提供 `agent` 能力的插件（Q2、Q3；v1.1 见 `docs/protocol.md`）。
 //!
 //! - 一个视图是会话列表、选文件夹、或者一个对话。新开的视图先是会话列表。
-//! - 会话列表：先 `list` 拿第一页，再订 `sessions`；往下滚再 `list` 下一页（R3）。
+//! - 提供方按 `peer` 发现，会话列表合在一起（`finyard_chat::fleet`）：每个提供方先 `list` 拿第一页，再订 `sessions`；往下滚再 `list` 下一页（R3）。
+//! - 新对话能选用哪个代理、在仓库的哪个工作区、空闲多久停；提供方在 `info` 里没说支持的不显示，也不发给它。
 //! - 一个对话只订阅一次，几个视图各发一份、各自守自己的这一屏（R3）：`history` 拿最后那些，再订 `conv`。
-//! - 调 Claude 插件一律用不等的 `call_to_then`、`sub_then`，界面回调里不等。
-//! - Claude 插件换了一代（`peer` 经过 `down`、`off`、`gone` 再 `up`）：手里的条目和 `rev` 作废，从头拿（Q3 第 4 步）。
-//! - 每个视图记着上次发出去的值，没变的不再发；对话的行只发变了的（改一行、往后加），别的换整张。
+//! - 调提供方一律用不等的 `call_to_then`、`sub_then`，界面回调里不等。
+//! - 提供方换了一代（`peer` 经过 `down`、`off`、`gone` 再 `up`）：它的条目和 `rev` 作废，从头拿（Q3 第 4 步）；别的提供方不动。
+//! - 每个视图记着上次发出去的树，没变就不再发；对话的行不在树里，只发变了的（改一行、往后加）。树怎么拼见 `ui.rs`。
+use finyard_chat::fleet::{self, Agent, Fleet, Id, Moved, Owner, PAGE, STABLE};
+use finyard_chat::jump::{self, Jump};
+use finyard_chat::place::{Place, git_root, wt_name};
 use finyard_chat::*;
+use finyard_plugin::agent::{CAP, IDLE_STOP_PRESETS, SetPolicy, StartExt, State5, SummaryExt};
 use finyard_plugin::proto::Level;
-use finyard_plugin::serde_json::{Value, json};
+use finyard_plugin::serde_json::{self, Value, json};
 use finyard_plugin::{App, Ctx, Error, Peer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const TO: &str = "finyard.claude";
-const CAP: &str = "agent";
-/// `history`、`list` 一页拿多少
-const PAGE: u64 = 200;
+const WORKTREE: &str = "host.worktree";
+/// 问核心「这个文件夹在哪个工作区」最多等多久：人已经按了回车时，到点就不绑工作区照样开
+const PLACE_WAIT: Duration = Duration::from_millis(1500);
+/// 新对话里能选的工作区最多列几个，多的去工作区总览里开
+const PLACES: usize = 12;
 /// 一条 `list` 往后加的消息最多带多少字节，免得一行超过上限
 const APPEND_BYTES: usize = 600 * 1024;
 /// 全部对话记着的条目合起来最多多少（按 JSON 字节，每条另算 512 字节的零头）。超了放掉没有视图在放的旧条目，翻回去时再拿（R3、插件 20 MB）
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
-/// 「复制整条」最多多少字节：放进一个属性（C4 一个属性 1000 KiB），留一点给引号和转义
+/// 「复制整条」最多多少字节：放进一条 `clip`（C5 一行 1 MiB）
 const COPY_MAX: usize = 1000 * 1024 - 4096;
-/// 订阅接通以后稳定了这么久才把退避清零；不到就被 `slow` 断，等的时间接着翻倍（Q3 第 4 步）
-const STABLE: Duration = Duration::from_secs(30);
+/// 写剪贴板的凭条管 2 秒（W3），留一点给路上
+const CLIP_FOR: Duration = Duration::from_millis(1800);
+/// 会话列表一屏最多几行，组名也算（一棵树最多 500 个节点）
+const SESS_ROWS: usize = 300;
+/// 会话列表往后换一屏时，留上一屏最后几个在最前面
+const SESS_KEEP: usize = 6;
+/// 多久看一次收件箱（`finyard_chat::jump`）
+const INBOX_EVERY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, PartialEq)]
 enum Mode {
     List,
     Folder,
     /// `None` 是选好了文件夹、还没发第一句的新对话
-    Conv(Option<String>),
+    Conv(Option<Id>),
 }
+
+/// 对话顶上展开着的那张选择卡片。号也是 `pick-open` 带的值。
+const CARD_AGENT: i64 = 1;
+const CARD_IDLE: i64 = 2;
+const CARD_PLACE: i64 = 3;
 
 struct View {
     mode: Mode,
     /// 新对话的文件夹
     cwd: String,
+    /// 新对话：选了哪个代理。`None` 是还没选，用默认的
+    agent: Option<Agent>,
+    /// 新对话：选了空闲多久停（秒）。`None` 是用提供方的默认
+    idle: Option<u64>,
+    /// 新对话：`cwd` 在哪个工作区里
+    place: Option<Place>,
+    /// 正在问核心 `place`
+    placing: bool,
+    /// 问一次加一：迟到的回包对不上就丢掉
+    place_op: u64,
+    /// 第一句已经按了回车，等 `place` 有了结论再发
+    held: bool,
+    /// 展开着哪张选择卡片（`CARD_*`），0 是没有
+    card: i64,
     /// 最近用过的先后（越大越近）
     used: u64,
     /// 这一屏放哪些条目：`lo..=hi`，`hi` 是 `None` 时跟着最新（R3）
@@ -51,24 +83,29 @@ struct View {
     pend_new: Vec<(String, u64)>,
     /// 换一次这一屏（`show`）加一：迟到的 `start` 回包看它还是不是发的时候那一屏
     op: u64,
-    /// 会话列表这一屏从排好的第几个起、放了几个（守 2000 行、800 KiB）
+    /// 会话列表这一屏从排好的第几个起、放了几个；换一屏加一（从头看起）
     sess_lo: usize,
     sess_n: usize,
+    sess_seq: i64,
+    /// 上次发出去的树
+    sent_page: Value,
+    /// 上次发出去的行。不在对话里时消息流不在树里，主程序那边没有行，这里也清空
     sent_lines: Vec<Value>,
     /// `sent_lines` 按主程序的数法有几行、多少字节（一步一步改行时算中间超没超）
-    sent_rows: u64,
+    sent_rows: usize,
     sent_size: usize,
-    sent_sess: Vec<Value>,
-    props: HashMap<&'static str, Value>,
-    copy_seq: i64,
     /// 点一次「复制整条」加一：补页回来时不是最后一次点的就不复制（q4 第 10 条）
     copy_op: u64,
-    /// 没发出去的话，按先后（界面上「换回」一句一句拿走）。不用一个槽：连着两句发不出去时前一句会被盖掉（q4 第 4 条）
+    /// 最后一次点「复制整条」：凭条、什么时候点的、哪一轮
+    copy_by: Option<(u64, Instant, u64)>,
+    /// 拿全了、凭条却过期了的那一轮：再点一次马上就能复制
+    copy_late: Option<(u64, String)>,
+    /// 没发出去的话，按先后（「换回」一句一句拿走）。不用一个槽：连着两句发不出去时前一句会被盖掉（q4 第 4 条）
     unsent: Vec<String>,
-    /// `unsent` 每改一次加一。界面「换回」只回这个号和第几句，不回那句全文：
-    /// 两段全文一起回会超过一条消息的上限，被主程序丢掉，输入框里原来的字就没了（第 3 轮 v3 新增的那条）
-    unsent_seq: i64,
-    draft_seq: i64,
+    /// 请主程序放进输入框的那几次：第几次、哪一句。放没放由主程序定（框里有字就不放），放了会回 `took`
+    offers: Vec<(i64, String)>,
+    /// 最后那次还没回话
+    offering: bool,
     bottom_seq: i64,
 }
 
@@ -77,6 +114,13 @@ impl View {
         View {
             mode: Mode::List,
             cwd: String::new(),
+            agent: None,
+            idle: None,
+            place: None,
+            placing: false,
+            place_op: 0,
+            held: false,
+            card: 0,
             used,
             lo: 0,
             hi: None,
@@ -87,16 +131,17 @@ impl View {
             op: 0,
             sess_lo: 0,
             sess_n: 0,
+            sess_seq: 0,
+            sent_page: Value::Null,
             sent_lines: vec![],
             sent_rows: 0,
             sent_size: 0,
-            sent_sess: vec![],
-            props: HashMap::new(),
-            copy_seq: 0,
             copy_op: 0,
+            copy_by: None,
+            copy_late: None,
             unsent: vec![],
-            unsent_seq: 0,
-            draft_seq: 0,
+            offers: vec![],
+            offering: false,
             bottom_seq: 0,
         }
     }
@@ -107,11 +152,32 @@ impl View {
         self.hi = None;
         self.open_tools.clear();
         self.models_open = false;
+        self.card = 0;
         self.bottom_seq += 1;
         self.op += 1;
     }
 
-    fn conv(&self) -> Option<&str> {
+    /// 请主程序把这一句放进输入框。放进去了才从 `unsent` 里去掉。
+    fn offer(&mut self, text: String) {
+        let seq = self.offers.last().map_or(1, |o| o.0 + 1);
+        self.offers.push((seq, text));
+        // 前面几次的回话可能还在路上
+        if self.offers.len() > 4 {
+            self.offers.remove(0);
+        }
+        self.offering = true;
+    }
+
+    /// 主程序放进去了第 `seq` 次的那一句。
+    fn took(&mut self, seq: i64) {
+        self.offering &= self.offers.last().is_some_and(|o| o.0 != seq);
+        let Some((_, text)) = self.offers.iter().find(|o| o.0 == seq) else { return };
+        if let Some(i) = self.unsent.iter().position(|u| u == text) {
+            self.unsent.remove(i);
+        }
+    }
+
+    fn conv(&self) -> Option<&Id> {
         match &self.mode {
             Mode::Conv(Some(c)) => Some(c),
             _ => None,
@@ -144,7 +210,7 @@ struct Conv {
     /// 手里没有的条目，号不大于它的是没拿过、或者放掉了的旧条目（订阅送来改它们的不收）；大于它的是拿快照以后新出的，一律收。
     /// 拿快照时是快照里最新那条，放掉条目时跟着涨。不用手里最大的号：重订时先送来的新条目会把它顶上去（q4 第 1 条）
     cut: u64,
-    /// 放掉了全文、只留摘要的工具（插件自己的记号；条目里的 `cut` 是 Claude 插件说的「输出截短过」，两个意思不混）。
+    /// 放掉了全文、只留摘要的工具（插件自己的记号；条目里的 `cut` 是提供方说的「输出截短过」，两个意思不混）。
     /// `put` 换上新的条目时去掉
     thin: BTreeSet<u64>,
     choices: BTreeMap<u64, ChoiceSel>,
@@ -153,182 +219,49 @@ struct Conv {
     /// `slow` 断了以后什么时候再订、下次等多久（Q3 第 4 步）
     retry: Option<Instant>,
     backoff: Duration,
+    /// 空闲多久停（秒），提供方回的实际值
+    idle: Option<u64>,
+    /// 问过提供方空闲多久停了（在路上的也算）
+    idle_asked: bool,
+    /// 提供方说改不了
+    idle_no: bool,
 }
 
 #[derive(Default)]
 struct Chat {
-    /// Claude 插件现在怎么样（P4）。`None` 是一条 `peer` 都没收到
-    peer: Option<String>,
-    /// Claude 插件换一代加一：之前发出去的调用回来时对不上就丢掉
-    epoch: u64,
-    sums: HashMap<String, Value>,
-    sess_sub: Option<u64>,
-    sess_busy: bool,
-    sess_more: bool,
-    sess_before: Option<Value>,
-    sess_retry: Option<Instant>,
-    sess_backoff: Duration,
-    /// 会话列表收到过的最大 `rev`：`slow` 断了从它接着订（Q3 第 4 步）。`None` 是要从第一页重拿
-    sess_rev: Option<u64>,
-    sess_sub_at: Option<Instant>,
+    /// 全部提供方、它们的会话摘要
+    fleet: Fleet,
+    /// 提供方的默认空闲时间（秒），新对话没选时显示它。`None` 是问过了、不知道
+    idle_defaults: HashMap<String, Option<u64>>,
     /// 给每一份 `Conv` 编号
     next_gen: u64,
-    info: Value,
-    convs: HashMap<String, Conv>,
+    convs: HashMap<Id, Conv>,
     views: BTreeMap<u64, View>,
     used: u64,
+    /// 收件箱在哪。不是主程序起的（测试）没有
+    inbox: Option<PathBuf>,
+    ticks: u64,
 }
 
-fn up(m: &Chat) -> bool {
-    matches!(m.peer.as_deref(), Some("up" | "stuck"))
-}
-
-fn code(e: &Error) -> &str {
-    match e {
-        Error::Remote(c) => &c.code,
-        _ => "",
+impl Owner for Chat {
+    fn fleet(&mut self) -> &mut Fleet {
+        &mut self.fleet
     }
-}
 
-fn why(e: &Error) -> String {
-    match e {
-        Error::Remote(c) => c.text.clone().unwrap_or_else(|| c.code.clone()),
-        e => e.to_string(),
+    fn fleet_changed(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        self.ask_idles(cx)?;
+        self.render_all(cx)
     }
 }
 
 impl Chat {
-    // ---------------- 会话列表（R3） ----------------
-
-    fn sessions_start(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
-        if !up(self) || self.sess_busy || self.sess_sub.is_some() {
-            return Ok(());
-        }
-        // 这一次重新来：之前设的重试作废（不然它到点又订一次，盖掉这次接好的）
-        self.sess_retry = None;
-        if let Some(rev) = self.sess_rev {
-            return self.sess_sub(cx, rev);
-        }
-        self.sess_busy = true;
-        let ep = self.epoch;
-        cx.call_to_then(TO, CAP, "list", json!({"max": PAGE}), move |m, cx, r| {
-            if m.epoch != ep {
-                return Ok(());
-            }
-            m.sess_busy = false;
-            match r {
-                Ok(v) => {
-                    m.take_page(&v);
-                    // 第一页的 rev 才是订阅的游标；往下翻的页不改它
-                    let rev = n(&v, "rev");
-                    m.sess_rev = Some(rev);
-                    m.sess_sub(cx, rev)?;
-                }
-                Err(e) => {
-                    eprintln!("拿会话列表没成：{}", why(&e));
-                    m.sess_later();
-                }
-            }
-            m.render_all(cx)
-        })?;
-        Ok(())
-    }
-
-    fn sess_sub(&mut self, cx: &Ctx<Chat>, since: u64) -> Result<(), Error> {
-        self.sess_busy = true;
-        let ep = self.epoch;
-        cx.sub_then(TO, CAP, "sessions", json!({"since": since}), move |m, cx, r| {
-            if m.epoch != ep {
-                if let Ok(id) = r {
-                    cx.unsub(id)?;
-                }
-                return Ok(());
-            }
-            m.sess_busy = false;
-            match r {
-                Ok(id) => {
-                    m.sess_sub = Some(id);
-                    m.sess_sub_at = Some(Instant::now());
-                }
-                // 拿和订之间变得太多：从第一页重来，手里的摘要作废
-                Err(e) if code(&e) == "too_far" => {
-                    m.sess_fresh();
-                    m.sess_retry = Some(Instant::now());
-                }
-                Err(e) => {
-                    eprintln!("订会话列表没成：{}", why(&e));
-                    m.sess_later();
-                }
-            }
-            m.render_all(cx)
-        })?;
-        Ok(())
-    }
-
-    /// 会话列表从头拿：摘要、游标、各视图的这一屏都作废。
-    fn sess_fresh(&mut self) {
-        self.sess_rev = None;
-        self.sums.clear();
-        self.sess_more = false;
-        self.sess_before = None;
-        for v in self.views.values_mut() {
-            v.sess_lo = 0;
-        }
-    }
-
-    fn sess_later(&mut self) {
-        self.sess_backoff = (self.sess_backoff * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
-        self.sess_retry = Some(Instant::now() + self.sess_backoff);
-    }
-
-    /// `list` 的一页收进来。
-    fn take_page(&mut self, v: &Value) {
-        let list = v["list"].as_array().cloned().unwrap_or_default();
-        self.sess_more = v["more"] == true;
-        if let Some(last) = list.last() {
-            self.sess_before = Some(json!([n(last, "updated_ms"), s(last, "conv")]));
-        }
-        for sm in list {
-            self.put_sum(sm);
-        }
-    }
-
-    fn put_sum(&mut self, sm: Value) {
-        let c = s(&sm, "conv").to_string();
-
-        if self.sums.get(&c).is_none_or(|old| n(old, "rev") <= n(&sm, "rev")) {
-            self.sums.insert(c, sm);
-        }
-    }
-
-    fn load_more(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
-        if !up(self) || !self.sess_more || self.sess_busy {
-            return Ok(());
-        }
-        let Some(before) = self.sess_before.clone() else { return Ok(()) };
-        self.sess_busy = true;
-        let ep = self.epoch;
-        cx.call_to_then(TO, CAP, "list", json!({"before": before, "max": PAGE}), move |m, cx, r| {
-            if m.epoch != ep {
-                return Ok(());
-            }
-            m.sess_busy = false;
-            match r {
-                Ok(v) => m.take_page(&v),
-                Err(e) => eprintln!("拿下一页会话没成：{}", why(&e)),
-            }
-            m.render_all(cx)
-        })?;
-        Ok(())
-    }
-
     // ---------------- 一个对话（Q3「对话插件打开一个对话」） ----------------
 
-    fn conv_start(&mut self, cx: &Ctx<Chat>, conv: &str) -> Result<(), Error> {
-        let ok = up(self);
+    fn conv_start(&mut self, cx: &Ctx<Chat>, id: &Id) -> Result<(), Error> {
+        let ok = self.fleet.up(&id.prov);
         self.next_gen += 1;
         let fresh = self.next_gen;
-        let c = self.convs.entry(conv.to_string()).or_default();
+        let c = self.convs.entry(id.clone()).or_default();
         if c.inst == 0 {
             c.inst = fresh;
         }
@@ -337,98 +270,112 @@ impl Chat {
         }
         c.busy = true;
         c.retry = None;
-        let (ep, g) = (self.epoch, c.inst);
-        let id = conv.to_string();
-        cx.call_to_then(TO, CAP, "history", json!({"conv": conv, "max": PAGE}), move |m, cx, r| {
-            if m.epoch != ep {
-                return Ok(());
-            }
-            // 放掉过再打开的是新的一份：旧的回包不算
-            let Some(c) = m.convs.get_mut(&id).filter(|c| c.inst == g) else {
-                return Ok(());
-            };
-            match r {
-                Ok(v) => {
-                    let its = v["items"].as_array().cloned().unwrap_or_default();
-                    // 快照里已经有的你的话，不再挂着
-                    c.pending.retain(|p| !its.iter().any(|it| s(it, "kind") == "user" && s(it, "text") == p.0));
-                    c.items.clear();
-                    c.thin.clear();
-                    c.bytes = 0;
-                    c.floor = if v["more"] == true { 0 } else { its.first().map_or(1, |f| n(f, "n")) };
-                    c.cut = its.last().map_or(0, |l| n(l, "n"));
-                    for it in its {
-                        c.put(n(&it, "n"), it);
-                    }
-                    c.rev = n(&v, "rev");
-                    c.loaded = true;
-                    let rev = c.rev;
-                    // 换了一份快照：看这个对话的视图都回到跟着最新（原来往前翻的那一段可能已经不在手里）
-                    for v in m.views.values_mut().filter(|v| v.conv() == Some(id.as_str())) {
-                        v.lo = 0;
-                        v.hi = None;
-                        v.bottom_seq += 1;
-                    }
-                    m.conv_sub(cx, &id, rev)?;
+        let (ep, g) = (self.fleet.epoch(&id.prov), c.inst);
+        let id = id.clone();
+        cx.call_to_then(
+            &id.prov.clone(),
+            CAP,
+            "history",
+            json!({"conv": id.conv, "max": PAGE}),
+            move |m: &mut Chat, cx, r| {
+                if m.fleet.epoch(&id.prov) != ep {
+                    return Ok(());
                 }
-                Err(e) => {
-                    c.busy = false;
-                    eprintln!("拿对话 {id} 的条目没成：{}", why(&e));
-                    if code(&e) != "no_conv" {
-                        c.later();
+                // 放掉过再打开的是新的一份：旧的回包不算
+                let Some(c) = m.convs.get_mut(&id).filter(|c| c.inst == g) else {
+                    return Ok(());
+                };
+                match r {
+                    Ok(v) => {
+                        let its = v["items"].as_array().cloned().unwrap_or_default();
+                        // 快照里已经有的你的话，不再挂着
+                        c.pending.retain(|p| !its.iter().any(|it| s(it, "kind") == "user" && s(it, "text") == p.0));
+                        c.items.clear();
+                        c.thin.clear();
+                        c.bytes = 0;
+                        c.floor = if v["more"] == true { 0 } else { its.first().map_or(1, |f| n(f, "n")) };
+                        c.cut = its.last().map_or(0, |l| n(l, "n"));
+                        for it in its {
+                            c.put(n(&it, "n"), it);
+                        }
+                        c.rev = n(&v, "rev");
+                        c.loaded = true;
+                        let rev = c.rev;
+                        // 换了一份快照：看这个对话的视图都回到跟着最新（原来往前翻的那一段可能已经不在手里）
+                        for v in m.views.values_mut().filter(|v| v.conv() == Some(&id)) {
+                            v.lo = 0;
+                            v.hi = None;
+                            v.bottom_seq += 1;
+                        }
+                        m.conv_sub(cx, &id, rev)?;
+                    }
+                    Err(e) => {
+                        c.busy = false;
+                        eprintln!("拿对话 {} 的条目没成：{}", id.conv, why(&e));
+                        if code(&e) != "no_conv" {
+                            c.later();
+                        }
                     }
                 }
-            }
-            m.render_conv(cx, &id)
-        })?;
+                m.ask_idles(cx)?;
+                m.render_conv(cx, &id)
+            },
+        )?;
         Ok(())
     }
 
     /// 订 `conv`，从 `since` 往后补。
-    fn conv_sub(&mut self, cx: &Ctx<Chat>, conv: &str, since: u64) -> Result<(), Error> {
-        let ep = self.epoch;
-        let id = conv.to_string();
-        let Some(c) = self.convs.get_mut(conv) else { return Ok(()) };
+    fn conv_sub(&mut self, cx: &Ctx<Chat>, id: &Id, since: u64) -> Result<(), Error> {
+        let ep = self.fleet.epoch(&id.prov);
+        let id = id.clone();
+        let Some(c) = self.convs.get_mut(&id) else { return Ok(()) };
         c.busy = true;
         let g = c.inst;
-        cx.sub_then(TO, CAP, "conv", json!({"conv": conv, "since": since}), move |m, cx, r| {
-            let alive = m.epoch == ep && m.convs.get(&id).is_some_and(|c| c.inst == g);
-            if !alive {
-                // 订的时候那一份已经放掉了（或者换了一代）：接通了也撤掉，不占名额
-                if let Ok(sub) = r {
-                    cx.unsub(sub)?;
+        cx.sub_then(
+            &id.prov.clone(),
+            CAP,
+            "conv",
+            json!({"conv": id.conv, "since": since}),
+            move |m: &mut Chat, cx, r| {
+                let alive = m.fleet.epoch(&id.prov) == ep && m.convs.get(&id).is_some_and(|c| c.inst == g);
+                if !alive {
+                    // 订的时候那一份已经放掉了（或者换了一代）：接通了也撤掉，不占名额
+                    if let Ok(sub) = r {
+                        cx.unsub(sub)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            let c = m.convs.get_mut(&id).expect("刚查过");
-            c.busy = false;
-            match r {
-                Ok(sub) => {
-                    c.sub = Some(sub);
-                    c.sub_at = Some(Instant::now());
+                let c = m.convs.get_mut(&id).expect("刚查过");
+                c.busy = false;
+                match r {
+                    Ok(sub) => {
+                        c.sub = Some(sub);
+                        c.sub_at = Some(Instant::now());
+                    }
+                    // 拿和订之间变得太多：从第 1 步重来
+                    Err(e) if code(&e) == "too_far" => {
+                        c.loaded = false;
+                        m.conv_start(cx, &id)?;
+                    }
+                    Err(e) => {
+                        eprintln!("订对话 {} 没成：{}", id.conv, why(&e));
+                        c.later();
+                    }
                 }
-                // 拿和订之间变得太多：从第 1 步重来
-                Err(e) if code(&e) == "too_far" => {
-                    c.loaded = false;
-                    m.conv_start(cx, &id)?;
-                }
-                Err(e) => {
-                    eprintln!("订对话 {id} 没成：{}", why(&e));
-                    c.later();
-                }
-            }
-            m.render_conv(cx, &id)
-        })?;
+                m.render_conv(cx, &id)
+            },
+        )?;
         Ok(())
     }
 
     /// 往前翻：这一屏前面紧挨着的已经在手里就往前放，没有就 `history` 再拿一页。
     /// 游标是这一屏最上面那条的 `n`，不是手里最小的 `n`：订阅送来的旧条目、放掉以后隔开的几段都不算接得上。
     fn older(&mut self, cx: &Ctx<Chat>, view: u64) -> Result<(), Error> {
-        let Some(conv) = self.views.get(&view).and_then(|v| v.conv()).map(String::from) else {
+        let Some(id) = self.views.get(&view).and_then(|v| v.conv()).cloned() else {
             return Ok(());
         };
-        let Some(c) = self.convs.get(&conv) else { return Ok(()) };
+        let ok = self.fleet.up(&id.prov);
+        let Some(c) = self.convs.get(&id) else { return Ok(()) };
         let v = self.views.get_mut(&view).expect("有");
         // lo 是 0 时这一屏从最新那一段的头起：先定下来
         if v.lo == 0 {
@@ -446,18 +393,19 @@ impl Chat {
             v.lo = k;
             return self.render(cx, view);
         }
-        if top <= c.floor.max(1) || c.paging || !up(self) {
+        if top <= c.floor.max(1) || c.paging || !ok {
             return Ok(());
         }
-        let (ep, g) = (self.epoch, c.inst);
-        if let Some(c) = self.convs.get_mut(&conv) {
+        let (ep, g) = (self.fleet.epoch(&id.prov), c.inst);
+        if let Some(c) = self.convs.get_mut(&id) {
             c.paging = true;
         }
-        cx.call_to_then(TO, CAP, "history", json!({"conv": conv, "before": top, "max": PAGE}), move |m, cx, r| {
-            if m.epoch != ep {
+        let args = json!({"conv": id.conv, "before": top, "max": PAGE});
+        cx.call_to_then(&id.prov.clone(), CAP, "history", args, move |m: &mut Chat, cx, r| {
+            if m.fleet.epoch(&id.prov) != ep {
                 return Ok(());
             }
-            let Some(c) = m.convs.get_mut(&conv).filter(|c| c.inst == g) else {
+            let Some(c) = m.convs.get_mut(&id).filter(|c| c.inst == g) else {
                 return Ok(());
             };
             c.paging = false;
@@ -505,7 +453,7 @@ impl Chat {
             let full: BTreeSet<u64> = self
                 .views
                 .values()
-                .filter(|v| v.conv() == Some(id.as_str()))
+                .filter(|v| v.conv() == Some(id))
                 .flat_map(|v| shown_tools(&c.items, v.lo, v.hi, &v.open_tools))
                 .collect();
             let strip: Vec<u64> = c
@@ -533,7 +481,7 @@ impl Chat {
             let keep: Vec<(u64, u64)> = self
                 .views
                 .values()
-                .filter(|v| v.conv() == Some(id.as_str()))
+                .filter(|v| v.conv() == Some(id))
                 .map(|v| (v.lo, v.hi.unwrap_or(u64::MAX)))
                 .collect();
             let mut newest = u64::MAX;
@@ -565,7 +513,7 @@ impl Chat {
                 }
             }
             if gone > 0 {
-                eprintln!("条目超了 {CACHE_BYTES} 字节：对话 {id} 放掉 {gone} 条旧的，翻回去时再拿");
+                eprintln!("条目超了 {CACHE_BYTES} 字节：对话 {} 放掉 {gone} 条旧的，翻回去时再拿", id.conv);
             }
             if over == 0 {
                 break;
@@ -573,19 +521,21 @@ impl Chat {
         }
     }
 
-    /// 这一屏点开的工具行里要整段放、手里只留了摘要的：向 Claude 插件拿，从前往后一次一页（`history` 一页最多 160 KiB，几条工具就满）。
+    /// 这一屏点开的工具行里要整段放、手里只留了摘要的：向提供方拿，从前往后一次一页（`history` 一页最多 160 KiB，几条工具就满）。
     fn fetch_tools(&mut self, cx: &Ctx<Chat>, view: u64) -> Result<(), Error> {
         const N: u64 = 6;
         let Some(v) = self.views.get(&view) else { return Ok(()) };
-        let Some(conv) = v.conv().map(String::from) else { return Ok(()) };
-        let ok = up(self);
-        let Some(c) = self.convs.get_mut(&conv) else { return Ok(()) };
+        let Some(id) = v.conv().cloned() else { return Ok(()) };
+        let ok = self.fleet.up(&id.prov);
+        let Some(c) = self.convs.get_mut(&id) else { return Ok(()) };
         let want = shown_tools(&c.items, v.lo, v.hi, &v.open_tools).into_iter().find(|k| c.thin.contains(k));
         let Some(k) = want.filter(|_| ok && !c.tools_busy) else { return Ok(()) };
         c.tools_busy = true;
-        let (ep, g) = (self.epoch, c.inst);
-        cx.call_to_then(TO, CAP, "history", json!({"conv": conv, "before": k + N, "max": N}), move |m, cx, r| {
-            let Some(c) = m.convs.get_mut(&conv).filter(|c| c.inst == g && m.epoch == ep) else {
+        let (ep, g) = (self.fleet.epoch(&id.prov), c.inst);
+        let args = json!({"conv": id.conv, "before": k + N, "max": N});
+        cx.call_to_then(&id.prov.clone(), CAP, "history", args, move |m: &mut Chat, cx, r| {
+            let same = m.fleet.epoch(&id.prov) == ep;
+            let Some(c) = m.convs.get_mut(&id).filter(|c| c.inst == g && same) else {
                 return Ok(());
             };
             c.tools_busy = false;
@@ -600,18 +550,18 @@ impl Chat {
             }
             // 要的那条拿到了、这个视图还在这个对话上才接着拿下一页（拿不到就停，免得一直拿）；
             // 那一行收起了，fetch_tools 算出来没有要整段放的，自己就停
-            if got && m.views.get(&view).is_some_and(|v| v.conv() == Some(conv.as_str())) {
+            if got && m.views.get(&view).is_some_and(|v| v.conv() == Some(&id)) {
                 m.fetch_tools(cx, view)?;
             }
-            m.render_conv(cx, &conv)
+            m.render_conv(cx, &id)
         })?;
         Ok(())
     }
 
     /// 没有视图在看的对话：不订了，条目放掉。
     fn gc(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
-        let shown: BTreeSet<String> = self.views.values().filter_map(|v| v.conv().map(String::from)).collect();
-        let gone: Vec<String> = self.convs.keys().filter(|k| !shown.contains(*k)).cloned().collect();
+        let shown: BTreeSet<Id> = self.views.values().filter_map(|v| v.conv().cloned()).collect();
+        let gone: Vec<Id> = self.convs.keys().filter(|k| !shown.contains(*k)).cloned().collect();
         for k in gone {
             if let Some(c) = self.convs.remove(&k)
                 && let Some(sub) = c.sub
@@ -625,19 +575,8 @@ impl Chat {
     // ---------------- 订阅的事件 ----------------
 
     fn event(&mut self, cx: &Ctx<Chat>, sub: u64, name: &str, data: &Value) -> Result<(), Error> {
-        if Some(sub) == self.sess_sub {
-            match name {
-                "info" => self.info = data.clone(),
-                "summaries" => {
-                    for sm in data["list"].as_array().cloned().unwrap_or_default() {
-                        // 会话列表订阅送来的：游标跟着走（往下翻的页、对话订阅里的摘要不改它）
-                        self.sess_rev = Some(self.sess_rev.unwrap_or(0).max(n(&sm, "rev")));
-                        self.put_sum(sm);
-                    }
-                }
-                _ => {}
-            }
-            return self.render_all(cx);
+        if self.fleet.event(sub, name, data).is_some() {
+            return self.fleet_changed(cx);
         }
         let Some(id) = self.convs.iter().find(|(_, c)| c.sub == Some(sub)).map(|(k, _)| k.clone()) else {
             return Ok(());
@@ -682,9 +621,7 @@ impl Chat {
                 }
             }
             "summaries" => {
-                for sm in data["list"].as_array().cloned().unwrap_or_default() {
-                    self.put_sum(sm);
-                }
+                self.fleet.put_sums(&id.prov, data);
                 return self.render_all(cx);
             }
             _ => {}
@@ -699,21 +636,13 @@ impl Chat {
     }
 
     fn unsub(&mut self, cx: &Ctx<Chat>, sub: u64, reason: &str) -> Result<(), Error> {
-        let slow = reason == "slow" && up(self);
-        if Some(sub) == self.sess_sub {
-            self.sess_sub = None;
-            if slow {
-                // 稳定过一阵子才从 1 秒重新算；刚接上就又断，等的时间接着翻倍
-                if self.sess_sub_at.is_some_and(|t| t.elapsed() >= STABLE) {
-                    self.sess_backoff = Duration::ZERO;
-                }
-                self.sess_later();
-            }
+        if self.fleet.unsub(sub, reason).is_some() {
             return self.render_all(cx);
         }
-        let Some(c) = self.convs.values_mut().find(|c| c.sub == Some(sub)) else {
+        let Some((id, c)) = self.convs.iter_mut().find(|(_, c)| c.sub == Some(sub)) else {
             return Ok(());
         };
+        let slow = reason == "slow" && self.fleet.up(&id.prov);
         c.sub = None;
         if slow {
             // 读得慢断的：手里的 rev 还算数，等一会儿从收到过的最大 rev 接着订
@@ -722,7 +651,7 @@ impl Chat {
             }
             c.later();
         } else {
-            // down 或者别的：rev 作废，等 Claude 插件 up 了从第 1 步重来
+            // down 或者别的：rev 作废，等提供方 up 了从第 1 步重来
             c.loaded = false;
             c.retry = None;
         }
@@ -730,49 +659,42 @@ impl Chat {
     }
 
     fn peer(&mut self, cx: &Ctx<Chat>, p: &Peer) -> Result<(), Error> {
-        if p.id != TO {
-            return Ok(());
-        }
-        let was = self.peer.replace(p.state.clone());
-        let was_up = matches!(was.as_deref(), Some("up" | "stuck"));
-        if p.state == "up" && !was_up {
-            // 换了一代：手里的全作废，从头拿（Q3「修订号」最后一条）
-            self.epoch += 1;
-            self.sess_fresh();
-            self.sess_sub = None;
-            self.sess_busy = false;
-            self.sess_retry = None;
-            self.sess_backoff = Duration::ZERO;
-            for c in self.convs.values_mut() {
-                *c = Conv::default();
+        let Some(moved) = self.fleet.peer(p) else { return Ok(()) };
+        let mine: Vec<Id> = self.convs.keys().filter(|id| id.prov == p.id).cloned().collect();
+        match moved {
+            // 换了一代：手里这个提供方的全作废，从头拿（Q3「修订号」最后一条）
+            Moved::Fresh => {
+                self.idle_defaults.remove(&p.id);
+                for v in self.views.values_mut() {
+                    v.sess_lo = 0;
+                }
+                for id in &mine {
+                    self.convs.insert(id.clone(), Conv::default());
+                }
+                fleet::start(self, cx, &p.id)?;
+                for id in &mine {
+                    self.conv_start(cx, id)?;
+                }
             }
-            self.sessions_start(cx)?;
-            let ids: Vec<String> = self.convs.keys().cloned().collect();
-            for id in ids {
-                self.conv_start(cx, &id)?;
-            }
-        } else if !matches!(p.state.as_str(), "up" | "stuck") {
             // 订阅已经断了（核心另发 unsub down）
-            self.sess_sub = None;
-            for c in self.convs.values_mut() {
-                c.sub = None;
-                c.loaded = false;
-                c.busy = false;
+            Moved::Lost => {
+                for id in &mine {
+                    let c = self.convs.get_mut(id).expect("刚找到");
+                    c.sub = None;
+                    c.loaded = false;
+                    c.busy = false;
+                }
             }
+            Moved::Same => {}
         }
         self.render_all(cx)
     }
 
     /// 每秒：到点重订的；「等了 N 秒」「N 秒前」跟着走。
     fn tick(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        fleet::tick(self, cx)?;
         let now = Instant::now();
-        // 正在拿下一页（占着 sess_busy）：重试留着，等页回来以后的下一秒再订（不然这次重试被吃掉，以后再也不订，q4 第 3 条）
-        if self.sess_retry.is_some_and(|t| t <= now) && !self.sess_busy {
-            // 已经接着的，sessions_start 自己不动
-            self.sess_retry = None;
-            self.sessions_start(cx)?;
-        }
-        let due: Vec<String> = self
+        let due: Vec<Id> = self
             .convs
             .iter()
             .filter(|(_, c)| c.retry.is_some_and(|t| t <= now))
@@ -788,17 +710,109 @@ impl Chat {
                 self.conv_start(cx, &id)?;
             }
         }
-        // 有等你的、在跑的才每秒重画（「等了 40 秒」「3 秒前」）
-        let live = self.sums.values().any(|sm| matches!(s(sm, "state"), "waiting" | "running" | "starting"));
+        // 有等你的、在干活的才每秒重画（「等了 40 秒」「3 秒前」）；只有空闲倒计时的 15 秒一次（它按分钟写）
+        self.ticks += 1;
+        let every = |sm: &Value, st| match st {
+            State5::WaitingHuman | State5::Working | State5::WaitingAgent => 1,
+            State5::Idle if !sm["idle_deadline_ms"].is_null() => 15,
+            _ => 0,
+        };
+        let live = self
+            .fleet
+            .sessions()
+            .map(|(_, p, sm)| every(sm, Fleet::state5(p, sm)))
+            .any(|k| k > 0 && self.ticks.is_multiple_of(k));
         if live { self.render_all(cx) } else { Ok(()) }
+    }
+
+    // ---------------- 空闲多久停（`set_policy`） ----------------
+
+    /// 开着的对话、新对话用到的提供方，还没问过空闲多久停的问一次（两个时间都不写是只问不改）。不支持的提供方不问。
+    fn ask_idles(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        let can = |f: &Fleet, prov: &str| f.up(prov) && f.caps(prov).idle_stop_cfg;
+        let convs: Vec<Id> = self
+            .convs
+            .iter()
+            .filter(|(id, c)| !c.idle_asked && can(&self.fleet, &id.prov))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in convs {
+            self.set_idle(cx, &id, None)?;
+        }
+        let provs: BTreeSet<String> = self
+            .views
+            .values()
+            .filter(|v| v.mode == Mode::Conv(None))
+            .filter_map(|v| self.agent_of(v))
+            .map(|a| a.prov)
+            .filter(|p| !self.idle_defaults.contains_key(p) && can(&self.fleet, p))
+            .collect();
+        for prov in provs {
+            self.idle_defaults.insert(prov.clone(), None);
+            let ep = self.fleet.epoch(&prov);
+            cx.call_to_then(&prov.clone(), CAP, "set_policy", json!({}), move |m: &mut Chat, cx, r| {
+                if m.fleet.epoch(&prov) != ep {
+                    return Ok(());
+                }
+                match r {
+                    Ok(v) => drop(m.idle_defaults.insert(prov, v["idle_stop_secs"].as_u64())),
+                    Err(e) => eprintln!("{prov}：问默认空闲多久停没成：{}", why(&e)),
+                }
+                m.render_all(cx)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 改一个对话空闲多久停；`secs` 是 `None` 时只问。显示的是提供方回的实际值，不是要的值。
+    fn set_idle(&mut self, cx: &Ctx<Chat>, id: &Id, secs: Option<u64>) -> Result<(), Error> {
+        let Some(c) = self.convs.get_mut(id) else { return Ok(()) };
+        c.idle_asked = true;
+        let (ep, g, id) = (self.fleet.epoch(&id.prov), c.inst, id.clone());
+        let args = SetPolicy {
+            conv: Some(id.conv.clone()),
+            idle_stop_secs: secs,
+            unload_secs: None,
+        };
+        cx.call_to_then(&id.prov.clone(), CAP, "set_policy", args, move |m: &mut Chat, cx, r| {
+            if m.fleet.epoch(&id.prov) != ep {
+                return Ok(());
+            }
+            let Some(c) = m.convs.get_mut(&id).filter(|c| c.inst == g) else {
+                return Ok(());
+            };
+            match r {
+                Ok(v) => c.idle = v["idle_stop_secs"].as_u64(),
+                // 说了支持又回不支持：不再显示这一项
+                Err(e) if matches!(code(&e), "unsupported" | "bad_args") => {
+                    c.idle_no = true;
+                    if secs.is_some() {
+                        cx.notify(Level::Warn, "这个代理改不了空闲多久停")?;
+                    }
+                }
+                Err(e) if secs.is_some() => cx.notify(Level::Error, &format!("改空闲多久停没成：{}", why(&e)))?,
+                Err(e) => eprintln!("问对话 {} 空闲多久停没成：{}", id.conv, why(&e)),
+            }
+            m.render_conv(cx, &id)
+        })?;
+        Ok(())
+    }
+
+    /// 新对话用哪个代理：选过的（还能用时），没选是默认的。
+    fn agent_of(&self, v: &View) -> Option<Agent> {
+        v.agent.clone().or_else(|| self.fleet.default_agent())
     }
 
     // ---------------- 画 ----------------
 
-    fn put(cx: &Ctx<Chat>, v: &mut View, view: u64, name: &'static str, value: Value) -> Result<(), Error> {
-        if v.props.get(name) != Some(&value) {
-            cx.set(view, name, &value)?;
-            v.props.insert(name, value);
+    /// 换成这棵树，没变就不发。
+    fn put_page(cx: &Ctx<Chat>, v: &mut View, view: u64, page: Value) -> Result<(), Error> {
+        if !matches!(v.mode, Mode::Conv(_)) {
+            (v.sent_lines, v.sent_rows, v.sent_size) = (vec![], 0, 0);
+        }
+        if v.sent_page != page {
+            cx.ui(view, &page)?;
+            v.sent_page = page;
         }
         Ok(())
     }
@@ -811,223 +825,255 @@ impl Chat {
         Ok(())
     }
 
-    fn render_conv(&mut self, cx: &Ctx<Chat>, conv: &str) -> Result<(), Error> {
-        let views: Vec<u64> = self.views.iter().filter(|(_, v)| v.conv() == Some(conv)).map(|(k, _)| *k).collect();
+    fn render_conv(&mut self, cx: &Ctx<Chat>, id: &Id) -> Result<(), Error> {
+        let views: Vec<u64> = self.views.iter().filter(|(_, v)| v.conv() == Some(id)).map(|(k, _)| *k).collect();
         for v in views {
             self.render(cx, v)?;
         }
         Ok(())
     }
 
+    /// 全部提供方的会话，最近动过的先。
     fn sorted(&self) -> Vec<&Value> {
-        let mut v: Vec<&Value> = self.sums.values().collect();
+        let mut v: Vec<&Value> = self.fleet.sessions().map(|(_, _, sm)| sm).collect();
         order(&mut v);
         v
     }
 
     /// 这个对话在等的是不是选择题（会话列表写「等你回答」）。
-    fn asks_choice(&self, conv: &str) -> bool {
+    fn asks_choice(&self, id: &Id) -> bool {
         self.convs
-            .get(conv)
+            .get(id)
             .is_some_and(|c| c.items.values().any(|it| s(it, "kind") == "choice" && s(it, "state") == "waiting"))
     }
 
-    /// 会话列表这一屏：按分组排好，从第 `lo` 个起放，放到 2000 行（嵌套的也算）或 800 KiB 为止。
+    /// 会话列表这一屏：按 5 态分组排好，从第 `lo` 个起放，放到 `SESS_ROWS` 行或 800 KiB 为止。
     /// 返回（行，放了几个，一共几个）。
     fn sess_window(&self, lo: usize, now: u64) -> (Vec<Value>, usize, usize) {
-        let sorted = self.sorted();
-        let mut order: Vec<(usize, &Value)> = vec![];
-        for g in 0..3 {
-            order.extend(sorted.iter().filter(|sm| group_of(s(sm, "state")) == g).map(|sm| (g, *sm)));
-        }
-        let counts: Vec<usize> = (0..3).map(|g| order.iter().filter(|o| o.0 == g).count()).collect();
+        let mut all: Vec<(State5, &str, &Value)> = self.fleet.sessions().map(|(prov, p, sm)| (Fleet::state5(p, sm), prov, sm)).collect();
+        let at = |st: State5| GROUPS.iter().position(|g| *g == st).unwrap_or(GROUPS.len());
+        all.sort_by_key(|(st, prov, sm)| (at(*st), std::cmp::Reverse((n(sm, "updated_ms"), s(sm, "conv"), *prov))));
+        let count = |st: State5| all.iter().filter(|x| x.0 == st).count();
         // 摘要变少了、这一屏的起点已经出了头：从头放
-        let lo = if lo >= order.len() { 0 } else { lo };
+        let lo = if lo >= all.len() { 0 } else { lo };
         let (mut sess, mut rows, mut size, mut last) = (vec![], 0, 2, None);
         let mut end = lo;
-        for &(g, sm) in &order[lo..] {
+        for &(st, prov, sm) in &all[lo..] {
             let mut add = vec![];
-            if last != Some(g) {
-                add.push(group_row(g, counts[g]));
+            if last != Some(st) {
+                add.push(group_row(st, count(st)));
             }
-            add.push(sess_row(sm, now, self.asks_choice(s(sm, "conv"))));
-            let (r, b) = (count_rows(&add), add.iter().map(|x| bytes(x) + 1).sum::<usize>());
-            if rows + r > LIST_ROWS || size + b > MAX_BYTES {
+            let id = Id::new(prov, s(sm, "conv"));
+            let label = self.fleet.label(prov, sm["backend"].as_str());
+            add.push(sess_row(&self.fleet.key(&id), sm, st, &label, now, self.asks_choice(&id)));
+            let (r, b) = (add.len(), add.iter().map(|x| bytes(x) + 1).sum::<usize>());
+            if rows + r > SESS_ROWS || size + b > MAX_BYTES {
                 break;
             }
             rows += r;
             size += b;
             sess.extend(add);
-            last = Some(g);
+            last = Some(st);
             end += 1;
         }
-        (sess, end - lo, order.len())
+        (sess, end - lo, all.len())
+    }
+
+    /// 对话顶上那一排能点开的小条：新对话的代理、工作区，空闲多久停。只有一个选择、提供方不支持的不放。
+    fn bar(&self, v: &View) -> Vec<ui::Chip> {
+        let mut out = vec![];
+        let mut add = |kind: i64, text: String| {
+            let label = match kind {
+                CARD_AGENT => "对话:选代理",
+                CARD_IDLE => "对话:空闲时间",
+                _ => "对话:选工作区",
+            };
+            let open = v.card == kind;
+            out.push(ui::Chip { kind, label, text, open });
+        };
+        let idle = |secs: Option<u64>| secs.map_or("空闲多久停".to_string(), |x| format!("空闲 {}后停", span(x * 1000)));
+        match &v.mode {
+            Mode::Conv(None) => {
+                let agent = self.agent_of(v);
+                if let Some(a) = agent.as_ref().filter(|_| self.fleet.agents().len() > 1) {
+                    add(CARD_AGENT, self.fleet.label(&a.prov, a.backend.as_deref()));
+                }
+                if let Some(w) = v.place.as_ref().and_then(Place::current) {
+                    add(CARD_PLACE, format!("工作区 {}", wt_name(w)));
+                }
+                if let Some(a) = agent.filter(|a| self.fleet.caps(&a.prov).idle_stop_cfg) {
+                    add(CARD_IDLE, idle(v.idle.or(self.idle_defaults.get(&a.prov).copied().flatten())));
+                }
+            }
+            Mode::Conv(Some(id)) if self.fleet.caps(&id.prov).idle_stop_cfg => {
+                if let Some(c) = self.convs.get(id).filter(|c| !c.idle_no) {
+                    add(CARD_IDLE, idle(c.idle));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// 展开的那张选择卡片里的东西。
+    fn picks(&self, v: &View) -> Vec<ui::Pick> {
+        let row = |value: String, name: String, desc: String, cur: bool| ui::Pick { value, name, desc, cur };
+        match v.card {
+            CARD_AGENT => {
+                let cur = self.agent_of(v);
+                let one = |a: Agent| {
+                    row(
+                        a.key(),
+                        self.fleet.label(&a.prov, a.backend.as_deref()),
+                        String::new(),
+                        cur.as_ref() == Some(&a),
+                    )
+                };
+                self.fleet.agents().into_iter().map(one).collect()
+            }
+            CARD_IDLE => {
+                let cur = match v.conv() {
+                    Some(id) => self.convs.get(id).and_then(|c| c.idle),
+                    None => v.idle.or_else(|| self.idle_defaults.get(&self.agent_of(v)?.prov).copied().flatten()),
+                };
+                let one = |x: u64| row(x.to_string(), format!("{} 分钟", x / 60), String::new(), cur == Some(x));
+                IDLE_STOP_PRESETS.into_iter().map(one).collect()
+            }
+            CARD_PLACE => {
+                let Some(p) = &v.place else { return vec![] };
+                let one = |w: &Value| row(s(w, "path").into(), wt_name(w), s(w, "path").into(), s(w, "wt_id") == p.wt_id);
+                p.list.iter().take(PLACES).map(one).collect()
+            }
+            _ => vec![],
+        }
     }
 
     fn render(&mut self, cx: &Ctx<Chat>, view: u64) -> Result<(), Error> {
         let now = now_ms();
-        let banner = banner(self.peer.as_deref()).to_string();
-        let sorted = self.sorted();
-        let (sess, shown, total, sess_lo) = match self.views.get(&view) {
-            Some(v) if v.mode == Mode::List => {
-                let (rows, shown, total) = self.sess_window(v.sess_lo, now);
-                (rows, shown, total, v.sess_lo)
-            }
-            _ => (vec![], 0, 0, 0),
+        let Some(v) = self.views.get(&view) else { return Ok(()) };
+        // 对话里说这个对话的提供方；新对话说选的那一个；会话列表里说全部
+        let prov = match &v.mode {
+            Mode::Conv(Some(id)) => Some(id.prov.clone()),
+            Mode::Conv(None) => self.agent_of(v).map(|a| a.prov),
+            _ => None,
         };
-        let folders = recent_folders(&sorted);
-        let count = format!("{} 个", self.sums.len());
-        let today = format!("今天花了 {}", usd(self.info["today_usd"].as_f64().unwrap_or(0.0)));
-        let can = up(self);
-        let models_info = self.info["models"].as_array().cloned().unwrap_or_default();
-        let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
-        let mode = match v.mode {
-            Mode::List => 0,
-            Mode::Folder => 1,
-            Mode::Conv(_) => 2,
+        let banner = self.fleet.banner(prov.as_deref());
+        let can = prov.as_deref().is_some_and(|p| self.fleet.up(p));
+        let caps = prov.as_deref().map(|p| self.fleet.caps(p)).unwrap_or_default();
+        let (chips, picks) = (self.bar(v), self.picks(v));
+        let mut p = ui::Conv {
+            chips,
+            picks,
+            bars: json!([]),
+            bottom_seq: v.bottom_seq,
+            unsent: v.unsent.len(),
+            offer: v.offers.last().filter(|_| v.offering).cloned(),
+            ..ui::Conv::default()
         };
-        Self::put(cx, v, view, "banner", json!(banner))?;
-        Self::put(cx, v, view, "mode", json!(mode))?;
         match v.mode.clone() {
             Mode::List => {
+                let (rows, shown, total) = self.sess_window(v.sess_lo, now);
+                let list = ui::List {
+                    count: format!("{} 个", self.fleet.count()),
+                    today: format!("今天花了 {}", usd(self.fleet.today_usd())),
+                    top: v.sess_lo > 0,
+                    // 往下还有：这一屏没放完手里的，或者提供方那边还有下一页
+                    more: v.sess_lo + shown < total || self.fleet.more(),
+                    seq: v.sess_seq,
+                    rows,
+                };
+                let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
                 v.sess_n = shown;
-                Self::put(cx, v, view, "count", json!(count))?;
-                Self::put(cx, v, view, "today", json!(today))?;
-                // 往下还有：这一屏没放完手里的，或者 Claude 插件那边还有下一页
-                Self::put(cx, v, view, "more", json!(sess_lo + shown < total || self.sess_more))?;
-                Self::put(cx, v, view, "sess-top", json!(sess_lo > 0))?;
-                if v.sent_sess != sess {
-                    cx.list_reset(view, "sessions", &sess)?;
-                    v.sent_sess = sess;
-                }
-                Ok(())
+                Self::put_page(cx, v, view, list.page(&banner))
             }
-            Mode::Folder => Self::put(cx, v, view, "folders", json!(folders)),
+            Mode::Folder => {
+                let page = ui::folders(&banner, &recent_folders(&self.sorted()));
+                let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+                Self::put_page(cx, v, view, page)
+            }
             Mode::Conv(None) => {
-                Self::put(cx, v, view, "title", json!("新对话"))?;
-                Self::put(cx, v, view, "meta", json!(format!("Claude · {}", v.cwd)))?;
-                Self::put(cx, v, view, "model", json!("默认"))?;
-                Self::put(cx, v, view, "bars", json!([]))?;
-                Self::put(cx, v, view, "queued", json!([]))?;
-                Self::put(cx, v, view, "running", json!(v.starting))?;
-                Self::put(cx, v, view, "models-open", json!(false))?;
-                Self::put(cx, v, view, "older", json!(false))?;
-                Self::put(cx, v, view, "newer", json!(false))?;
-                Self::put(cx, v, view, "can-send", json!(can && !v.starting))?;
-                let empty = BTreeMap::new();
+                let label = self.agent_of(v).map_or_else(String::new, |a| self.fleet.label(&a.prov, a.backend.as_deref()));
+                let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+                p.title = "新对话".into();
+                p.meta = format!("{label} · {}", v.cwd);
+                p.model = caps.set_model.then(|| "默认".into());
+                p.running = v.starting;
+                p.can_send = can && !v.starting;
+                Self::put_page(cx, v, view, p.page(&banner))?;
                 let sc = Screen {
-                    items: &empty,
+                    conv: "",
+                    items: &BTreeMap::new(),
                     lo: 0,
                     hi: None,
                     open_tools: &v.open_tools,
                     choices: &BTreeMap::new(),
                     pending: &v.pend_new,
                     now,
+                    usd: caps.budget_usd,
                 };
                 let lines = sc.lines();
                 put_lines(cx, v, view, lines)
             }
-            Mode::Conv(Some(conv)) => {
-                let sm = self.sums.get(&conv).cloned().unwrap_or(Value::Null);
-                let title = if s(&sm, "title").is_empty() {
-                    "新对话".to_string()
-                } else {
-                    s(&sm, "title").to_string()
-                };
-                let model = s(&sm, "model").to_string();
-                Self::put(cx, v, view, "title", json!(title))?;
-                Self::put(
-                    cx,
-                    v,
-                    view,
-                    "meta",
-                    json!(format!(
-                        "Claude · 第 {} 轮 · 已花 {}",
-                        n(&sm, "turns"),
-                        usd(sm["total_usd"].as_f64().unwrap_or(0.0))
-                    )),
-                )?;
-                Self::put(cx, v, view, "model", json!(if model.is_empty() { "默认".to_string() } else { model.clone() }))?;
-                Self::put(cx, v, view, "bars", sm["bars"].clone().as_array().map_or(json!([]), |b| json!(b)))?;
-                let queued: Vec<Value> = sm["queued"]
-                    .as_array()
+            Mode::Conv(Some(id)) => {
+                let sm = self.fleet.sum(&id).cloned().unwrap_or(Value::Null);
+                let st = self.fleet.get(&id.prov).map_or(State5::Stopped, |p| Fleet::state5(p, &sm));
+                let or = |x: &str, none: &str| if x.is_empty() { none.to_string() } else { x.to_string() };
+                let model = s(&sm, "model");
+                p.title = or(s(&sm, "title"), "新对话");
+                p.can_rename = true;
+                p.model = caps.set_model.then(|| or(model, "默认"));
+                p.bars = json!(sm["bars"].as_array().cloned().unwrap_or_default());
+                p.running = st == State5::Working;
+                p.can_send = can;
+                p.meta = self.meta(&id, &sm, st, now);
+                let info = self.fleet.get(&id.prov).map(|p| &p.info["models"]).and_then(Value::as_array);
+                p.models = info
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                     .iter()
-                    .map(|q| json!({"qid": q["qid"].to_string().trim_matches('"'), "preview": s(q, "preview")}))
-                    .collect();
-                Self::put(cx, v, view, "queued", json!(queued))?;
-                Self::put(cx, v, view, "running", json!(matches!(s(&sm, "state"), "running" | "starting")))?;
-                let models: Vec<Value> = models_info
-                    .iter()
-                    .map(|x| {
-                        let name = if s(x, "name").is_empty() { s(x, "value") } else { s(x, "name") };
-                        json!({"value": s(x, "value"), "name": name, "desc": s(x, "description"), "cur": s(x, "value") == model})
+                    .map(|x| ui::Pick {
+                        value: s(x, "value").into(),
+                        name: or(s(x, "name"), s(x, "value")),
+                        desc: s(x, "description").into(),
+                        cur: s(x, "value") == model,
                     })
                     .collect();
-                Self::put(cx, v, view, "models", json!(models))?;
-                Self::put(cx, v, view, "models-open", json!(v.models_open))?;
-                Self::put(cx, v, view, "can-send", json!(can))?;
+                let queued = sm["queued"].as_array().map(Vec::as_slice).unwrap_or_default();
+                p.queued = queued.iter().map(|q| (q["qid"].clone(), s(q, "preview").into())).collect();
+                let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+                p.models_open = v.models_open;
                 let empty = Conv::default();
-                let c = self.convs.get(&conv).unwrap_or(&empty);
+                let c = self.convs.get(&id).unwrap_or(&empty);
                 // 跟着最新、还没定从哪起：从手里最新那一段的头起（往前翻拿到的、隔开的不放进来）
                 if v.hi.is_none() && v.lo == 0 {
                     v.lo = c.tail_start();
                 }
-                let mut lines;
-                // 先把块太多的行压成一个正文块，还超再少放几条（q4 第 6 条）
-                let mut squeezed = false;
-                loop {
-                    let sc = Screen {
-                        items: &c.items,
-                        lo: v.lo,
-                        hi: v.hi,
-                        open_tools: &v.open_tools,
-                        choices: &c.choices,
-                        pending: &c.pending,
-                        now,
-                    };
-                    lines = sc.lines();
-                    if squeezed {
-                        lines.iter_mut().for_each(|l| {
-                            squeeze(l);
-                        });
-                    }
-                    if !too_big(&lines) {
-                        break;
-                    }
-                    if !squeezed {
-                        squeezed = true;
-                        continue;
-                    }
-                    let keys: Vec<u64> = c.items.range(v.lo..=v.hi.unwrap_or(u64::MAX)).map(|(k, _)| *k).collect();
-                    if keys.len() < 3 {
-                        // 不许超着发出去（小库会拒发，这一屏就什么都没有）：只放一条；一条也放不下就不放
-                        match (keys.len(), v.hi) {
-                            (2, None) => v.lo = keys[1],
-                            (2, Some(_)) => v.hi = Some(keys[0]),
-                            _ => {
-                                lines.clear();
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    match v.hi {
-                        // 跟着最新：丢掉最前面三分之一
-                        None => v.lo = keys[keys.len() / 3],
-                        // 往前翻：丢掉最后面的，保住正在看的地方
-                        Some(_) => v.hi = Some(keys[keys.len() * 2 / 3 - 1]),
-                    }
-                }
-                let older = v.lo > c.floor.max(1);
-                let newer = v.hi.is_some_and(|h| c.top() > h);
-                Self::put(cx, v, view, "older", json!(older))?;
-                Self::put(cx, v, view, "newer", json!(newer))?;
-                Self::put(cx, v, view, "bottom-seq", json!(v.bottom_seq))?;
+                let lines = fit_lines(v, &self.fleet.key(&id), c, now, caps.budget_usd);
+                p.older = v.lo > c.floor.max(1);
+                p.newer = v.hi.is_some_and(|h| c.top() > h);
+                Self::put_page(cx, v, view, p.page(&banner))?;
                 put_lines(cx, v, view, lines)
             }
         }
+    }
+
+    /// 标题下面那一行：代理、分支、第几轮、花了多少、停没停。
+    fn meta(&self, id: &Id, sm: &Value, st: State5, now: u64) -> String {
+        let ext = SummaryExt::from_summary(sm);
+        let mut meta = vec![self.fleet.label(&id.prov, ext.backend.as_deref())];
+        meta.extend(ext.branch.filter(|b| !b.is_empty()));
+        meta.push(format!("第 {} 轮", n(sm, "turns")));
+        if self.fleet.caps(&id.prov).budget_usd {
+            meta.push(format!("已花 {}", usd(sm["total_usd"].as_f64().unwrap_or(0.0))));
+        }
+        match st {
+            State5::WaitingAgent => meta.push(state_word(st).into()),
+            // 摘要还没到的（刚新建）不说停了
+            State5::Stopped if !sm.is_null() => meta.push(state_word(st).into()),
+            State5::Idle => meta.extend(idle_left(sm, now).map(|left| format!("{left}后停"))),
+            _ => {}
+        }
+        meta.join(" · ")
     }
 
     // ---------------- 界面上的动作 ----------------
@@ -1040,23 +1086,126 @@ impl Chat {
     }
 
     /// 会话列表里点了一行：这个插件已经有别的视图在显示对话，就在最近用过的那一个里打开；没有就这个视图换成这个对话。
-    fn open(&mut self, cx: &Ctx<Chat>, view: u64, conv: &str) -> Result<(), Error> {
-        let other = self
-            .views
-            .iter()
-            .filter(|(k, v)| **k != view && matches!(v.mode, Mode::Conv(_)))
-            .max_by_key(|(_, v)| v.used)
-            .map(|(k, _)| *k);
-        let target = other.unwrap_or(view);
-        self.touch(target);
-        if let Some(v) = self.views.get_mut(&target)
-            && v.conv() != Some(conv)
+    fn open(&mut self, cx: &Ctx<Chat>, view: u64, key: &str) -> Result<(), Error> {
+        let Some(id) = self.fleet.resolve(key) else {
+            // 列表画出去以后又来了同号的会话：新的行已经分得开了，让人看着再点一次
+            cx.notify(Level::Warn, "这个会话刚变过，请在列表里再点一次")?;
+            return self.render(cx, view);
+        };
+        let other = self.recent(|k, v| k != view && matches!(v.mode, Mode::Conv(_)));
+        self.show_conv(cx, other.unwrap_or(view), &id)
+    }
+
+    /// 最近用过的、满足 `f` 的视图。
+    fn recent(&self, f: impl Fn(u64, &View) -> bool) -> Option<u64> {
+        self.views.iter().filter(|(k, v)| f(**k, v)).max_by_key(|(_, v)| v.used).map(|(k, _)| *k)
+    }
+
+    fn show_conv(&mut self, cx: &Ctx<Chat>, view: u64, id: &Id) -> Result<(), Error> {
+        self.touch(view);
+        if let Some(v) = self.views.get_mut(&view)
+            && v.conv() != Some(id)
         {
-            v.show(Mode::Conv(Some(conv.to_string())));
+            v.show(Mode::Conv(Some(id.clone())));
         }
-        self.conv_start(cx, conv)?;
+        self.conv_start(cx, id)?;
         self.gc(cx)?;
         self.render_all(cx)
+    }
+
+    /// 收件箱（`finyard_chat::jump`）：别的插件请这边打开一个会话、开新对话。
+    /// 一个视图都没开时不拿，留着：对方看它还在，会告诉人先开一个对话分区；开了视图马上照做。
+    fn inbox(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        let to = self.recent(|_, v| matches!(v.mode, Mode::Conv(_))).or_else(|| self.recent(|_, _| true));
+        let (Some(dir), Some(view)) = (&self.inbox, to) else { return Ok(()) };
+        match jump::take(dir) {
+            Some(Jump::Open(id)) => self.show_conv(cx, view, &id),
+            Some(Jump::New { cwd }) => {
+                self.touch(view);
+                self.new_in(cx, view, cwd)?;
+                self.gc(cx)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// 这个视图换成在 `cwd` 里开的新对话。文件夹在 git 里的，问核心它是哪个工作区、同一个仓库还有哪些。
+    fn new_in(&mut self, cx: &Ctx<Chat>, view: u64, cwd: String) -> Result<(), Error> {
+        let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+        v.pend_new.clear();
+        v.show(Mode::Conv(None));
+        v.place = None;
+        v.placing = false;
+        v.held = false;
+        v.place_op += 1;
+        let root = git_root(Path::new(&cwd));
+        v.cwd = cwd;
+        if let Some(root) = root {
+            v.placing = true;
+            let op = v.place_op;
+            let args = json!({"repo_root": root.to_string_lossy()});
+            cx.call_then_timeout(WORKTREE, "list", args, PLACE_WAIT, move |m: &mut Chat, cx, r| {
+                let Some(v) = m.views.get_mut(&view).filter(|v| v.place_op == op) else {
+                    return Ok(());
+                };
+                v.placing = false;
+                match r {
+                    Ok(l) => v.place = Place::of(Path::new(&v.cwd), &l),
+                    Err(e) => eprintln!("问不到 {} 在哪个工作区，不绑：{}", v.cwd, why(&e)),
+                }
+                if std::mem::take(&mut v.held) {
+                    m.launch(cx, view)?;
+                }
+                m.render(cx, view)
+            })?;
+        }
+        self.ask_idles(cx)?;
+        self.render(cx, view)
+    }
+
+    /// 新对话的第一句发出去（`start`）。v1.1 加的几项只发给报了 `capabilities` 的提供方。
+    fn launch(&mut self, cx: &Ctx<Chat>, view: u64) -> Result<(), Error> {
+        let Some(v) = self.views.get(&view) else { return Ok(()) };
+        let Some(text) = v.pend_new.first().map(|p| p.0.clone()) else { return Ok(()) };
+        // 能发的时候（`can-send`）一定有能用的代理；等工作区的这一会儿里停了的，核心会回错
+        let Some(a) = self.agent_of(v) else { return Ok(()) };
+        let mut args = json!({"cwd": v.cwd, "text": text});
+        if self.fleet.get(&a.prov).is_some_and(|p| p.v1_1) {
+            let ext = StartExt {
+                worktree: v.place.as_ref().map(|p| p.wt_id.clone()),
+                backend: a.backend.clone(),
+                idle_stop_secs: v.idle.filter(|_| self.fleet.caps(&a.prov).idle_stop_cfg),
+                ephemeral: false,
+                coord_env: None,
+            };
+            if let (Some(to), Ok(Value::Object(ext))) = (args.as_object_mut(), serde_json::to_value(ext)) {
+                to.extend(ext);
+            }
+        }
+        let (ep, op) = (self.fleet.epoch(&a.prov), v.op);
+        cx.call_to_then(&a.prov.clone(), CAP, "start", args, move |m: &mut Chat, cx, r| {
+            let same = m.fleet.epoch(&a.prov) == ep;
+            let Some(v) = m.views.get_mut(&view) else { return Ok(()) };
+            v.starting = false;
+            let pend = std::mem::take(&mut v.pend_new);
+            // 这一屏还在等这次新建才切过去；人已经走开了（回到列表、开了别的）就不动，新对话在会话列表里
+            let waiting = v.op == op && v.mode == Mode::Conv(None);
+            match r {
+                Ok(ok) if same && waiting => {
+                    let id = Id::new(&a.prov, s(&ok, "conv"));
+                    v.show(Mode::Conv(Some(id.clone())));
+                    // 回包里 `qid` 是空的：第一句是提供方自己处理掉的命令（Q8），不会有你的话的条目，不挂着（q4 第 7 条）
+                    if !ok.get("qid").is_some_and(Value::is_null) {
+                        m.convs.entry(id.clone()).or_default().pending = pend;
+                    }
+                    m.conv_start(cx, &id)?;
+                }
+                Ok(_) => {}
+                Err(e) => give_back(cx, v, &text, &e)?,
+            }
+            m.render(cx, view)
+        })?;
+        Ok(())
     }
 
     fn send(&mut self, cx: &Ctx<Chat>, view: u64, text: String) -> Result<(), Error> {
@@ -1065,38 +1214,18 @@ impl Chat {
         match v.mode.clone() {
             Mode::Conv(None) if !v.starting => {
                 v.starting = true;
-                v.pend_new.push((text.clone(), at));
-                let cwd = v.cwd.clone();
-                let (ep, op) = (self.epoch, v.op);
+                v.card = 0;
+                v.pend_new.push((text, at));
+                v.held = v.placing;
+                let held = v.held;
                 self.render(cx, view)?;
-                cx.call_to_then(TO, CAP, "start", json!({"cwd": cwd, "text": text.clone()}), move |m, cx, r| {
-                    let Some(v) = m.views.get_mut(&view) else { return Ok(()) };
-                    v.starting = false;
-                    let pend = std::mem::take(&mut v.pend_new);
-                    // 这一屏还在等这次新建才切过去；人已经走开了（回到列表、开了别的）就不动，新对话在会话列表里
-                    let waiting = v.op == op && v.mode == Mode::Conv(None);
-                    match r {
-                        Ok(ok) if m.epoch == ep && waiting => {
-                            let conv = s(&ok, "conv").to_string();
-                            v.show(Mode::Conv(Some(conv.clone())));
-                            // 回包里 `qid` 是空的：第一句是 Claude 插件自己处理掉的命令（Q8），不会有你的话的条目，不挂着（q4 第 7 条）
-                            if !ok.get("qid").is_some_and(Value::is_null) {
-                                m.convs.entry(conv.clone()).or_default().pending = pend;
-                            }
-                            m.conv_start(cx, &conv)?;
-                        }
-                        Ok(_) => {}
-                        Err(e) => give_back(cx, v, view, &text, &e)?,
-                    }
-                    m.render(cx, view)
-                })?;
-                Ok(())
+                if held { Ok(()) } else { self.launch(cx, view) }
             }
-            Mode::Conv(Some(conv)) => {
-                self.convs.entry(conv.clone()).or_default().pending.push((text.clone(), at));
-                self.render_conv(cx, &conv)?;
-                let id = conv.clone();
-                cx.call_to_then(TO, CAP, "send", json!({"conv": conv, "text": text.clone()}), move |m, cx, r| {
+            Mode::Conv(Some(id)) => {
+                self.convs.entry(id.clone()).or_default().pending.push((text.clone(), at));
+                self.render_conv(cx, &id)?;
+                let args = json!({"conv": id.conv, "text": text.clone()});
+                cx.call_to_then(&id.prov.clone(), CAP, "send", args, move |m: &mut Chat, cx, r| {
                     let Some(c) = m.convs.get_mut(&id) else { return Ok(()) };
                     let drop_pending = |c: &mut Conv| {
                         if let Some(i) = c.pending.iter().position(|p| p.0 == text && p.1 == at) {
@@ -1104,13 +1233,13 @@ impl Chat {
                         }
                     };
                     match r {
-                        // 排着的显示在输入框上方，不当成你的话；`qid` 是空的是 Claude 插件自己处理掉的命令（Q8），不会有你的话的条目
+                        // 排着的显示在输入框上方，不当成你的话；`qid` 是空的是提供方自己处理掉的命令（Q8），不会有你的话的条目
                         Ok(ok) if ok["queued"] == true || ok["qid"].is_null() => drop_pending(c),
                         Ok(_) => {}
                         Err(e) => {
                             drop_pending(c);
                             if let Some(v) = m.views.get_mut(&view) {
-                                give_back(cx, v, view, &text, &e)?;
+                                give_back(cx, v, &text, &e)?;
                             }
                         }
                     }
@@ -1118,60 +1247,96 @@ impl Chat {
                 })?;
                 Ok(())
             }
-            _ => Ok(()),
+            // 上一句还在路上、已经不在对话里了：主程序把字拿出来了，不能丢
+            _ => {
+                keep(cx, v, text.clone())?;
+                v.offer(text);
+                self.render(cx, view)
+            }
         }
+    }
+
+    /// 选择卡片里点了一项。
+    fn picked(&mut self, cx: &Ctx<Chat>, view: u64, value: &str) -> Result<(), Error> {
+        let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+        let card = std::mem::take(&mut v.card);
+        // 第一句已经发出去了：这时换代理、换工作区都晚了
+        if v.mode == Mode::Conv(None) && !v.starting {
+            match card {
+                CARD_AGENT => v.agent = Some(Agent::from_key(value)),
+                CARD_IDLE => v.idle = value.parse().ok(),
+                CARD_PLACE => {
+                    if let Some(p) = &mut v.place
+                        && let Some(w) = p.list.iter().find(|w| s(w, "path") == value)
+                    {
+                        p.wt_id = s(w, "wt_id").into();
+                        v.cwd = value.into();
+                    }
+                }
+                _ => {}
+            }
+        } else if let (Some(id), CARD_IDLE, Ok(secs)) = (v.conv().cloned(), card, value.parse()) {
+            self.set_idle(cx, &id, Some(secs))?;
+        }
+        self.ask_idles(cx)?;
+        self.render(cx, view)
     }
 
     /// 调一个对话上的方法，不等；没成弹一条通知。
     fn act(&mut self, cx: &Ctx<Chat>, view: u64, method: &'static str, mut args: Value) -> Result<(), Error> {
-        let Some(conv) = self.views.get(&view).and_then(|v| v.conv()).map(String::from) else {
+        let Some(id) = self.views.get(&view).and_then(|v| v.conv()).cloned() else {
             return Ok(());
         };
-        args["conv"] = json!(conv);
-        cx.call_to_then(TO, CAP, method, args, move |m, cx, r| {
-            if let Err(e) = r
-                && code(&e) != "gone"
-            {
-                cx.notify(Level::Error, &format!("{method} 没成：{}", why(&e)))?;
+        args["conv"] = json!(id.conv);
+        cx.call_to_then(&id.prov, CAP, method, args, move |m: &mut Chat, cx, r| {
+            match r {
+                Err(e) if code(&e) == "stale" => cx.notify(Level::Warn, "这张卡已经过期了（代理重起过，或者那一轮过了），回答没有交给它")?,
+                Err(e) if code(&e) != "gone" => cx.notify(Level::Error, &format!("{method} 没成：{}", why(&e)))?,
+                _ => {}
             }
             m.render_all(cx)
         })?;
         Ok(())
     }
 
-    fn item(&self, view: u64, k: i64) -> Option<(String, Value)> {
-        let conv = self.views.get(&view)?.conv()?.to_string();
-        let it = self.convs.get(&conv)?.items.get(&(k.max(0) as u64))?.clone();
-        Some((conv, it))
+    fn item(&self, view: u64, k: i64) -> Option<(Id, Value)> {
+        let id = self.views.get(&view)?.conv()?.clone();
+        let it = self.convs.get(&id)?.items.get(&(k.max(0) as u64))?.clone();
+        Some((id, it))
     }
 
     /// 选择题：每道题都答了就交（Q2 的格式，选项按序号）。
     fn answer_choice(&mut self, cx: &Ctx<Chat>, view: u64, k: u64) -> Result<(), Error> {
-        let Some((conv, it)) = self.item(view, k as i64) else { return Ok(()) };
-        let Some(sel) = self.convs.get(&conv).and_then(|c| c.choices.get(&k)) else {
+        let Some((id, it)) = self.item(view, k as i64) else { return Ok(()) };
+        let Some(sel) = self.convs.get(&id).and_then(|c| c.choices.get(&k)) else {
             return Ok(());
         };
         let Some(answers) = sel.answers() else { return Ok(()) };
-        self.act(cx, view, "answer", json!({"req": it["req"], "answers": answers}))
+        self.act(cx, view, "answer", answer_args(&it, "answers", json!(answers)))
     }
 
-    /// 复制整条的一步：拿到全文了就放进属性；缺了就向 Claude 插件往前拿一页接着找；太大了说一声（不悄悄只复制一半）。
+    /// 复制整条的一步：拿到全文了就凭点那一下的凭条写剪贴板；缺了就向提供方往前拿一页接着找；太大了说一声（不悄悄只复制一半）。
     /// `op` 是点「复制整条」那一下的号：这个视图后来又点过复制的，这一次作废，不盖掉后一次复制的字（q4 第 10 条）。
     #[allow(clippy::too_many_arguments)]
-    fn copy_step(&mut self, cx: &Ctx<Chat>, view: u64, conv: String, g: u64, op: u64, mut tc: TurnCopy, r: Fed) -> Result<(), Error> {
+    fn copy_step(&mut self, cx: &Ctx<Chat>, view: u64, id: Id, g: u64, op: u64, mut tc: TurnCopy, r: Fed) -> Result<(), Error> {
         let latest = move |m: &Chat| m.views.get(&view).is_some_and(|v| v.copy_op == op);
         if !latest(self) {
             return Ok(());
         }
         match r {
             Fed::Done(text) => {
-                let Some(v) = self.views.get_mut(&view).filter(|v| v.conv() == Some(conv.as_str())) else {
+                let Some(v) = self.views.get_mut(&view).filter(|v| v.conv() == Some(&id)) else {
                     return Ok(());
                 };
-                // 全文只在点了以后放进一个属性，不塞进每一行
-                v.copy_seq += 1;
-                cx.set(view, "copy-text", text)?;
-                cx.set(view, "copy-seq", v.copy_seq)
+                let Some((token, at, k)) = v.copy_by else { return Ok(()) };
+                if at.elapsed() < CLIP_FOR {
+                    return match cx.clip(view, token, &text) {
+                        Ok(()) => Ok(()),
+                        Err(e) => cx.notify(Level::Warn, &format!("复制没成：{e}")),
+                    };
+                }
+                v.copy_late = Some((k, text));
+                cx.notify(Level::Warn, "这一轮很长，刚拿全，还没复制。再点一次「复制整条」就好")
             }
             Fed::TooBig(b) => cx.notify(
                 Level::Warn,
@@ -1182,12 +1347,14 @@ impl Chat {
                 ),
             ),
             Fed::Need(w) => {
-                if !up(self) {
-                    return cx.notify(Level::Warn, "复制没成：Claude Code 插件不在，拿不到这一轮前面的字");
+                if !self.fleet.up(&id.prov) {
+                    let who = self.fleet.label(&id.prov, None);
+                    return cx.notify(Level::Warn, &format!("复制没成：{who} 插件不在，拿不到这一轮前面的字"));
                 }
-                let ep = self.epoch;
-                cx.call_to_then(TO, CAP, "history", json!({"conv": conv, "before": w + 1, "max": PAGE}), move |m, cx, r| {
-                    if m.epoch != ep || !m.convs.get(&conv).is_some_and(|c| c.inst == g) || !latest(m) {
+                let ep = self.fleet.epoch(&id.prov);
+                let args = json!({"conv": id.conv, "before": w + 1, "max": PAGE});
+                cx.call_to_then(&id.prov.clone(), CAP, "history", args, move |m: &mut Chat, cx, r| {
+                    if m.fleet.epoch(&id.prov) != ep || !m.convs.get(&id).is_some_and(|c| c.inst == g) || !latest(m) {
                         return Ok(());
                     }
                     match r {
@@ -1203,7 +1370,7 @@ impl Chat {
                             if matches!(r, Fed::Need(x) if x == w) {
                                 return cx.notify(Level::Warn, "复制没成：拿不到这一轮前面的字");
                             }
-                            m.copy_step(cx, view, conv, g, op, tc, r)
+                            m.copy_step(cx, view, id, g, op, tc, r)
                         }
                         Err(e) => cx.notify(Level::Warn, &format!("复制没成：{}", why(&e))),
                     }
@@ -1214,21 +1381,27 @@ impl Chat {
     }
 
     fn choice_sel(&mut self, view: u64, k: u64) -> Option<(&mut ChoiceSel, Value)> {
-        let (conv, it) = self.item(view, k as i64)?;
+        let (id, it) = self.item(view, k as i64)?;
         let q = it["questions"].as_array().map_or(0, Vec::len);
-        let c = self.convs.get_mut(&conv)?;
+        let c = self.convs.get_mut(&id)?;
         Some((c.choices.entry(k).or_insert_with(|| ChoiceSel::new(q)), it))
     }
+}
+
+/// `answer` 的参数。卡片上带了代理子进程的代次、第几轮的，原样带回（v1.1）：提供方拿它认出过期的卡，不把回答交错。
+fn answer_args(it: &Value, what: &str, answer: Value) -> Value {
+    let mut a = json!({"req": it["req"], what: answer});
+    for k in ["agent_gen", "turn_seq"] {
+        if !it[k].is_null() {
+            a[k] = it[k].clone();
+        }
+    }
+    a
 }
 
 /// 一个条目在缓存里算多大：JSON 字节加上零头。
 fn cost(it: &Value) -> usize {
     bytes(it) + 512
-}
-
-/// 一组行按主程序的数法有多少行：每一行算一行，里面的数组（回答的块、工具、选项、动静条）每一项也算一行（C4、`proto::rows`）。
-fn count_rows(rows: &[Value]) -> u64 {
-    rows.iter().map(|r| 1 + finyard_plugin::proto::rows(r)).sum()
 }
 
 impl Conv {
@@ -1260,25 +1433,69 @@ impl Conv {
     }
 }
 
-/// 没发出去的话合起来最多多少（JSON 字节），放进一个属性（C4 一个属性 1000 KiB）
+/// 没发出去的话合起来最多多少（JSON 字节）
 const UNSENT_MAX: usize = 900 * 1024;
 
-/// 发不出去：字排进「没发出去的」（界面上输入框空着就直接放回去），弹一条通知。
-fn give_back(cx: &Ctx<Chat>, v: &mut View, view: u64, text: &str, e: &Error) -> Result<(), Error> {
-    v.unsent.push(text.to_string());
+/// 一句话排进「没发出去的」。
+fn keep(cx: &Ctx<Chat>, v: &mut View, text: String) -> Result<(), Error> {
+    v.unsent.push(text);
     while v.unsent.len() > 1 && bytes(&json!(v.unsent)) > UNSENT_MAX {
         v.unsent.remove(0);
         cx.notify(Level::Warn, "没发出去的话太多了，最早的那一句放不下，丢掉了")?;
     }
-    v.draft_seq += 1;
-    set_unsent(cx, v, view)?;
-    cx.set(view, "draft-seq", v.draft_seq)?;
+    Ok(())
+}
+
+/// 发不出去：字排进「没发出去的」，输入框空着就直接放回去，弹一条通知。画由调用方画。
+fn give_back(cx: &Ctx<Chat>, v: &mut View, text: &str, e: &Error) -> Result<(), Error> {
+    keep(cx, v, text.to_string())?;
+    v.offer(text.to_string());
     let w = match code(e) {
         "too_many" => "已经排了 5 条，等一会儿再发".to_string(),
         "too_long" => "这句话太长了".to_string(),
         _ => why(e),
     };
     cx.notify(Level::Warn, &format!("没发出去：{w}"))
+}
+
+/// 这一屏的行，放得下的那些。先把块太多的行压成一个正文块，还超再少放几条（q4 第 6 条），`lo`、`hi` 跟着改。
+fn fit_lines(v: &mut View, conv: &str, c: &Conv, now: u64, usd: bool) -> Vec<Value> {
+    let mut squeezed = false;
+    loop {
+        let sc = Screen {
+            conv,
+            items: &c.items,
+            lo: v.lo,
+            hi: v.hi,
+            open_tools: &v.open_tools,
+            choices: &c.choices,
+            pending: &c.pending,
+            now,
+            usd,
+        };
+        let mut lines = sc.lines();
+        if squeezed {
+            lines.iter_mut().for_each(squeeze);
+        }
+        if !too_big(&lines) {
+            return lines;
+        }
+        if !squeezed {
+            squeezed = true;
+            continue;
+        }
+        let keys: Vec<u64> = c.items.range(v.lo..=v.hi.unwrap_or(u64::MAX)).map(|(k, _)| *k).collect();
+        match (keys.len(), v.hi) {
+            // 不许超着发出去（主程序整条不收，这一屏就什么都没有）：只放一条；一条也放不下就不放
+            (0 | 1, _) => return vec![],
+            (2, None) => v.lo = keys[1],
+            (2, Some(_)) => v.hi = Some(keys[0]),
+            // 跟着最新：丢掉最前面三分之一
+            (len, None) => v.lo = keys[len / 3],
+            // 往前翻：丢掉最后面的，保住正在看的地方
+            (len, Some(_)) => v.hi = Some(keys[len * 2 / 3 - 1]),
+        }
+    }
 }
 
 /// 对话的行：和上次发的比，只改变了的行、往后加新的；前面少了、多了就换整张。
@@ -1300,7 +1517,7 @@ fn put_lines(cx: &Ctx<Chat>, v: &mut View, view: u64, lines: Vec<Value>) -> Resu
     }
     if same_start && changed.len() <= 8 && each_fits {
         for i in changed {
-            cx.list_row(view, "lines", i as u32, &lines[i])?;
+            cx.list_row(view, ui::LINES, i as u32, &lines[i])?;
         }
         let mut batch = vec![];
         let mut bsize = 0;
@@ -1309,7 +1526,7 @@ fn put_lines(cx: &Ctx<Chat>, v: &mut View, view: u64, lines: Vec<Value>) -> Resu
             let b = bytes(l);
             size += b;
             if !batch.is_empty() && bsize + b > APPEND_BYTES {
-                cx.list_append(view, "lines", &batch)?;
+                cx.list_append(view, ui::LINES, &batch)?;
                 batch.clear();
                 bsize = 0;
             }
@@ -1317,10 +1534,10 @@ fn put_lines(cx: &Ctx<Chat>, v: &mut View, view: u64, lines: Vec<Value>) -> Resu
             bsize += b;
         }
         if !batch.is_empty() {
-            cx.list_append(view, "lines", &batch)?;
+            cx.list_append(view, ui::LINES, &batch)?;
         }
     } else {
-        cx.list_reset(view, "lines", &lines)?;
+        cx.list_reset(view, ui::LINES, &lines)?;
         rows = count_rows(&lines);
         size = lines.iter().map(bytes).sum();
     }
@@ -1346,13 +1563,6 @@ fn trace(what: &str) {
     }
 }
 
-/// 设 `unsent`，再把版本号加一设过去。先设字后设号：界面拿到新号时字一定是新的
-fn set_unsent(cx: &Ctx<Chat>, v: &mut View, view: u64) -> Result<(), Error> {
-    v.unsent_seq += 1;
-    cx.set(view, "unsent", &v.unsent)?;
-    cx.set(view, "unsent-seq", v.unsent_seq)
-}
-
 fn arg_s(a: &[Value], i: usize) -> String {
     a.get(i).and_then(Value::as_str).unwrap_or("").to_string()
 }
@@ -1362,11 +1572,16 @@ fn arg_i(a: &[Value], i: usize) -> i64 {
 }
 
 fn main() {
-    App::new(Chat::default())
+    let chat = Chat {
+        inbox: std::env::var_os("FINYARD_DATA_DIR").filter(|d| !d.is_empty()).map(PathBuf::from),
+        ..Chat::default()
+    };
+    App::new(chat)
         .on_open(|m, cx, view, _, _| {
             m.used += 1;
             m.views.insert(view, View::new(m.used));
-            m.sessions_start(cx)?;
+            fleet::start_all(m, cx)?;
+            m.inbox(cx)?;
             m.render(cx, view)
         })
         .on_close(|m, cx, view| {
@@ -1386,29 +1601,25 @@ fn main() {
             m.render(cx, view)
         })
         .on("folder", |m, cx, view, a| {
-            if let Some(v) = m.views.get_mut(&view) {
-                v.cwd = arg_s(a, 0);
-                v.pend_new.clear();
-                v.show(Mode::Conv(None));
-            }
-            m.render(cx, view)
+            let cwd = arg_s(a, 0);
+            m.new_in(cx, view, cwd)
         })
         .on("other-folder", |m, cx, view, _| {
             let start = recent_folders(&m.sorted()).into_iter().next();
-            cx.pick_folder(view, "选一个文件夹，Claude 在里面干活", start.as_deref(), move |m, cx, r| {
-                match r {
-                    Ok(path) => {
-                        if let Some(v) = m.views.get_mut(&view) {
-                            v.cwd = path;
-                            v.pend_new.clear();
-                            v.show(Mode::Conv(None));
+            cx.pick_folder(
+                view,
+                "选一个文件夹，代理在里面干活",
+                start.as_deref(),
+                move |m: &mut Chat, cx, r| match r {
+                    Ok(path) => m.new_in(cx, view, path),
+                    Err(why) => {
+                        if why != "cancel" {
+                            eprintln!("选择框没弹：{why}");
                         }
+                        m.render(cx, view)
                     }
-                    Err(why) if why != "cancel" => eprintln!("选择框没弹：{why}"),
-                    Err(_) => {}
-                }
-                m.render(cx, view)
-            })?;
+                },
+            )?;
             Ok(())
         })
         .on("back", |m, cx, view, _| {
@@ -1421,14 +1632,12 @@ fn main() {
         })
         .on("send", |m, cx, view, a| {
             m.touch(view);
-            m.send(cx, view, arg_s(a, 0))
+            let text = arg_s(a, 0);
+            if text.is_empty() { Ok(()) } else { m.send(cx, view, text) }
         })
         .on("stop", |m, cx, view, _| m.act(cx, view, "interrupt", json!({})))
-        .on("unqueue", |m, cx, view, a| {
-            let q = arg_s(a, 0);
-            let qid = q.parse::<u64>().map_or(json!(q), |x| json!(x));
-            m.act(cx, view, "unqueue", json!({"qid": qid}))
-        })
+        // 号是提供方给的（数、字符串都有），原样带回去
+        .on("unqueue", |m, cx, view, a| m.act(cx, view, "unqueue", json!({"qid": a.first()})))
         .on("rename", |m, cx, view, a| {
             let t = arg_s(a, 0);
             if t.trim().is_empty() {
@@ -1439,6 +1648,7 @@ fn main() {
         .on("show-models", |m, cx, view, _| {
             if let Some(v) = m.views.get_mut(&view) {
                 v.models_open = !v.models_open;
+                v.card = 0;
             }
             m.render(cx, view)
         })
@@ -1449,6 +1659,15 @@ fn main() {
             m.act(cx, view, "set_model", json!({"model": arg_s(a, 0)}))?;
             m.render(cx, view)
         })
+        .on("pick-open", |m, cx, view, a| {
+            let k = arg_i(a, 0);
+            if let Some(v) = m.views.get_mut(&view) {
+                v.card = if v.card == k { 0 } else { k };
+                v.models_open = false;
+            }
+            m.render(cx, view)
+        })
+        .on("pick", |m, cx, view, a| m.picked(cx, view, &arg_s(a, 0)))
         .on("tools", |m, cx, view, a| {
             let k = arg_i(a, 0).max(0) as u64;
             if let Some(v) = m.views.get_mut(&view)
@@ -1462,7 +1681,7 @@ fn main() {
         .on("permit", |m, cx, view, a| {
             let Some((_, it)) = m.item(view, arg_i(a, 0)) else { return Ok(()) };
             let allow = a.get(1).and_then(Value::as_bool).unwrap_or(false);
-            m.act(cx, view, "answer", json!({"req": it["req"], "allow": allow}))
+            m.act(cx, view, "answer", answer_args(&it, "allow", json!(allow)))
         })
         .on("pick-opt", |m, cx, view, a| {
             let (k, q, i) = (arg_i(a, 0).max(0) as u64, arg_i(a, 1).max(0) as usize, arg_i(a, 2).max(0) as usize);
@@ -1509,18 +1728,24 @@ fn main() {
         .on("choice-done", |m, cx, view, a| m.answer_choice(cx, view, arg_i(a, 0).max(0) as u64))
         .on("copy", |m, cx, view, a| {
             let k = arg_i(a, 0).max(0) as u64;
-            let Some(conv) = m.views.get(&view).and_then(|v| v.conv()).map(String::from) else {
+            let Some(id) = m.views.get(&view).and_then(|v| v.conv()).cloned() else {
                 return Ok(());
             };
-            let Some(c) = m.convs.get(&conv) else { return Ok(()) };
+            let Some(c) = m.convs.get(&id) else { return Ok(()) };
             // 先在手里找这一轮的开头；缺了的 copy_step 往前拿
             let mut tc = TurnCopy::new(k);
             let r = tc.feed(&c.items, COPY_MAX);
             let g = c.inst;
             let v = m.views.get_mut(&view).expect("刚查过");
             v.copy_op += 1;
+            v.copy_by = Some((arg_i(a, 1).max(0) as u64, Instant::now(), k));
             let op = v.copy_op;
-            m.copy_step(cx, view, conv, g, op, tc, r)
+            // 上次拿全了没赶上的
+            let r = match v.copy_late.take().filter(|l| l.0 == k) {
+                Some((_, text)) => Fed::Done(text),
+                None => r,
+            };
+            m.copy_step(cx, view, id, g, op, tc, r)
         })
         .on("load-older", |m, cx, view, _| m.older(cx, view))
         .on("newest", |m, cx, view, _| {
@@ -1532,38 +1757,46 @@ fn main() {
             m.render(cx, view)
         })
         .on("load-more", |m, cx, view, _| {
-            // 这一屏后面还有手里的：这一屏往后挪（留三分之一接着看）；放到头了才向 Claude 插件拿下一页
+            // 这一屏后面还有手里的：换成后面一屏，刚看到的最后几个留在最前面；放到头了才向提供方拿下一页
             let now = now_ms();
             let Some(v) = m.views.get(&view) else { return Ok(()) };
             let (lo, shown) = (v.sess_lo, v.sess_n);
             let (_, _, total) = m.sess_window(lo, now);
             if lo + shown < total {
                 if let Some(v) = m.views.get_mut(&view) {
-                    v.sess_lo = lo + (shown * 2 / 3).max(1);
+                    v.sess_lo = lo + shown.saturating_sub(SESS_KEEP).max(1);
+                    v.sess_seq += 1;
                 }
                 return m.render(cx, view);
             }
-            m.load_more(cx)
+            fleet::load_more(m, cx)
         })
-        // 界面拿走了一句没发出去的（放进输入框）：界面看到的是第几版 `unsent`、拿的第几句；输入框里原来的字（不是空的）排回去。
-        // 版本对不上（界面看到的是旧的）就不知道拿的是哪句，一句都不去掉：多留一句，不丢
-        .on("took-unsent", |m, cx, view, a| {
-            let (seq, i, back) = (arg_i(a, 0), arg_i(a, 1), arg_s(a, 2));
+        // 点了「换回」：主程序已经把输入框里的字拿出来了（不是空的就排回去），请它放进最早的那句
+        .on("swap", |m, cx, view, a| {
+            let back = arg_s(a, 0);
             let Some(v) = m.views.get_mut(&view) else { return Ok(()) };
-            if seq == v.unsent_seq && (0..v.unsent.len() as i64).contains(&i) {
-                v.unsent.remove(i as usize);
-            }
             if !back.is_empty() {
-                v.unsent.push(back);
+                keep(cx, v, back)?;
             }
-            set_unsent(cx, v, view)
+            if let Some(first) = v.unsent.first().cloned() {
+                v.offer(first);
+            }
+            m.render(cx, view)
+        })
+        .on("took", |m, cx, view, a| {
+            if let Some(v) = m.views.get_mut(&view) {
+                v.took(arg_i(a, 0));
+            }
+            m.render(cx, view)
         })
         .on("to-top", |m, cx, view, _| {
             if let Some(v) = m.views.get_mut(&view) {
                 v.sess_lo = 0;
+                v.sess_seq += 1;
             }
             m.render(cx, view)
         })
         .every(Duration::from_secs(1), |m, cx| m.tick(cx))
+        .every(INBOX_EVERY, |m, cx| m.inbox(cx))
         .run();
 }

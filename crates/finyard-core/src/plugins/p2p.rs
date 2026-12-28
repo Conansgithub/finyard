@@ -7,23 +7,33 @@ use crate::host::{Fwd, Held};
 use finyard_plugin::proto::{HostMsg, Outcome, PluginMsg, json_len, p2p, short_ok};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 /// 能力名翻成给人看的（P1）。不在表里的照原样。
 pub fn cap_name(cap: &str) -> &str {
     match cap {
         "agent" => "跑 agent",
+        crate::host::PROCS_CAP => "收掉自己起的后台进程",
+        "host.plugins" => "管理插件",
+        "host.worktree" => "新建和删除 git 工作区",
+        "host.needs" => "看待处理的事并替人回答",
+        "host.coord" => "代理之间的交办和记录",
         c => c,
     }
 }
 
-/// 一代用起来时记下的清单（P1）。
+/// 一代用起来时记下的清单（P1）。这一代能用什么、算不算人通道，都只看这一份，不看之后重读的清单。
 pub(super) struct GenCaps {
-    id: String,
-    provides: Vec<String>,
-    uses: Vec<String>,
+    pub(super) id: String,
+    /// 内置来源
+    pub(super) builtin: bool,
+    /// 清单里有 `[ui]`
+    pub(super) ui: bool,
+    pub(super) provides: Vec<String>,
+    pub(super) uses: Vec<String>,
     /// 握手完了：之后才给它发 `peer`
-    shaken: bool,
+    pub(super) shaken: bool,
 }
 
 /// 一个转出去的 `serve`。号是核心编的（[`State::next`]）。
@@ -43,6 +53,10 @@ struct Serve {
     consumer_gone: bool,
     deadline: Instant,
     t0: Instant,
+    /// 要连接的 `call`
+    conn: bool,
+    /// 使用方那头：提供方回之前核心拿着，回了、到点了、哪边这一代结束了就递出去或者关掉
+    fd: Option<OwnedFd>,
 }
 
 /// 一对插件之间这一秒转的事件（P7）。
@@ -85,9 +99,9 @@ impl State {
             .count()
     }
 
-    /// 这一代记下的 `provides`、`uses`（没在跑就是 `None`）。
-    pub(super) fn caps_of(&self, generation: u64) -> Option<(&[String], &[String])> {
-        self.gens.get(&generation).map(|g| (g.provides.as_slice(), g.uses.as_slice()))
+    /// 这一代记下的清单（没在跑就是 `None`）。
+    pub(super) fn caps_of(&self, generation: u64) -> Option<&GenCaps> {
+        self.gens.get(&generation)
     }
 }
 
@@ -100,6 +114,23 @@ fn test_slow() -> Option<Duration> {
             .and_then(|v| v.parse().ok())
             .map(Duration::from_millis)
     })
+}
+
+/// 核心等提供方回 `serve` 多久（P4 的 60 秒）。测试入口 `FINYARD_TEST_SERVE_MS` 可改短（V3 `b_conn_noreply`）。
+fn serve_wait() -> Duration {
+    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("FINYARD_TEST_SERVE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(Duration::from_secs(p2p::SERVE_SECS), Duration::from_millis)
+    })
+}
+
+/// 测试入口：转交连接的回包一律当递不过去（V3 `p2p_conn_reply_fail`；真塞满使用方的通道要几千条）。
+fn test_deliver_fail() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("FINYARD_TEST_DELIVER_FAIL").is_some())
 }
 
 fn ce(code: &str, text: impl Into<String>) -> Outcome {
@@ -123,6 +154,8 @@ impl Table {
             generation,
             GenCaps {
                 id: id.into(),
+                builtin: r.source == Source::Builtin,
+                ui: m.ui.is_some(),
                 provides: m.provides.clone(),
                 uses,
                 shaken: false,
@@ -162,6 +195,11 @@ impl Table {
             } else if s.sub {
                 let s = self.p2p.serves.remove(&k).expect("有");
                 self.unsub_provider(k, &s, "gone");
+            } else if s.conn {
+                // 要连接的：当场删记录、关使用方那头，两边的名额都放；提供方读到结尾，之后回的当迟到丢掉
+                let s = self.p2p.serves.remove(&k).expect("有");
+                self.coord.agent_unsent(k);
+                self.log_call(&s, "gone");
             } else {
                 s.consumer_gone = true;
             }
@@ -216,7 +254,7 @@ impl Table {
 
     /// 把每个握手完的使用方该知道的提供方状态对一遍，变了档才发（P4）。
     pub(super) fn peers_sync(&mut self) {
-        // 提供方：provides 不空的。有一代在跑的取这一代记下的，和转发查的是同一份（P1，审查 07-p1-3）；没有的取清单
+        // 提供方：provides 不空的。有一代在跑的取这一代记下的，和转发查的是同一份；没有的取清单
         let mut providers: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
         for r in self.entries.values() {
             let (Some(id), Some(m)) = (&r.id, &r.man) else { continue };
@@ -285,8 +323,36 @@ impl Table {
                 to: Some(to),
                 method,
                 args,
-            } => self.ask(&from, generation, id, cap, to, method, args, false),
-            PluginMsg::Sub { id, cap, to, method, args } => self.ask(&from, generation, id, cap, to, method, args, true),
+                conn,
+            } => self.ask(&from, generation, id, cap, to, method, args, false, conn),
+            PluginMsg::Call {
+                id,
+                cap,
+                to: None,
+                method,
+                args,
+                conn,
+            } if cap == crate::host::PROCS_CAP => {
+                if conn {
+                    self.small_reply(&from, generation, id, ce("bad_args", "调核心的 call 不能带 conn"));
+                } else {
+                    self.procs_call(&from, generation, id, method, args)
+                }
+            }
+            PluginMsg::Sub {
+                id,
+                cap,
+                to,
+                method,
+                args,
+                conn,
+            } => {
+                if conn {
+                    self.small_reply(&from, generation, id, ce("bad_args", "sub 不能带 conn"));
+                } else {
+                    self.ask(&from, generation, id, cap, to, method, args, true, false)
+                }
+            }
             PluginMsg::Unsub { sub, reason } => self.unsub(&from, generation, sub, reason),
             PluginMsg::Served { id, result } => self.served(&from, generation, id, result),
             PluginMsg::Emit { sub, name, data } => self.emit(&from, generation, sub, name, data),
@@ -295,10 +361,54 @@ impl Table {
         drop(held);
     }
 
+    /// `host.procs` 的 `reap`：`uses` 里有（用户插件按同意过的那份）、P5 的 16 个里还有空位，
+    /// 交给这一代自己的跟的线程，它办完自己回。表里只碰得到这一代自己起的。
+    /// 这一代在等回包的（P5 的 16 个）：调别的插件的、调 host.plugins 的，加上在办的 host.procs reap（X3）。
+    pub(super) fn waiting_all(&self, id: &str, generation: u64) -> usize {
+        self.p2p.waiting(id, generation)
+            + self.pending.iter().filter(|p| p.caller == id && p.generation == generation).count()
+            + usize::from(self.host.reaping(id, generation))
+    }
+
+    fn procs_call(&mut self, from: &str, cgen: u64, cid: u64, method: String, args: Value) {
+        let fail = |t: &mut Table, code: &str, text: String| {
+            crate::log::log(&format!("host.procs：{from} {method}：{code}"));
+            t.small_reply(from, cgen, cid, ce(code, text));
+        };
+        if !self.p2p.gens.get(&cgen).is_some_and(|c| c.uses.iter().any(|u| u == crate::host::PROCS_CAP)) {
+            return fail(self, "denied", "清单的 uses 里没有 host.procs，或者没同意过".into());
+        }
+        if method != "reap" {
+            return fail(
+                self,
+                "unknown_method",
+                format!("没有方法 {}", if short_ok(&method) { &method } else { "（太长）" }),
+            );
+        }
+        let (Some(pid), Some(uid)) = (
+            args.get("pid").and_then(Value::as_i64).filter(|p| *p > 1 && *p <= i32::MAX as i64),
+            args.get("uid").and_then(Value::as_u64),
+        ) else {
+            return fail(self, "bad_args", "要 pid（大于 1 的整数）和 uid（非负整数）".into());
+        };
+        if self.waiting_all(from, cgen) as u64 >= finyard_plugin::proto::Limits::DEFAULT.calls {
+            return fail(self, "busy", "同时在等回包的已经 16 个".into());
+        }
+        match self.host.procs_reap(from, cgen, cid, pid as i32, uid) {
+            Ok(()) => {}
+            Err("busy") => fail(self, "busy", "这一代已经有一个 reap 在办".into()),
+            Err(_) => fail(self, "not_found", "不是这一代起的进程".into()),
+        }
+    }
+
     /// 带 `to` 的 `call`、`sub`：按 P3 的顺序查，有一条不过就回错。
     #[allow(clippy::too_many_arguments)]
-    fn ask(&mut self, from: &str, cgen: u64, cid: u64, cap: String, to: String, method: String, args: Value, sub: bool) {
-        let what = if sub { "sub" } else { "call" };
+    fn ask(&mut self, from: &str, cgen: u64, cid: u64, cap: String, to: String, method: String, mut args: Value, sub: bool, conn: bool) {
+        let what = match (sub, conn) {
+            (true, _) => "sub",
+            (_, true) => "call（转交连接）",
+            _ => "call",
+        };
         let fail = |t: &mut Table, code: &str, text: String| {
             crate::log::log(&format!("插件给插件：{from} → {to} {cap}/{method} {what}：{code} 0 ms"));
             t.small_reply(from, cgen, cid, ce(code, text));
@@ -343,8 +453,7 @@ impl Table {
         if bytes > p2p::CONTENT_BYTES {
             return fail(self, "too_large", format!("args {bytes} 字节，超过 192 KiB"));
         }
-        let waiting = self.p2p.waiting(from, cgen) + self.pending.iter().filter(|p| p.caller == from && p.generation == cgen).count();
-        if waiting as u64 >= finyard_plugin::proto::Limits::DEFAULT.calls {
+        if self.waiting_all(from, cgen) as u64 >= finyard_plugin::proto::Limits::DEFAULT.calls {
             return fail(self, "busy", "同时在等回包的已经 16 个".into());
         }
         if sub && self.p2p.serves.values().filter(|s| s.sub && s.consumer == from && s.cgen == cgen).count() >= p2p::SUBS {
@@ -355,15 +464,37 @@ impl Table {
         }
         self.p2p.next += 1;
         let sid = self.p2p.next;
+        // `agent` 的每个调用、订阅：使用方写的 coord_env 拿掉；start、send 该给的由核心下发（见 coord::Coord::agent_forward）
+        let agent = cap == finyard_plugin::agent::CAP;
+        if agent {
+            let wants = !sub && self.coord_wants(pgen);
+            self.coord.agent_forward(&to, pgen, wants, sid, &method, &mut args);
+        }
         let msg = HostMsg::Serve {
             id: sid,
             from: from.into(),
+            from_gen: cgen,
             cap: cap.clone(),
             method: method.clone(),
             args,
             sub,
+            conn,
         };
-        match self.host.forward(&to, pgen, &msg, None) {
+        // 要连接的（V3）：建一对，提供方那头随 `serve` 经它的通道递过去，核心只留使用方那头
+        let sent = if conn {
+            match self.hand_over(&to, pgen, &msg) {
+                Ok(fd) => (Fwd::Sent, Some(fd)),
+                Err(r) => {
+                    if agent {
+                        self.coord.agent_unsent(sid);
+                    }
+                    return fail(self, r.0, r.1);
+                }
+            }
+        } else {
+            (self.host.forward(&to, pgen, &msg, None), None)
+        };
+        match sent.0 {
             Fwd::Sent => {
                 let now = Instant::now();
                 self.p2p.serves.insert(
@@ -379,14 +510,19 @@ impl Table {
                         sub,
                         accepted: false,
                         consumer_gone: false,
-                        deadline: now + Duration::from_secs(p2p::SERVE_SECS),
+                        deadline: now + serve_wait(),
                         t0: now,
+                        conn,
+                        fd: sent.1,
                     },
                 );
             }
             Fwd::NoRoom => fail(self, "busy", format!("{to} 的发出队列没空位")),
             Fwd::TooLarge => fail(self, "too_large", "整行超过 256 KiB".into()),
             Fwd::Gone => fail(self, "down", format!("{to} 这一代在结束")),
+        }
+        if agent && !self.p2p.serves.contains_key(&sid) {
+            self.coord.agent_unsent(sid);
         }
     }
 
@@ -438,7 +574,12 @@ impl Table {
             return self.late();
         };
         let (sub, gone) = (s.sub, s.consumer_gone);
-        let s = self.p2p.serves.remove(&id).expect("有");
+        let mut s = self.p2p.serves.remove(&id).expect("有");
+        // 使用方那头：回 `ok` 才递过去；别的结局随这里返回关掉，提供方读到结尾（V3 第 5、6 条）
+        let fd = s.fd.take();
+        if !sub && s.cap == finyard_plugin::agent::CAP {
+            self.coord.agent_served(id, &result);
+        }
         // 短字符串（err.code）不合规则
         if let Outcome::Err(e) = &result
             && !short_ok(&e.code)
@@ -474,7 +615,14 @@ impl Table {
             Outcome::Ok(_) => "ok".to_string(),
             Outcome::Err(e) => e.code.clone(),
         };
-        let msg = HostMsg::Reply { id: s.cid, result };
+        if let (Some(fd), true) = (fd, ok) {
+            return self.deliver(&s, result, fd);
+        }
+        let msg = HostMsg::Reply {
+            id: s.cid,
+            result,
+            conn: false,
+        };
         match self.host.forward(&s.consumer, s.cgen, &msg, None) {
             Fwd::Sent => {
                 self.log_call(&s, &code);
@@ -573,6 +721,9 @@ impl Table {
             let s = self.p2p.serves.remove(&k).expect("有");
             if s.sub {
                 self.unsub_provider(k, &s, "timeout");
+            } else {
+                // 之后再回来的算迟到，不会再定这个令牌的去留
+                self.coord.agent_unsent(k);
             }
             if !s.consumer_gone {
                 self.small_reply(&s.consumer, s.cgen, s.cid, ce("timeout", format!("{} 60 秒没回", s.provider)));
@@ -619,7 +770,45 @@ impl Table {
     }
 
     fn small_reply(&self, to: &str, generation: u64, id: u64, result: Outcome) {
-        self.host.send_small(to, generation, &HostMsg::Reply { id, result });
+        self.host.send_small(to, generation, &HostMsg::Reply { id, result, conn: false });
+    }
+    /// 转交连接的前半（V3 第 2、3 条）：建一对，提供方那头随 `serve` 经提供方的通道递过去，马上关掉核心手里的这头。
+    /// 回使用方那头；不成回（错误码，原因），两头都已经关了。
+    fn hand_over(&self, to: &str, pgen: u64, msg: &HostMsg) -> Result<OwnedFd, (&'static str, String)> {
+        let len = serde_json::to_vec(msg).map_or(usize::MAX, |l| l.len());
+        if len > finyard_plugin::chan::MAX {
+            return Err(("too_large", format!("带连接的 serve 整条 {len} 字节，超过 8 KiB")));
+        }
+        let (mine, theirs) = finyard_plugin::chan::stream_pair().map_err(|e| ("busy", format!("建连接失败：{e}")))?;
+        self.host
+            .send_fd(to, pgen, msg, theirs.as_fd())
+            .map_err(|e| ("busy", format!("连接递不给 {to}：{e}")))?;
+        Ok(mine)
+    }
+    /// 转交连接的后半（V3 第 5 条）：提供方回了 `ok`，使用方那头随 `reply` 经使用方的通道递过去，然后关掉。
+    /// 递不成经标准输出回使用方一个错，不让它等到超时；提供方都是读到结尾。
+    fn deliver(&mut self, s: &Serve, result: Outcome, fd: OwnedFd) {
+        let msg = HostMsg::Reply { id: s.cid, result, conn: true };
+        let len = serde_json::to_vec(&msg).map_or(usize::MAX, |l| l.len());
+        let code = if len > finyard_plugin::chan::MAX {
+            self.small_reply(&s.consumer, s.cgen, s.cid, ce("too_large", format!("带连接的回包整条 {len} 字节，超过 8 KiB")));
+            "too_large".to_string()
+        } else {
+            let sent = if test_deliver_fail() {
+                Err(std::io::Error::other("测试入口 FINYARD_TEST_DELIVER_FAIL"))
+            } else {
+                self.host.send_fd(&s.consumer, s.cgen, &msg, fd.as_fd())
+            };
+            match sent {
+                Ok(()) => "ok".to_string(),
+                Err(e) => {
+                    self.small_reply(&s.consumer, s.cgen, s.cid, ce("slow", format!("回包递不过去：{e}")));
+                    "slow".to_string()
+                }
+            }
+        };
+        drop(fd);
+        self.log_call(s, &code);
     }
 
     fn unsub_consumer(&self, s: &Serve, reason: &str) {
@@ -671,7 +860,8 @@ impl Table {
     /// P7：每个带 `to` 的 `call`、`sub` 一行。
     fn log_call(&self, s: &Serve, code: &str) {
         crate::log::log(&format!(
-            "插件给插件：{} → {} {}/{} {}：{code} {} ms",
+            "{}：{} → {} {}/{} {}：{code} {} ms",
+            if s.conn { "转交连接" } else { "插件给插件" },
             s.consumer,
             s.provider,
             s.cap,
@@ -685,4 +875,43 @@ impl Table {
 /// 给 `list` 用：这个插件给人看的能力名（P6 的确认框）。
 pub fn cap_names(caps: &[String]) -> String {
     caps.iter().map(|c| cap_name(c)).collect::<Vec<_>>().join("、")
+}
+
+/// 启用确认框最后那两行：会用、会提供的能力，没有就不列（P6）。
+///
+/// `uses` 一项不漏，核心自己的能力（`host.` 开头的）也列：人点了启用，记成「同意过」的就是整份 `uses`，
+/// 少列一项就是没告诉人就同意了。只给内置插件的那几项（`host.needs` 等）列出来也没给它，过不了 [`super::hostcaps::gate`]。
+pub(super) fn caps_text(uses: &[String], provides: &[String]) -> String {
+    let mut t = String::new();
+    if !uses.is_empty() {
+        t += &format!("\n会用：{}", cap_names(uses));
+    }
+    if !provides.is_empty() {
+        t += &format!("\n会给别的插件提供：{}", cap_names(provides));
+    }
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{coord, worktree};
+
+    /// 确认框列出 `uses` 的每一项：核心的能力不能不声不响地同意掉，并且都有给人看的名字。
+    #[test]
+    fn confirm_lists_every_use() {
+        let v = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(caps_text(&[], &[]), "");
+        assert_eq!(caps_text(&v(&["host.worktree"]), &[]), "\n会用：新建和删除 git 工作区");
+        assert_eq!(
+            caps_text(&v(&["agent", "host.worktree"]), &v(&["x.y"])),
+            "\n会用：跑 agent、新建和删除 git 工作区\n会给别的插件提供：x.y"
+        );
+        for cap in [super::super::CAP, crate::host::PROCS_CAP, worktree::CAP, coord::CAP_NEEDS, coord::CAP_COORD] {
+            assert_ne!(cap_name(cap), cap, "{cap} 没有给人看的名字");
+            assert!(caps_text(&v(&[cap]), &[]).contains(cap_name(cap)), "{cap}");
+        }
+        // 不认识的 host. 能力（写错的、以后才有的）照原样列出来，也不藏
+        assert_eq!(caps_text(&v(&["host.later"]), &[]), "\n会用：host.later");
+    }
 }

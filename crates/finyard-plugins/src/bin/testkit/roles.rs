@@ -116,10 +116,15 @@ fn open_fds() -> Vec<i32> {
 pub fn run(role: &str, rest: &[String]) {
     safety_timer();
     match role {
-        // 换成插件程序那一刻先列描述符（F4 描述符第一项），之后照常说话
+        // 换成插件程序那一刻先列描述符（F4 描述符第一项），之后照常说话。
+        // 起 3 号是递描述符的通道：顺带写它是不是本机数据报套接字、环境变量
         "fds" => {
             let fds = open_fds();
-            eprintln!("FDS {fds:?}");
+            eprintln!(
+                "FDS {fds:?} chan3={} env={:?}",
+                finyard_plugin::chan::is_local_dgram(3),
+                std::env::var(finyard_plugin::chan::ENV).ok()
+            );
             serve(exit_on_bye);
         }
         // 不停发合法的设属性
@@ -133,7 +138,7 @@ pub fn run(role: &str, rest: &[String]) {
                 send(&format!(r#"{{"t":"set","view":1,"name":"flood","value":"{i}{pad}"}}"#));
             }
         }
-        // 握手后不再读输入。带 `ui`：先等第一个 `view_open`、回 `view_ready`，再不读（界面回调那条路，任务 20）
+        // 握手后不再读输入。带 `ui`：先等第一个 `view_open`、回 `view_ready`，再不读
         "stall" => {
             wait_hello();
             if rest.iter().any(|a| a == "ui") {
@@ -206,7 +211,7 @@ pub fn run(role: &str, rest: &[String]) {
             }
             serve(exit_on_bye);
         }
-        // 一直发不带换行的数据（64 MiB），然后一个换行、一条正确的（任务 20，审查 6-10）。
+        // 一直发不带换行的数据（64 MiB），然后一个换行、一条正确的。
         // 发的时候拿着输出锁：回 pong 的那个线程插不进来，免得 pong 拼进这一长串里
         "noline" => {
             wait_hello();
@@ -266,7 +271,8 @@ pub fn run(role: &str, rest: &[String]) {
             send(r#"{"t":"hello","protocol":2,"sdk":"testkit-raw"}"#);
             std::process::exit(1);
         }
-        // 调 host.plugins（任务 11）。收到 `cb` 名字是 `call`、参数 [方法, 参数, 个数]：一口气发这么多个 call。
+        // 调 host.plugins。收到 `cb` 名字是 `call`、参数 [方法, 参数, 个数]：一口气发这么多个 call。
+        // 参数多给第 4 个就是调那一项核心能力（`host.worktree`、`host.needs`、`host.coord`），不给是 host.plugins。
         // 回包、事件、换主题都写回成属性，测试用主程序会打出来：
         // `reply` 的值带原始那一行的字节数；那一行不到 4000 字节时带整条，不然只带摘要。
         "caller" => {
@@ -286,7 +292,8 @@ pub fn run(role: &str, rest: &[String]) {
                         let n = a[2].as_u64().unwrap_or(1);
                         for _ in 0..n {
                             let id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let c = serde_json::json!({"t": "call", "id": id, "cap": "host.plugins", "method": a[0], "args": a[1]});
+                            let cap = a[3].as_str().unwrap_or("host.plugins");
+                            let c = serde_json::json!({"t": "call", "id": id, "cap": cap, "method": a[0], "args": a[1]});
                             send(&c.to_string());
                         }
                     }
@@ -309,7 +316,7 @@ pub fn run(role: &str, rest: &[String]) {
                 }
             });
         }
-        // 任务 18（审查 2-2）：连发 1 万个 `call`，每个的方法名都不一样、约 8 KiB。最多 8 个在等回包，
+        // 连发 1 万个 `call`，每个的方法名都不一样、约 8 KiB。最多 8 个在等回包，
         // 每个之间停 1 毫秒（不超每秒 2000 条）。发完、回包都到了往标准错误写 `METHODS_DONE <收到的回包数>`
         "methods" => {
             wait_hello();

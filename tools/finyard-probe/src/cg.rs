@@ -1,4 +1,4 @@
-//! 系统查询：窗口服务器里的窗口（F1「窗口出现」）、锁屏状态、内存。
+//! 系统查询：窗口服务器里的窗口、显示器枚举、锁屏状态、前台进程与物理内存占用。
 use std::ffi::c_void;
 
 type CFTypeRef = *const c_void;
@@ -18,8 +18,6 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
     fn CFDictionaryGetValue(d: CFTypeRef, k: CFTypeRef) -> CFTypeRef;
     fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> bool;
-    fn CFBooleanGetValue(b: CFTypeRef) -> bool;
-    fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const std::ffi::c_char, enc: u32) -> CFTypeRef;
     fn CFRelease(p: CFTypeRef);
 }
 
@@ -27,22 +25,23 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
     fn CGRectMakeWithDictionaryRepresentation(d: CFTypeRef, r: *mut CGRect) -> bool;
-    fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     static kCGWindowOwnerPID: CFTypeRef;
     static kCGWindowBounds: CFTypeRef;
     static kCGWindowAlpha: CFTypeRef;
     static kCGWindowLayer: CFTypeRef;
+    static kCGWindowNumber: CFTypeRef;
 }
 
 const ON_SCREEN_ONLY: u32 = 1;
 const SINT64: isize = 4;
 const DOUBLE: isize = 13;
 
-/// 窗口在屏幕上的位置（点）。
+/// 窗口在屏幕上的位置与尺寸（逻辑点）。
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct Win {
     pub pid: i32,
-    /// 窗口层。普通窗口是 0
+    pub id: i64,
     pub layer: i64,
     pub x: f64,
     pub y: f64,
@@ -50,10 +49,9 @@ pub struct Win {
     pub h: f64,
 }
 
-/// 在屏幕上、宽高不为 0、不透明度大于 0 的窗口，从最前到最后。
-/// 查询本身失败返回错误（不当成「没有」）。
+/// 枚举屏幕上宽高大于 0 且不透明的窗口。
 pub fn windows() -> Result<Vec<Win>, String> {
-    // SAFETY: 按 CoreGraphics / CoreFoundation 的接口用；拿到的数组用完释放，其中的值不单独释放（不归我们）。
+    // SAFETY: 按 CoreGraphics / CoreFoundation 的约定调用，仅释放持有的 CFArray。
     unsafe {
         let list = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY, 0);
         if list.is_null() {
@@ -82,8 +80,14 @@ pub fn windows() -> Result<Vec<Win>, String> {
             if !l.is_null() {
                 CFNumberGetValue(l, SINT64, &mut layer as *mut _ as *mut c_void);
             }
+            let mut id: i64 = 0;
+            let n = CFDictionaryGetValue(d, kCGWindowNumber);
+            if !n.is_null() {
+                CFNumberGetValue(n, SINT64, &mut id as *mut _ as *mut c_void);
+            }
             out.push(Win {
                 pid: owner as i32,
+                id,
                 layer,
                 x: r.x,
                 y: r.y,
@@ -96,39 +100,21 @@ pub fn windows() -> Result<Vec<Win>, String> {
     }
 }
 
-/// 窗口服务器里是否有这个进程的窗口（F1「窗口出现」）。
+/// 窗口服务器里是否存在指定进程的正常层级窗口。
 pub fn has_window(pid: i32) -> Result<bool, String> {
-    Ok(windows()?.iter().any(|w| w.pid == pid))
+    Ok(windows()?.iter().any(|w| w.pid == pid && w.layer == 0))
 }
 
-/// 屏幕是否锁着。查不到当成锁着（测量作废总比把锁屏时的数当真好）。
-pub fn screen_locked() -> bool {
-    // SAFETY: 同上；字典和键字符串用完释放。
-    unsafe {
-        let d = CGSessionCopyCurrentDictionary();
-        if d.is_null() {
-            return true;
-        }
-        let key = CFStringCreateWithCString(std::ptr::null(), c"CGSSessionScreenIsLocked".as_ptr(), 0x0800_0100);
-        let v = CFDictionaryGetValue(d, key);
-        let locked = !v.is_null() && CFBooleanGetValue(v);
-        CFRelease(key);
-        CFRelease(d);
-        locked
-    }
-}
-
-/// `ri_phys_footprint`，字节。
+/// 查询进程 `ri_phys_footprint`（字节）。
 pub fn footprint(pid: i32) -> Option<u64> {
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    // SAFETY: 按 RUSAGE_INFO_V4 的大小给缓冲。
+    // SAFETY: 传入与 RUSAGE_INFO_V4 匹配的结构体指针。
     let r = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t) };
     (r == 0).then_some(info.ri_phys_footprint)
 }
 
-/// 系统的「当前程序」的进程号。问 `lsappinfo`（系统自带）：在没有事件循环的命令行程序里，
-/// `NSWorkspace.frontmostApplication` 不会更新，读到的是旧值。查不到算错误。
-pub fn frontmost_pid() -> Result<i32, String> {
+/// 查询当前前台应用的进程号与显示名称（通过系统自带 `lsappinfo`）。
+pub fn frontmost_app() -> Result<(i32, String), String> {
     let run = |args: &[&str]| -> Result<String, String> {
         let o = std::process::Command::new("/usr/bin/lsappinfo")
             .args(args)
@@ -140,22 +126,31 @@ pub fn frontmost_pid() -> Result<i32, String> {
     if !asn.starts_with("ASN:") {
         return Err(format!("lsappinfo front 回的不是 ASN：{asn:?}"));
     }
-    let info = run(&["info", "-only", "pid", &asn])?;
-    info.split("pid = ")
+    let info = run(&["info", "-only", "pid", "-only", "name", &asn])?;
+    let pid = info
+        .split("pid = ")
         .nth(1)
         .and_then(|t| t.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
-        .ok_or(format!("lsappinfo 没给进程号：{info:?}"))
+        .and_then(|n| n.parse::<i32>().ok())
+        .ok_or_else(|| format!("lsappinfo 没给进程号：{info:?}"))?;
+    let name = info
+        .lines()
+        .find_map(|l| {
+            let s = l.trim();
+            s.strip_prefix("\"LSDisplayName\"=")
+                .or_else(|| s.strip_prefix("\"CFBundleName\"="))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| format!("pid:{pid}"));
+    Ok((pid, name))
 }
 
-/// 测试窗口打开的目标屏幕：匹配名称包含 `FINYARD_ACCEPT_SCREEN` 的显示器，默认使用 `Built-in`（Mac 内建屏）。
-/// 未打包的命令行二进制看到的 NSScreen 名称为英文（如「Built-in Retina Display」），
-/// 与带本地化界面的系统工具不一致，因此直接通过 NSScreen 查询以与主程序保持一致。
-pub fn screen_name() -> String {
-    std::env::var("FINYARD_ACCEPT_SCREEN")
+/// 读取虚拟屏目标设置：优先 `FINYARD_TEST_DISPLAY`，默认 `virtual`。
+pub fn test_display() -> String {
+    std::env::var("FINYARD_TEST_DISPLAY")
         .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Built-in".into())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "virtual".into())
 }
 
 #[link(name = "objc")]
@@ -168,11 +163,10 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
-/// 全部屏幕的名字（NSScreen 的 `localizedName`，和主程序找屏幕用的同一个名字；
-/// `system_profiler` 里的名字对不上，内建屏在那里叫 Color LCD）。查询失败返回错误。
+/// 通过 NSScreen 枚举当前全部显示器本地化名称。
 pub fn screen_names() -> Result<Vec<String>, String> {
     type Id = *mut c_void;
-    // SAFETY: 只调 NSScreen、NSArray、NSString 的公开方法；arm64 上 objc_msgSend 先转成真正的函数类型再调。
+    // SAFETY: 仅调用 NSScreen / NSArray / NSString 的标准只读方法。
     unsafe {
         let send0: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
         let count: unsafe extern "C" fn(Id, Id) -> usize = std::mem::transmute(objc_msgSend as *const ());

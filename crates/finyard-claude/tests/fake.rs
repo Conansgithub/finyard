@@ -1,8 +1,9 @@
-//! 设计细节 S 节「工序 4」的检查（插件给插件的除外），全用假 claude。跑法：
+//! 设计细节 S 节「」的检查（插件给插件的除外），全用假 claude。跑法
 //!   nice -n 10 cargo test --offline -p finyard-claude --test fake
 mod common;
 use common::*;
 use finyard_claude::items::SEG;
+use finyard_core::procinfo::nice;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -383,6 +384,20 @@ fn interrupt_while_starting() {
 
 // ───────────── 进程（Q6）
 
+/// claude 的进程、它 `setsid` 出去的后台命令，排 CPU 都让着起它们的这边（nice 值更大）；这边自己不变，日志里看得到。
+#[test]
+fn claude_yields_cpu() {
+    let me = nice(0).unwrap();
+    let h = H::new("nice", quick(), &[]);
+    let c = h.start("fake:bgleak 300");
+    h.wait_turns(&c, 1, 5000);
+    let (pid, bg) = (h.claude_pid(1), h.wait_bg(1, 2000)[0]);
+    let got = [nice(pid).unwrap(), nice(bg).unwrap()];
+    assert!(got[0] > me && got[1] == got[0], "这边 {me}，claude 和它的后台命令 {got:?}");
+    assert_eq!(nice(0), Some(me));
+    h.wait_log(&format!("进程号 {pid}，第 1 个，nice {}", got[0]), 1000);
+}
+
 /// 三种停法（空着停、bye、打断不停）都不留 claude 和后台命令；收不干净时补杀、收掉一棵树。
 #[test]
 fn stop_idle_no_leftovers() {
@@ -593,6 +608,7 @@ fn claude_not_found() {
         timing: quick(),
         log: std::sync::Arc::new(|s: &str| eprintln!("[plugin] {s}")),
         trace: None,
+        reap: None,
     };
     // PATH 里没有 claude：插件用自己的 PATH，测试进程的 PATH 里也许有真的 claude，所以这一项只查找不到时的样子
     if finyard_claude::proc::find_in_path("claude", &std::env::var("PATH").unwrap_or_default()).is_some() {

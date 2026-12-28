@@ -1,0 +1,15 @@
+id = "finyard.ssh"
+name = "SSH"
+version = "0.1.0"
+protocol = 1
+description = "主机列表：加、改、删、从 ~/.ssh/config 导入。终端借它开远程 shell。"
+author = "finyard"
+provides = ["ssh.shell"]
+
+[process]
+exec = "bin/finyard-ssh"
+
+[ui]
+mode = "declarative"
+min_width = 280
+min_height = 240

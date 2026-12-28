@@ -1,4 +1,4 @@
-//! 任务 10、11 的检查共用的：起测试用主程序、等它打的行、按标记查全系统进程列表、收尾。
+//! 核心集成测试共用辅助函数：启动测试宿主、等待输出行、按标记检查全系统进程列表与收尾清理。
 #![allow(dead_code)]
 use finyard_core::procinfo::mono_ms;
 use std::io::{BufRead, BufReader, Write};
@@ -95,7 +95,7 @@ impl Run {
         Self::make("lifecycle", name, env, fresh, false)
     }
 
-    /// 任务 11 的检查：证据文件名以 `prefix` 开头；`builtin` 为真时带 `--builtin <根>/builtin`（先由测试放好）。
+    /// 构造测试宿主：输出文件名以 `prefix` 开头；`builtin` 为真时附带 `--builtin <根>/builtin`（需预先放置）。
     pub fn make(prefix: &str, name: &str, env: &[(&str, &str)], fresh: Option<usize>, builtin: bool) -> Run {
         let tag = format!("fyt-{name}-{}-{}", std::process::id(), fresh.unwrap_or(0));
         let home = std::env::temp_dir().canonicalize().unwrap().join(&tag);
@@ -224,6 +224,13 @@ impl Run {
         self.cmd(&format!("start {id} {} {role} {tag} {extra}", exe.display()));
     }
 
+    /// 同 [`Run::start`]，但照清单写了 `detached = "keep"` 起：不跟后代。
+    pub fn start_keep(&mut self, id: &str, role: &str, extra: &str) {
+        let exe = self.plugin(id);
+        let tag = self.tag();
+        self.cmd(&format!("startkeep {id} {} {role} {tag} {extra}", exe.display()));
+    }
+
     pub fn cmd(&mut self, s: &str) {
         self.note(&format!("命令 {s}"));
         let w = self.stdin.as_mut().unwrap();
@@ -312,7 +319,7 @@ impl Run {
         unsafe { libc::kill(self.host_pid, libc::SIGKILL) };
     }
 
-    /// 等全部带标记的进程消失。`from` 是触发的那一刻（单调钟毫秒），`ms` 从它算起，是绝对截止（任务 20，审查 6-2）：
+    /// 等全部带标记的进程消失。`from` 是触发的那一刻（单调钟毫秒），`ms` 从它算起，是绝对截止
     /// 调这个函数晚了，晚的那段也算在里面。返回用了几毫秒；到截止还有就返回 Err（剩下的）。
     /// 一次查询查完的时刻才算「这一刻没有了」：查完已经过了截止，查到空的也不算过。
     pub fn wait_gone(&self, from: f64, ms: u64, keep: impl Fn(&Ps) -> bool) -> Result<f64, Vec<String>> {

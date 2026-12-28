@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 taskpolicy -b cargo build --offline -p finyard-claude --bins --tests || exit 1
 taskpolicy -b cargo build --offline -p finyard-core --bins --examples || exit 1
 taskpolicy -b cargo build --offline -p finyard-plugins --bins || exit 1
-bin=$(taskpolicy -b cargo test --offline -p finyard-claude --test p2p --no-run 2>&1 | grep -o 'target/debug/deps/p2p-[0-9a-f]*' | head -1)
+bin=$(taskpolicy -b cargo test --offline -p finyard-claude --test p2p --no-run 2>&1 | grep -oE 'target/debug/(deps|build/[^/]+/[^/]+/out)/p2p-[0-9a-f]*' | head -1)
 [ -x "$bin" ] || { echo "找不到编好的检查程序"; exit 1; }
 mkdir -p evidence/step2-05
 sum=evidence/step2-05/latency-tries.txt

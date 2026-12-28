@@ -1,0 +1,15 @@
+id = "finyard.needs"
+name = "待处理"
+version = "0.1.0"
+description = "代理等你定的事都在这里：权限、提问、请求批准、异常。点选项就是回答；另有一页翻记录"
+author = "finyard"
+protocol = 1
+uses = ["host.needs", "host.coord"]
+
+[process]
+exec = "bin/finyard-needs"
+
+[ui]
+mode = "declarative"
+min_width = 360
+min_height = 260

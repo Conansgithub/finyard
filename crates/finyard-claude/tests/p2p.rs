@@ -1,7 +1,8 @@
-//! 插件给插件的检查（S 节「工序 4」里前一半没做的）：testkit 的使用方 `agentcons` 经核心调 Claude Code 插件。都用假 claude，
+//! 插件给插件的检查：testkit 的使用方 `agentcons` 经核心调 Claude Code 插件。都用假 claude，
 //! 除了最后一项 `real_through_core`。都标了 `ignore`，跑法见 `scripts/claude-checks.sh`（一项一项跑，跑完按标记查残留）；
 //! 出字的时间见 `scripts/claude-latency.sh`，真 claude 见 `scripts/claude-real.sh p2p`。
 mod hostkit;
+use finyard_core::reap::Look;
 use hostkit::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -274,7 +275,7 @@ fn delta_latency() {
 }
 
 /// 登录 shell 的 PATH 在后台问：插件照常回话；第一次起 claude 等它问完，用它的 PATH。
-/// 等的时候 start 照常马上回（审查 p2 第 1 条：不卡住管对话的线程），claude 在 shell 问完以后才起。
+/// 等的时候 start 照常马上回，claude 在 shell 问完以后才起。
 /// 假的登录 shell 先睡 2 秒，再把 `/fyc-login-path` 加在 PATH 前面。
 #[test]
 #[ignore]
@@ -365,4 +366,70 @@ fn real_through_core() {
     assert!(!text.is_empty() && te["result"] == "ok");
     assert!(got_te, "订阅收到 turn_end（不只是 history 里有）");
     k.finish();
+}
+
+/// （X5 最后一条）：真 claude 后台跑 `/bin/sleep 600`，`kill -9` 那个 claude，1 秒内 `sleep` 没了
+/// （插件调 `host.procs` 的 `reap`，主程序按它跟住的那份收）。启动那一行照 `real_through_core` 核对，不对不往下跑。
+#[test]
+#[ignore]
+fn real_reap_after_kill() {
+    let mut k = Kit::new("real-reap", &[C1], &[], None);
+    let conv = start(
+        &mut k,
+        C1,
+        "Call the Bash tool once with run_in_background set to true and command exactly /bin/sleep 600. Then reply with just: started.",
+    );
+    let l = k.wait_plugin_log("启动 claude：", 1, 5000).remove(0);
+    let model = hostkit::real_model();
+    let ok = l.contains(&format!(r#""--model","{model}""#))
+        && l.contains(&format!(r#"\"ANTHROPIC_SMALL_FAST_MODEL\":\"{model}\""#))
+        && l.contains(&format!(r#"\"ANTHROPIC_DEFAULT_HAIKU_MODEL\":\"{model}\""#))
+        && l.contains(r#""--max-budget-usd","0.2""#)
+        && !l.contains("fake-claude");
+    if !ok {
+        k.cmd(&format!("disable {CLAUDE}"));
+        panic!("启动那一行不对，停用了插件：{l}");
+    }
+    let claude = k.claude_pid(1);
+    let (base, cs, from) = open(&mut k, C1, &conv);
+    // 权限卡一律允许，等 /bin/sleep 600 出现在 claude 的后代里（要 sleep 本身，不要包着它的 shell）
+    let t = Instant::now();
+    let sleep = loop {
+        let m = merged(&k, C1, cs, from, &base);
+        if let Some(p) = m.values().find(|i| i["kind"] == "permit" && i["state"] == "waiting") {
+            let _ = k.call(C1, "answer", json!({"conv": conv, "req": p["req"], "allow": true}));
+        }
+        let Look::Found(id) = finyard_core::reap::look(claude) else {
+            panic!("claude 没了")
+        };
+        let ids = finyard_claude::proc::descendants(&id).ids;
+        if let Some(p) = ids.iter().map(|i| i.pid).find(|&p| cmd_of(p).starts_with("/bin/sleep 600")) {
+            break p;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "120 秒没起来 /bin/sleep 600");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // 等这一轮收尾（花费记在 turn_end 里，claude-real.sh 按它算钱）
+    wait_merged(&k, C1, cs, from, &base, 60_000, |m| turns(m) >= 1);
+    let (uid, _) = finyard_core::reap::uniq(sleep).expect("查不到 sleep 的编号");
+    k.note(&format!("kill -9 claude（进程号 {claude}），后台的 sleep 是 {sleep}：{}", cmd_of(sleep)));
+    let t0 = Instant::now();
+    // SAFETY: 只是发信号；claude 是这一项起的。
+    unsafe { libc::kill(claude, libc::SIGKILL) };
+    while finyard_core::reap::alive_uid(sleep, uid, Instant::now()) {
+        assert!(t0.elapsed() < Duration::from_secs(3), "3 秒了后台的 sleep 还在");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let gone = t0.elapsed();
+    let l = k.wait_plugin_log("host.procs reap 回", 1, 3000).remove(0);
+    k.note(&format!("RESULT 真 claude：kill -9 以后 {} ms 后台的 sleep 没了；{l}", gone.as_millis()));
+    println!("RESULT {} ms {l}", gone.as_millis());
+    assert!(gone < Duration::from_secs(1), "{gone:?}");
+    k.finish();
+}
+
+/// 进程的命令行（`ps`），查不到是空的。
+fn cmd_of(pid: i32) -> String {
+    let o = std::process::Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
+    o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }

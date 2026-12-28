@@ -1,11 +1,12 @@
 #!/bin/bash
-# 任务 10 的检查：一个插件进程从起到收（crates/finyard-core/tests/lifecycle.rs）。不开窗口。
-# 任务 20 加了倒数第三、四行（审查后的第二轮：进程管理）；任务 23 加了倒数第二行（复核找出来的两处）；任务 25 加了最后一行（第二次复核）。
+# 插件进程生命周期检查（crates/finyard-core/tests/lifecycle.rs）。不开窗口。
+# 加了倒数第四、五行；加了倒数第三行；加了倒数第二行；加了倒数第二行（递描述符的通道）；加了最后两行（跟住后代、host.procs，在 tests/track.rs 里，x_ 开头，原始输出在 。
 # 一次只跑一项；每项跑完按标记查全系统进程列表，有残留就停下。原始输出在 evidence/step1/lifecycle-*.txt。
 # 用法：scripts/lifecycle.sh [项 …]    不给就全跑。
 set -u
 cd "$(dirname "$0")/.."
-. "$HOME/.cargo/env"
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 
 checks=("$@")
 [ ${#checks[@]} -eq 0 ] && checks=(
@@ -20,6 +21,9 @@ checks=("$@")
     watcher_gave_up_releases_waiting_reap
     done_keeper_stuck_kills_watcher rereg_fail_root_reaped_before_cleanup
     kill_watcher_lock_has_deadline
+    v_chan_fd v_chan_full v_chan_race v_chan_dropped v_chan_bye_full v_gate_closed v_watch_closed fds_after_sdk
+    x_track_four x_track_four_load x_track_regroup x_track_late_fork x_track_kill_host x_track_keep x_track_nowatch x_track_fail
+    x_track_cap x_track_cost x_reap_call x_reap_race x_reap_group
 )
 
 taskpolicy -b cargo build --offline -p finyard-plugins --bins || exit 1
@@ -28,8 +32,10 @@ taskpolicy -b cargo build --offline -p finyard-core --bins --examples || exit 1
 taskpolicy -b cargo build --offline --release -p finyard-plugins --bin testkit || exit 1
 # host_panic_release 要发行版的测试用主程序和看门进程（panic = "abort" 只在发行版）
 taskpolicy -b cargo build --offline --release -p finyard-core --bins --examples || exit 1
-bin=$(taskpolicy -b cargo test --offline -p finyard-core --test lifecycle --no-run 2>&1 | grep -o 'target/debug/deps/lifecycle-[0-9a-f]*' | head -1)
+bin=$(taskpolicy -b cargo test --offline -p finyard-core --test lifecycle --no-run 2>&1 | grep -oE 'target/debug/(deps|build/[^/]+/[^/]+/out)/lifecycle-[0-9a-f]*' | head -1)
 [ -x "$bin" ] || { echo "找不到编好的检查程序"; exit 1; }
+tbin=$(taskpolicy -b cargo test --offline -p finyard-core --test track --no-run 2>&1 | grep -oE 'target/debug/(deps|build/[^/]+/[^/]+/out)/track-[0-9a-f]*' | head -1)
+[ -x "$tbin" ] || { echo "找不到编好的跟后代检查程序"; exit 1; }
 # 编译用 taskpolicy -b。检查程序本身不用：后台模式下系统会把定时器攒在一起（实测事件晚 100–190 毫秒一批到），
 # 量到的时间不算数。改用 nice 降优先级，不抢别的程序的处理器。
 
@@ -38,7 +44,10 @@ for c in "${checks[@]}"; do
     echo "== $c"
     # 每项自己有时限；这里再套一个总时限，到点算不过
     # 后台起，记下检查程序自己的进程号：别的 worker 可能同时在跑，残留只查这一次的标记（fyt-<名>-<进程号>-<号>）
-    timeout 240 nice -n 10 "$bin" --ignored --exact "$c" --test-threads=1 &
+    res=$(mktemp /tmp/fy-check.XXXXXX)
+    b=$bin
+    case "$c" in x_*) b=$tbin ;; esac
+    timeout 240 nice -n 10 "$b" --ignored --exact "$c" --test-threads=1 > >(tee "$res") 2>&1 &
     tp=$!
     me=""
     for _ in $(seq 50); do
@@ -50,7 +59,15 @@ for c in "${checks[@]}"; do
     if ! wait "$tp"; then
         echo "!! $c 不过"
         fail=1
+    else
+        sleep 0.2 # 等 tee 写完
+        # 名字写错、筛不到时跑了 0 项也是退出码 0：要看到这一项自己的结果行
+        if ! { grep -q "^test $c \.\.\. " "$res" && grep -q "test result: ok. 1 passed" "$res"; }; then
+            echo "!! $c 没跑到（0 项）"
+            fail=1
+        fi
     fi
+    rm -f "$res"
     # 没拿到进程号（跑得太快）就照旧查全部标记，宁可多报
     pat='fyt-[a-z0-9-]+-[0-9]+-[0-9]+'
     [ -n "$me" ] && pat="fyt-[a-z0-9-]+-$me-[0-9]+"

@@ -31,6 +31,10 @@ pub(crate) enum KMsg {
     /// 删登记，或撤销还没结论的登记。根进程还没回收时发。
     /// 看门进程回话说删了（或者它已经死了、手里什么都没有）以后，往第二样里送一个 `()`（D5「先删登记、后回收」）。
     Done(Ident, Sender<()>),
+    /// 脱离的后代：登记（进程号，唯一编号）。不等确认，确认了记进 `dconfirmed`。
+    DReg(i32, u64),
+    /// 删脱离的后代的登记（确认它已经没了才发）。
+    DDone(i32, u64),
     Shutdown,
 }
 
@@ -75,14 +79,23 @@ fn slot_lock(s: &Slot) -> MutexGuard<'_, Option<i32>> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 看门进程确认接管了的脱离的后代：（进程号，唯一编号）。
+type DConfirmed = Arc<Mutex<std::collections::BTreeSet<(i32, u64)>>>;
+
 #[derive(Clone)]
 pub(crate) struct KeeperHandle {
     tx: Sender<KMsg>,
     wake: Arc<PipeWriter>,
     slot: Slot,
+    dconfirmed: DConfirmed,
 }
 
 impl KeeperHandle {
+    /// 看门进程确认接管了这个脱离的后代没有。
+    pub(crate) fn dconfirmed(&self, pid: i32, uid: u64) -> bool {
+        self.dconfirmed.lock().unwrap_or_else(|e| e.into_inner()).contains(&(pid, uid))
+    }
+
     pub(crate) fn send(&self, m: KMsg) {
         if self.tx.send(m).is_ok() {
             let _ = (&*self.wake).write(&[1]);
@@ -92,7 +105,7 @@ impl KeeperHandle {
     /// 看门管家到点没回「删了」（R2-1：它自己卡住了，或者线程已经没了）：直接杀掉当前的看门进程，
     /// 等它退出（不回收，管家醒来自己回收），最多等 `limit`。
     /// 返回 true：看门进程已经不在了，或者本来就没有，它手里不会再有任何登记，根进程可以回收。
-    /// 拿锁也算进 `limit`（任务 25，S1）：管家拿着锁卡住时到点拿不到，也返回 false。
+    /// 拿锁也算进 `limit`：管家拿着锁卡住时到点拿不到，也返回 false。
     pub(crate) fn kill_watcher(&self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         let s = loop {
@@ -124,8 +137,11 @@ pub(crate) fn start(exe: PathBuf, log: PathBuf, sink: impl Fn(WatcherEvent) + Se
     set_nonblock(wake_r.as_fd())?;
     let (tx, rx) = mpsc::channel();
     let slot = Slot::default();
+    let dconfirmed = DConfirmed::default();
     let mut k = Keeper {
         slot: slot.clone(),
+        dregs: BTreeMap::new(),
+        dconfirmed: dconfirmed.clone(),
         exe,
         log,
         sink: Arc::new(sink),
@@ -145,6 +161,7 @@ pub(crate) fn start(exe: PathBuf, log: PathBuf, sink: impl Fn(WatcherEvent) + Se
         tx,
         wake: Arc::new(wake_w),
         slot,
+        dconfirmed,
     })
 }
 
@@ -187,6 +204,9 @@ struct Watcher {
 
 struct Keeper {
     slot: Slot,
+    /// 脱离的后代的登记：（进程号，唯一编号）。看门进程重起时和插件的登记一起重发（D5）
+    dregs: BTreeMap<(i32, u64), ()>,
+    dconfirmed: DConfirmed,
     exe: PathBuf,
     log: PathBuf,
     sink: Arc<dyn Fn(WatcherEvent) + Send + Sync>,
@@ -311,6 +331,16 @@ impl Keeper {
                                     }
                                     self.done(id, ack)
                                 }
+                                KMsg::DReg(pid, uid) => {
+                                    self.dregs.insert((pid, uid), ());
+                                    self.write(&format!("dreg {pid} {uid}\n"));
+                                }
+                                KMsg::DDone(pid, uid) => {
+                                    if self.dregs.remove(&(pid, uid)).is_some() {
+                                        self.dconfirmed.lock().unwrap_or_else(|e| e.into_inner()).remove(&(pid, uid));
+                                        self.write(&format!("ddone {pid} {uid}\n"));
+                                    }
+                                }
                                 KMsg::Shutdown => shutdown = true,
                             }
                         }
@@ -431,6 +461,15 @@ impl Keeper {
         self.write(&lines);
     }
 
+    /// 刚报到的看门进程：脱离的后代的登记全部重发（死了的那个手里的跟着没了）。
+    fn send_dregs(&mut self) {
+        self.dconfirmed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let lines: String = self.dregs.keys().map(|(p, u)| format!("dreg {p} {u}\n")).collect();
+        if !lines.is_empty() {
+            self.write(&lines);
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         let late: Vec<i32> = self
             .waiting
@@ -441,7 +480,7 @@ impl Keeper {
         let mut failed = vec![];
         let wgen = self.wgen;
         for pid in late {
-            // 中途写失败、看门进程算死了一次（审查 1-2）：剩下的已经交给重起的那条路（截止清掉了，
+            // 中途写失败、看门进程算死了一次：剩下的已经交给重起的那条路（截止清掉了，
             // 或者放弃时已经回了结论），这里不再动
             if self.wgen != wgen {
                 break;
@@ -499,7 +538,7 @@ impl Keeper {
         };
         let mut failed = vec![];
         for line in lines {
-            // 处理报到时往它那儿写失败，已经算死了一次、换了新的（审查 1-3）：
+            // 处理报到时往它那儿写失败，已经算死了一次、换了新的
             // 剩下的行和这次的结尾都是旧的那个的，不再算到新的头上
             if self.wgen != wgen {
                 break;
@@ -528,9 +567,22 @@ impl Keeper {
             }
             (self.sink)(WatcherEvent::Ready { wgen: self.wgen, pid, ms });
             self.send_waiting();
+            self.send_dregs();
             return;
         }
         let w: Vec<&str> = line.split_whitespace().collect();
+        // 脱离的后代：ok d <进程号> <编号>、err d …、done d …
+        if w.get(1) == Some(&"d") {
+            let id = w.get(2).and_then(|p| p.parse::<i32>().ok()).zip(w.get(3).and_then(|u| u.parse::<u64>().ok()));
+            match (w[0], id) {
+                ("ok", Some(k)) if self.dregs.contains_key(&k) => {
+                    self.dconfirmed.lock().unwrap_or_else(|e| e.into_inner()).insert(k);
+                }
+                ("err", Some(k)) => crate::log::log(&format!("看门进程没接管脱离的后代 {} {}：{line}", k.0, k.1)),
+                _ => {}
+            }
+            return;
+        }
         if w.first() == Some(&"done") {
             // 它按顺序回每一行 done：回到第几行，第几行以前写的就都删了
             let Some(cur) = self.w.as_mut() else { return };
@@ -543,6 +595,11 @@ impl Keeper {
         }
         let Some(pid) = w.get(1).and_then(|p| p.parse::<i32>().ok()) else { return };
         let ok = w[0] == "ok";
+        // 按（进程号，启动时间）配对：号码换了人以后到的旧回话不算
+        let start = w.get(2).and_then(|s| s.parse::<u64>().ok());
+        if self.waiting.get(&pid).is_some_and(|e| start.is_some_and(|s| s != e.id.start_us)) {
+            return;
+        }
         let Some(entry) = self.waiting.remove(&pid) else { return }; // 撤销过的：不放行
         if ok {
             self.regs.insert(pid, entry.id);
@@ -654,7 +711,7 @@ fn test_done_pause() -> Option<Duration> {
     d.filter(|_| !USED.swap(true, std::sync::atomic::Ordering::SeqCst))
 }
 
-/// 测试入口（任务 25，S1 的先后）：管家第一次回收看门进程时，拿着进程号的锁停这么久。只停这一次。
+/// 测试入口：管家第一次回收看门进程时，拿着进程号的锁停这么久。只停这一次。
 fn test_reap_hold() -> Option<Duration> {
     static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -667,7 +724,7 @@ fn test_reap_hold() -> Option<Duration> {
     d.filter(|_| !USED.swap(true, std::sync::atomic::Ordering::SeqCst))
 }
 
-/// 测试入口：读看门进程的回话之前先停这么久，让「报到」和「读到结尾」一次读到（审查 1-3 的先后）。
+/// 测试入口：读看门进程的回话之前先停这么久，让「报到」和「读到结尾」一次读到。
 fn test_read_delay() -> Option<Duration> {
     static D: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *D.get_or_init(|| {
@@ -702,6 +759,8 @@ mod tests {
         let now = Instant::now();
         Keeper {
             slot: Slot::default(),
+            dregs: BTreeMap::new(),
+            dconfirmed: DConfirmed::default(),
             exe: "/nonexistent".into(),
             log: std::env::temp_dir().join("fy-keeper-unit.log"),
             sink: Arc::new(|_| {}),
@@ -728,7 +787,7 @@ mod tests {
         }
     }
 
-    /// 审查 1-2：60 秒内已经死了两次，两条登记同时到点；处理第一条时写失败、看门进程算第三次死、表被清空。
+    /// 1-2：60 秒内已经死了两次，两条登记同时到点；处理第一条时写失败、看门进程算第三次死、表被清空。
     /// 不能 panic；两条都得到结论；不再起看门进程。
     /// 这个先后在真进程上造不出来：要看门进程正好死在管家醒来处理到点、还没读到它结尾的那几微秒里。
     #[test]
@@ -760,7 +819,7 @@ mod tests {
         }
     }
 
-    /// 审查 1-1：等「删了」的，看门进程死了也要回（死了的手里没有登记）；没报到的当场回。
+    /// 1-1：等「删了」的，看门进程死了也要回（死了的手里没有登记）；没报到的当场回。
     #[test]
     fn done_acks_when_watcher_dies_or_not_ready() {
         let mut k = keeper_with_broken_watcher(0);

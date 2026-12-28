@@ -32,14 +32,7 @@ pub fn real_args() -> Vec<String> {
         }
     })
     .to_string();
-    vec![
-        "--model".into(),
-        model,
-        "--settings".into(),
-        settings,
-        "--max-budget-usd".into(),
-        "0.2".into(),
-    ]
+    vec!["--model".into(), model, "--settings".into(), settings, "--max-budget-usd".into(), "0.2".into()]
 }
 
 fn bin_dir() -> PathBuf {

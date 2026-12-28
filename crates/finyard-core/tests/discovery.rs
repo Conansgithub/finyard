@@ -684,6 +684,147 @@ fn permissions() {
     r.finish();
 }
 
+/// 让 `caller` 插件调一项核心能力（不是 `host.plugins` 的那几项），返回回包。
+fn call_cap(r: &mut Run, caller: &str, cap: &str, method: &str, args: Value) -> Value {
+    let from = r.all().len();
+    r.cmd(&format!("cb {caller} call {}", json!([method, args, 1, cap])));
+    wait_msgs(r, caller, "reply", from, 1, 7000).remove(0).1
+}
+
+/// `host.worktree`、`host.needs`、`host.coord` 的门，经真的管道走一遍：
+/// - 人通道 `host.needs`：只有内置、有界面、不提供能力、写了 `uses` 的 `test.needsui` 进得去；
+///   内置没界面的、用户放进来的、提供方都回 `denied`；
+/// - 插件通道 `host.coord`：内置、写了 `uses` 的才行；里面没有回答类的方法；
+/// - `host.worktree`：写了 `uses` 的才行，在一个真的 git 仓库上 `list`；
+/// - 用户放进来的要用 `host.worktree`：启用确认框里写着，人照着这一份启用了才用得上；清单后来多写的，没重新问过的回 `denied`。
+#[test]
+#[ignore]
+fn host_caps() {
+    // test.uneeds 是用户放进来、带界面的：正式的主程序连它的清单都不收，这里放它进来，才查得到人通道那一道门自己也不认它
+    let mut r = new_prepared("hostcaps", &[("TESTHOST_USER_SLINT", "1")]);
+    let toml = |id: &str, extra: &str, ui: bool| {
+        let ui = if ui { "[ui]\nfile = \"theme.toml\"\n" } else { "" };
+        proc_toml(id, "caller", false).replace("[process]", &format!("{extra}\n[process]")) + ui
+    };
+    put(&r, &builtin(&r), "needsui", &toml("test.needsui", "uses = [\"host.needs\"]", true));
+    put(&r, &builtin(&r), "noui", &toml("test.noui", "uses = [\"host.needs\"]", false));
+    put(
+        &r,
+        &builtin(&r),
+        "prov",
+        &toml("test.prov", "provides = [\"agent\"]\nuses = [\"host.coord\", \"host.worktree\"]", false),
+    );
+    put(&r, &user(&r), "uneeds", &toml("test.uneeds", "uses = [\"host.needs\", \"host.coord\"]", true));
+    // 没启用过的；启用过、清单后来多写了 host.worktree 的
+    put(&r, &user(&r), "uwt", &toml("test.uwt", "uses = [\"host.worktree\"]", false));
+    put(&r, &user(&r), "ulate", &toml("test.ulate", "uses = [\"host.worktree\"]", false));
+    std::fs::write(
+        r.home.join("settings.json"),
+        r#"{"plugins":{"test.uneeds":{"enabled":true,"dir":"uneeds","uses":["host.needs","host.coord"]},"test.ulate":{"enabled":true,"dir":"ulate","uses":[]}}}"#,
+    )
+    .unwrap();
+    r.launch();
+    for k in ["b/needsui", "b/noui", "b/prov", "u/uneeds", "u/ulate"] {
+        wait_state(&r, k, "running", 0, 5000);
+    }
+    // 人通道
+    let v = call_cap(&mut r, "test.needsui", "host.needs", "list", json!({}));
+    assert_eq!(v["full"]["ok"], json!({"list": []}), "{v}");
+    let v = call_cap(&mut r, "test.needsui", "host.needs", "answer", json!({"req_id": "n1", "choice": 0}));
+    assert_eq!(v["err"], "bad_args", "{v}");
+    let v = call_cap(
+        &mut r,
+        "test.needsui",
+        "host.needs",
+        "answer",
+        json!({"provider_gen": 1, "conv": "c1", "req_id": "n1", "choice": 0}),
+    );
+    assert_eq!(v["err"], "gone", "{v}");
+    for c in ["test.noui", "test.prov", "test.uneeds"] {
+        for (m, a) in [
+            ("list", json!({})),
+            ("answer", json!({"provider_gen": 1, "conv": "c1", "req_id": "n1", "choice": 0})),
+        ] {
+            let v = call_cap(&mut r, c, "host.needs", m, a);
+            assert_eq!(v["err"], "denied", "{c} {m}：{v}");
+        }
+    }
+    r.note("RESULT host.needs：test.needsui 进得去（list 空、answer 要 provider_gen/conv/req_id 全给）；没界面的、提供方、用户插件都回 denied");
+    // 插件通道
+    for c in ["test.needsui", "test.noui", "test.uneeds"] {
+        let v = call_cap(&mut r, c, "host.coord", "watch", json!({}));
+        assert_eq!(v["err"], "denied", "{c}：{v}");
+    }
+    let v = call_cap(&mut r, "test.prov", "host.coord", "watch", json!({}));
+    assert_eq!(v["err"], Value::Null, "{v}");
+    let v = call_cap(&mut r, "test.prov", "host.coord", "need_open", json!({}));
+    assert_eq!(v["err"], "bad_args", "{v}");
+    for m in ["answer", "approve", "assign"] {
+        let v = call_cap(
+            &mut r,
+            "test.prov",
+            "host.coord",
+            m,
+            json!({"provider_gen": 1, "conv": "c1", "req_id": "n1", "choice": 0}),
+        );
+        let want = if m == "assign" { "denied" } else { "unknown_method" };
+        assert_eq!(v["err"], want, "{m}：{v}");
+    }
+    r.note("RESULT host.coord：只有内置、写了 uses 的进得去；提供方调 answer、approve 回 unknown_method，调人的 assign 回 denied");
+    // 工作区
+    let repo = r.home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = std::process::Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status();
+    assert!(git.is_ok_and(|s| s.success()), "这一项要本机有 git");
+    let v = call_cap(&mut r, "test.prov", "host.worktree", "list", json!({"repo_root": repo.to_str().unwrap()}));
+    let l = &v["full"]["ok"]["list"];
+    assert_eq!(
+        (l.as_array().map(|a| a.len()), &l[0]["main"], &l[0]["path"]),
+        (Some(1), &json!(true), &json!(repo.to_str().unwrap())),
+        "{v}"
+    );
+    let not_repo = r.home.join("plugins");
+    let v = call_cap(
+        &mut r,
+        "test.prov",
+        "host.worktree",
+        "status",
+        json!({"worktree_path": not_repo.to_str().unwrap()}),
+    );
+    assert_eq!(v["err"], "not_repo", "{v}");
+    let v = call_cap(&mut r, "test.prov", "host.worktree", "prune", json!({}));
+    assert_eq!(v["err"], "unknown_method", "{v}");
+    let v = call_cap(&mut r, "test.needsui", "host.worktree", "list", json!({"repo_root": repo.to_str().unwrap()}));
+    assert_eq!(v["err"], "denied", "{v}");
+    let v = call_cap(&mut r, "test.prov", "host.nothing", "list", json!({}));
+    assert_eq!(v["err"], "unknown_cap", "{v}");
+    r.note("RESULT host.worktree：写了 uses 的 list 到 1 个主工作区；不是仓库回 not_repo；没写 uses 的回 denied；不认识的能力回 unknown_cap");
+    // 用户放进来的：清单多写了、没问过人的，一样写了 uses 也不行
+    let ask_repo = json!({"repo_root": repo.to_str().unwrap()});
+    let v = call_cap(&mut r, "test.ulate", "host.worktree", "list", ask_repo.clone());
+    assert_eq!(v["err"], "denied", "{v}");
+    assert_eq!(entry(&list(&mut r), "u/ulate").unwrap()["uses_changed"], true);
+    let from = r.all().len();
+    r.cmd("disable test.ulate");
+    wait_state(&r, "u/ulate", "stopped", from, 5000);
+    // 两个都要先问，确认框里写着这一项；照确认框那一份启用以后用得上
+    for (id, key) in [("test.uwt", "u/uwt"), ("test.ulate", "u/ulate")] {
+        let l = list(&mut r);
+        let e = entry(&l, key).unwrap();
+        let text = e["ask"]["text"].as_str().unwrap_or("").to_string();
+        assert_eq!(text.lines().last(), Some("会用：新建和删除 git 工作区"), "{id}：{text}");
+        let (from, copy) = (r.all().len(), e["copy"].as_str().unwrap().to_string());
+        r.cmd(&format!("enable_copy {id} {copy}"));
+        wait_state(&r, key, "running", from, 5000);
+        let v = call_cap(&mut r, id, "host.worktree", "list", ask_repo.clone());
+        assert_eq!(v["full"]["ok"]["list"].as_array().map(|a| a.len()), Some(1), "{id}：{v}");
+        let rec: Value = serde_json::from_str(&r.file("settings.json")).unwrap();
+        assert_eq!(rec["plugins"][id]["uses"], json!(["host.worktree"]));
+    }
+    r.note("RESULT 用户插件要 host.worktree：没问过人的回 denied；确认框写着「会用：新建和删除 git 工作区」，照它启用以后能 list");
+    r.finish();
+}
+
 /// 任务 23（R1-2）：确认框的 `copy` 要核对磁盘上现在这一份。没启用过的用户插件 `test.a`（作者甲）记下 `copy`；
 /// 把整个文件夹换成同路径、同 id、作者乙的另一份，下一次扫描以前（文件通知要静 300 毫秒才扫）带旧 `copy` 启用：
 /// 回 `changed`，不启用、不起进程。核对这一次回话确实在扫描以前到（不然没造出先后，算失败）。

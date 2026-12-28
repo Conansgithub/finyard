@@ -1,4 +1,4 @@
-//! 带界面的角色（任务 12），界面文件在 `crates/finyard-plugins/testui/`。用小库写；故意不守规矩的消息用 `send` 直接发，绕过小库自己的核对。
+//! 带界面的测试辅助角色。用小库写；故意不守规矩的消息用 `send` 直接发，绕过小库自己的核对。
 use finyard_plugin::proto::{ListOp, PluginMsg};
 use finyard_plugin::serde_json::{Value, json};
 use finyard_plugin::{App, Sender};
@@ -40,7 +40,7 @@ fn items(n: usize) -> Vec<Value> {
     (0..n).map(|i| json!({"i": i, "t": ""})).collect()
 }
 
-/// 调用方经属性设输入框的字（任务 15 补一轮的追加）：`flood` 设 1 万个汉字；打的字含「错」就设调用方的错；打招呼。
+/// 调用方经属性设输入框的字：`flood` 设 1 万个汉字；打的字含「错」就设调用方的错；打招呼。
 pub fn longset() {
     App::new(())
         .on("flood", |_, cx, view, _| cx.set(view, "preset", "汉".repeat(10_000)))
@@ -70,6 +70,24 @@ pub fn form() {
             *k += 1;
             cx.set(view, "got", format!("view={view} n={k}"))
         })
+        // 结论写进插件日志（视图关了以后 echo 设不上），开着就也写进 echo
+        .on("pickfile", |_, cx, view, _| {
+            cx.pick_file(view, "选一个文件", None, move |_, cx, r| {
+                eprintln!("PICKED file view={view} {r:?}");
+                let _ = cx.set(view, "echo", format!("file:{r:?}"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .on("pickfolder", |_, cx, view, _| {
+            cx.pick_folder(view, "选一个文件夹", None, move |_, cx, r| {
+                eprintln!("PICKED folder view={view} {r:?}");
+                let _ = cx.set(view, "echo", format!("folder:{r:?}"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .on("whereami", |_, cx, view, _| cx.set(view, "echo", format!("pane={:?}", cx.pane_of(view))))
         .on("types", |_, cx, view, _| {
             cx.set(view, "count", 42)?;
             cx.set(view, "ratio", 1.5)?;
@@ -134,7 +152,7 @@ fn raw_set(tx: &Sender, view: u64, name: &str, value: Value) {
     });
 }
 
-/// 任务 18（审查 4-4）：第一代的视图一开，连发 1 万条 `set`，名字各不相同、都在 Bridge 里没有、每个 200 多字节。
+/// 第一代的视图一开，连发 1 万条 `set`，名字各不相同、都在 Bridge 里没有、每个 200 多字节。
 /// 每条之间停 1 毫秒（不超速率）。发完往标准错误写 `BADNAMES_DONE`。之后的一代（数据目录里有记号）不发。
 pub fn badnames() {
     App::new(())
@@ -218,7 +236,7 @@ pub fn stale() {
         .run();
 }
 
-/// 确认框、通知条（任务 13）。`ask` 发各种确认框，`note` 发各种通知条；回答写回成属性，也写进日志（标准错误）。
+/// 确认框、通知条。`ask` 发各种确认框，`note` 发各种通知条；回答写回成属性，也写进日志（标准错误）。
 pub fn asker() {
     use finyard_plugin::Answer;
     use finyard_plugin::proto::Level;
@@ -269,7 +287,7 @@ pub fn asker() {
                 "none" => ("没有按钮", &[], None, None),
                 "danger" => ("删除这一行？", &["删除", "取消"], Some(0), Some(1)),
                 "nocancel" => ("要继续吗？", &["是", "否"], None, None),
-                // 任务 18：只有一个按钮、又是危险的；cancel 指向危险按钮
+                // 只有一个按钮、又是危险的；cancel 指向危险按钮
                 "dangeronly" => ("删除全部？", &["删除全部"], Some(0), None),
                 "dangercancel" => ("删除这一行？", &["删除", "保留"], Some(0), Some(0)),
                 _ => ("要保存吗？", &["好", "算了"], None, Some(1)),

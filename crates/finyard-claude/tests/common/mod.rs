@@ -91,14 +91,7 @@ impl H {
             }
         })
         .to_string();
-        let ex: Vec<String> = vec![
-            "--model".into(),
-            model,
-            "--settings".into(),
-            settings,
-            "--max-budget-usd".into(),
-            "0.2".into(),
-        ];
+        let ex: Vec<String> = vec!["--model".into(), model, "--settings".into(), settings, "--max-budget-usd".into(), "0.2".into()];
         let t = Timing {
             idle_stop,
             ..Default::default()
@@ -157,6 +150,7 @@ impl H {
                 });
                 f
             }),
+            reap: None,
         };
         let agent = Agent::start(
             cfg,

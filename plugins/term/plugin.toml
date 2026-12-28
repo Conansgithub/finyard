@@ -1,0 +1,17 @@
+id = "finyard.term"
+name = "终端"
+version = "0.1.0"
+protocol = 1
+description = "终端。中文输入、选中复制、粘贴、往回翻。上方窄栏换成 SSH 插件里的主机，开远程终端。"
+author = "finyard"
+# 远程终端：借 SSH 插件的连接
+uses = ["ssh.shell"]
+
+[process]
+exec = "bin/finyard-term"
+detached = "keep"
+
+[ui]
+mode = "declarative"
+min_width = 200
+min_height = 120

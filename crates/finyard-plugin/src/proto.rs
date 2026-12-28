@@ -90,6 +90,9 @@ pub enum HostMsg {
         view: u64,
         w: u32,
         h: u32,
+        /// 「布局号-分区号」。老的主程序不带
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<String>,
     },
     ViewResize {
         view: u64,
@@ -122,10 +125,13 @@ pub enum HostMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// 带 `"conn":true` 的是转交连接的回包，只走通道、带着连接。
     Reply {
         id: u64,
         #[serde(flatten)]
         result: Outcome,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        conn: bool,
     },
     /// 文件夹选择框的回答（R2）。`path` 是 `null` 时看 `reason`：`cancel`、`busy`、`view_closed`、`invalid`。
     PickResult {
@@ -156,14 +162,62 @@ pub enum HostMsg {
         state: String,
     },
     /// 有人调你（提供方收，P2）。`id` 是核心编的号；订阅多带 `"sub":true`。
+    /// `from_gen` 是使用方的代次，核心填；要连接的多带 `"conn":true`，只走通道、带着连接的一头。
     Serve {
         id: u64,
         from: String,
+        #[serde(default)]
+        from_gen: u64,
         cap: String,
         method: String,
         args: Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sub: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        conn: bool,
+    },
+    /// 画布的物理像素宽高和缩放倍数。
+    CanvasGeom {
+        view: u64,
+        name: String,
+        w: u32,
+        h: u32,
+        scale: f64,
+    },
+    /// 回 `canvas_size`（W2）。成功的经通道带着共享内存的描述符来，带 `buf` 和段的几何；失败的经标准输入来，带 `err`、`text`。
+    CanvasBuf {
+        view: u64,
+        name: String,
+        req: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        buf: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        w: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        h: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row_h: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        err: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// 一帧的结局（W2）。`ok` 是 `false` 时 `why`：`bad`、`busy`、`stale`、`closed`。
+    CanvasAck {
+        view: u64,
+        name: String,
+        buf: u64,
+        seq: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    /// 关之前问一声（W3）：插件回 `close_guard`，同样的 `view`、`req`。
+    CloseCheck {
+        view: u64,
+        req: u64,
     },
 }
 
@@ -174,6 +228,9 @@ pub enum PluginMsg {
     Hello {
         protocol: u32,
         sdk: String,
+        /// 关的时候愿意被问（W3 `on_close_check`）
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        close_check: bool,
     },
     Pong {
         n: u64,
@@ -188,6 +245,11 @@ pub enum PluginMsg {
         name: String,
         #[serde(flatten)]
         op: ListOp,
+    },
+    /// 声明式界面：整棵树（`docs/decl-ui.md`）。只给清单里写了 `[ui] mode = "declarative"` 的插件。
+    Ui {
+        view: u64,
+        root: Value,
     },
     ViewReady {
         view: u64,
@@ -208,7 +270,7 @@ pub enum PluginMsg {
         level: Level,
         text: String,
     },
-    /// 请主程序弹系统的选择框（R2）。`kind` 第 2 步只有 `folder`。
+    /// 请主程序弹系统的选择框（R2）。`kind`：`folder`；加了 `file`。
     Pick {
         req: u64,
         view: u64,
@@ -218,7 +280,7 @@ pub enum PluginMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<String>,
     },
-    /// 带 `to` 是调插件（P2），不带是调核心（C9）。
+    /// 带 `to` 是调插件（P2），不带是调核心（C9）。带 `"conn":true` 是要一条转交的连接。
     Call {
         id: u64,
         cap: String,
@@ -226,14 +288,18 @@ pub enum PluginMsg {
         to: Option<String>,
         method: String,
         args: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        conn: bool,
     },
-    /// 订阅（使用方发，P2）。`id` 和 `call` 的用同一个号段。
+    /// 订阅（使用方发，P2）。`id` 和 `call` 的用同一个号段。`conn` 只为了认出来回 `bad_args`（订阅不能要连接，V3）。
     Sub {
         id: u64,
         cap: String,
         to: String,
         method: String,
         args: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        conn: bool,
     },
     /// 不要这个订阅了（使用方发，不带 `reason`），或者提供方结束一个订阅（带 `reason`）。
     Unsub {
@@ -252,6 +318,41 @@ pub enum PluginMsg {
         sub: u64,
         name: String,
         data: Value,
+    },
+    /// 要一段共享内存当画布（W2）。`req` 插件自己编，回答原样带回。
+    CanvasSize {
+        view: u64,
+        name: String,
+        req: u64,
+        w: u32,
+        h: u32,
+        row_h: u32,
+    },
+    /// 一帧（W2）：`rows` 是画了的条号，`set` 是和画面一起变的属性。主程序的读线程直接认，不进收进队列。
+    CanvasFrame {
+        view: u64,
+        name: String,
+        buf: u64,
+        seq: u64,
+        rows: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        set: Map<String, Value>,
+    },
+    /// 写剪贴板（W3）：`token` 是人按 ⌘C 时主程序给的凭条号。
+    Clip {
+        view: u64,
+        token: u64,
+        text: String,
+    },
+    /// 回 `close_check`（W3）。`text` 是 `null`：这一刻没有在跑的；`unknown`：查不出。
+    CloseGuard {
+        view: u64,
+        req: u64,
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unknown: bool,
     },
 }
 

@@ -29,6 +29,16 @@ use std::time::{Duration, Instant};
 
 const HANDSHAKE: Duration = Duration::from_millis(1500);
 const RECOVER: Duration = Duration::from_secs(3);
+/// 握手完、等界面报「到位」的：3 秒截止，多等 200 毫秒再判，给界面那边已经画完、还在排队的 `Arrived`。
+/// 到位不到位按 `Arrived` 带的时刻和截止比，余量只给排队用。
+const ARRIVE_GRACE: Duration = Duration::from_millis(200);
+/// 收掉自己起的后台进程。不经界面：读线程交给插件表核对，再交给这一代自己的跟的线程。
+pub const PROCS_CAP: &str = "host.procs";
+
+/// 「3 秒内没恢复」什么时候判。
+fn recover_due(p: &Plug) -> Option<Instant> {
+    p.recover_by.map(|t| if p.handshaken { t + ARRIVE_GRACE } else { t })
+}
 const PING_EVERY: Duration = Duration::from_secs(1);
 const PONG_LATE: Duration = Duration::from_secs(3);
 const BYE_WAIT: Duration = Duration::from_secs(1);
@@ -43,12 +53,12 @@ const REG_WAIT_MAX: Duration = Duration::from_secs(20);
 const DONE_WAIT: Duration = Duration::from_secs(6);
 /// 管家到点没回：自己杀掉看门进程以后，最多等它退出这么久（R2-1）。所以一代从根进程退出到回收最多晚 6 + 2 = 8 秒
 const WATCHER_KILL_WAIT: Duration = Duration::from_secs(2);
-/// 还没回的 ping 最多记这么多条（审查 1-8）
+/// 还没回的 ping 最多记这么多条
 const PING_KEEP: usize = 16;
-/// 收尾线程起不来时，隔多久再起一次（审查 1-7）
+/// 收尾线程起不来时，隔多久再起一次
 const STOPPER_RETRY: Duration = Duration::from_millis(100);
 
-/// 起一个插件要的东西。找插件、读清单是任务 11 的事，这里直接给。
+/// 起一个插件要的东西。找插件、读清单是的事，这里直接给。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub id: String,
@@ -57,6 +67,8 @@ pub struct Spec {
     pub args: Vec<String>,
     /// 带界面的插件：崩溃、重启后的「到位」不算到握手完，要等调用方报 [`Request::Arrived`]（D4）。
     pub wait_arrival: bool,
+    /// 跟住后代（清单的 `detached = "reap"`，默认）。`false` 是 `keep`：照第 1 步，什么都不变。
+    pub track: bool,
 }
 
 /// B3 里和进程有关的几种。
@@ -81,13 +93,18 @@ pub enum Request {
     /// 换主题：以后的 `hello` 带新的；给每个握手完的插件发一条 `theme`（C2）。
     Theme(Map<String, Value>),
     /// 这一代的每个视图都画出来了（D4 的「到位」）。不是当前这一代就不管。
+    /// `at`：画完的那一刻。核心拿它和截止比，不拿收到的时刻比。
     Arrived {
         id: String,
         generation: u64,
+        at: Instant,
     },
+    /// 只给测试用：核心线程睡到这一刻，模拟它正忙。
+    #[doc(hidden)]
+    TestStall(Instant),
 }
 
-/// 事件交给谁。调用方的通道之外，核心自己的插件表也要看（任务 11）。
+/// 事件交给谁。调用方的通道之外，核心自己的插件表也要看。
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// 时间都是单调钟毫秒（`procinfo::mono_ms`），测试程序能对。
@@ -110,11 +127,14 @@ pub enum Event {
         generation: u64,
         ms: f64,
     },
-    /// `ms`：从放行到握手完。
+    /// `ms`：从放行到握手完。`dir`：这一代是从哪个文件夹起的。
+    /// `close_check`：`hello` 里说了关的时候愿意被问（W3）。
     Handshake {
         id: String,
         generation: u64,
         ms: f64,
+        dir: PathBuf,
+        close_check: bool,
     },
     /// `ms`：从放行到第一个 `pong`。
     FirstPong {
@@ -138,6 +158,12 @@ pub enum Event {
         at: f64,
         status: String,
     },
+    /// 跟后代出的问题：跟丢、表满、收不掉这类。插件表记进 `health` 的 `track`。
+    Track {
+        id: String,
+        generation: u64,
+        why: String,
+    },
     /// 主程序这边的先冻后杀（D5）的结果。
     Reaped {
         ids: Vec<String>,
@@ -158,12 +184,13 @@ enum Internal {
     StartFailed(Arc<Gen>, String),
     Hello(Arc<Gen>, u64),
     Pong(Arc<Gen>, u64),
-    /// 心跳定时器判出来的：true 没响应，false 回来了。管家核对代次后才发出去（审查 1-4）
+    /// 心跳定时器判出来的：true 没响应，false 回来了。管家核对代次后才发出去
     Health(Arc<Gen>, bool),
     /// 意外结束：管道关了、写失败、发得太多、不读输入
     End(Arc<Gen>, String),
     Warn(Arc<Gen>, &'static str),
     Exited(Arc<Gen>, Instant, String),
+    Track(Arc<Gen>, String),
     TotalOver,
     Keeper(WatcherEvent),
     Stopped,
@@ -255,6 +282,27 @@ impl Drop for Held {
 /// 读线程直接交给插件表的消息（插件给插件那几种）：插件、代次、消息、占着的配额。
 pub type Route = Arc<dyn Fn(String, u64, PluginMsg, Held) + Send + Sync>;
 
+/// 读线程交给主程序的画布帧（W2）：插件、代次、整条消息、占着的配额。认不出返回 `false`（读线程回 `warn` `canvas`）。
+/// 在读线程上调：要快，不等界面线程。
+pub type CanvasHook = Arc<dyn Fn(&str, u64, Value, Held) -> bool + Send + Sync>;
+
+impl Held {
+    /// 发给这一条来自的那一代（W2 的 `canvas_ack`）。那一代在结束就不发；发出队列满了照 C7 结束它。
+    pub fn send(&self, msg: &HostMsg) {
+        if self.g.ending() {
+            return;
+        }
+        if !self.g.push(msg) {
+            let _ = self.g.ctx.tx.send(Internal::End(self.g.clone(), "不读输入".into()));
+        }
+    }
+
+    /// 那一代还活着（没在结束）。
+    pub fn alive(&self) -> bool {
+        !self.g.ending()
+    }
+}
+
 #[derive(Default)]
 struct Ping {
     active: bool,
@@ -268,7 +316,7 @@ struct Ping {
 }
 
 impl Ping {
-    /// 放了一个 ping。只留最近 `PING_KEEP` 条：再早的并进最早那一条，时刻用最早的（审查 1-8）。
+    /// 放了一个 ping。只留最近 `PING_KEEP` 条：再早的并进最早那一条，时刻用最早的。
     /// 并进去的都是十几秒前发的，早就超过 3 秒，判不判没响应和全留着一样；回了它们之后的 pong 才会清掉这一条。
     fn sent(&mut self, n: u64, at: Instant) {
         self.outstanding.push_back((n, at));
@@ -344,7 +392,7 @@ struct Gen {
     out_eof: AtomicBool,
     /// 握手事件已经发出去了。之后 `pop_msg` 才给这一代的消息：调用方先知道有这一代，再收到它的消息
     shaken: AtomicBool,
-    /// 配 `end` 这把锁：握手有了结论（`shaken` 或转入结束）时叫醒读线程（审查 07-p1-1）
+    /// 配 `end` 这把锁：握手有了结论（`shaken` 或转入结束）时叫醒读线程
     shake_cv: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
     reaped_at: OnceLock<Instant>,
@@ -352,6 +400,14 @@ struct Gen {
     drops: Drops,
     /// `hello` 里带的是第几版主题。握手时不是最新的就补发一条 `theme`
     theme_ver: u64,
+    /// 递描述符的通道，主程序这头。起闸门时放进来，取消管道关的时候一起关
+    chan: Mutex<Option<OwnedFd>>,
+    /// 给跟的线程交命令
+    track: Arc<crate::track::Ctl>,
+    /// 有一个 `reap` 在办：同一代同时只办一个
+    reaping: AtomicBool,
+    /// `hello` 里带了 `close_check`（W3）
+    close_check: AtomicBool,
 }
 
 /// 各处共用的。
@@ -365,6 +421,8 @@ struct Ctx {
     limits: Limits,
     /// 插件给插件的消息交给谁（插件表）。没设的话这几种照别的消息走收进队列
     route: OnceLock<Route>,
+    /// 画布的帧交给谁（主程序，W2）
+    canvas: OnceLock<CanvasHook>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -404,6 +462,10 @@ impl Gen {
             stuck: AtomicBool::new(false),
             drops: Drops::default(),
             theme_ver,
+            chan: Mutex::new(None),
+            track: Arc::default(),
+            reaping: AtomicBool::new(false),
+            close_check: AtomicBool::new(false),
         })
     }
 
@@ -433,7 +495,7 @@ impl Gen {
     fn begin_end(&self, why: &str) -> bool {
         let mut e = lock(&self.end);
         if let Some(old) = e.as_ref() {
-            // 锁里只复制原因，放了锁再写日志：写日志慢不挡查 `ending()` 的界面线程（审查 r2-q5-7）
+            // 锁里只复制原因，放了锁再写日志：写日志慢不挡查 `ending` 的界面线程
             let old = old.reason.clone();
             drop(e);
             self.say(&format!("已经在结束（{old}），又来一次：{why}"));
@@ -552,6 +614,7 @@ impl Gen {
     /// 关掉取消管道的写端：读、写、日志三个线程都看到读到结尾（D2）。
     fn cancel(&self) {
         lock(&self.cancel_w).take();
+        lock(&self.chan).take();
     }
 
     /// 读线程分出去一条（交给插件表）：占着收进配额，不进队列。返回同 [`Gen::enqueue`]。
@@ -568,11 +631,11 @@ impl Gen {
     }
 
     /// 读线程把一条放进收进队列。返回（这一代超了没有，全部插件的合计）；这一代已经在结束就不收，返回 None。
-    /// 看结束、放进去、加合计都在收进队列这把锁里（审查 1-5、3-2）：转入结束时清空、取走时减合计也拿这把锁，
+    /// 看结束、放进去、加合计都在收进队列这把锁里：转入结束时清空、取走时减合计也拿这把锁，
     /// 所以清空以后不会再进来一条没人减的，合计也不会先减后加、减成负的。
     fn enqueue(&self, m: PluginMsg, sz: usize) -> Option<(bool, usize)> {
         let lim = &self.ctx.limits;
-        // 任务 25（T1）：钩子在拿锁以前。看结束要在锁里：挪到这里（锁外）的话，钩子这时结束、清空，后面照样放进去
+        // （T1）：钩子在拿锁以前。看结束要在锁里：挪到这里（锁外）的话，钩子这时结束、清空，后面照样放进去
         #[cfg(test)]
         tests::run(&tests::BEFORE_LOCK);
         let r = {
@@ -659,6 +722,7 @@ impl Host {
             stuck: AtomicUsize::new(0),
             limits: Limits::DEFAULT,
             route: OnceLock::new(),
+            canvas: OnceLock::new(),
         });
         std::fs::create_dir_all(root.join("logs"))?;
         let ktx = tx.clone();
@@ -706,13 +770,50 @@ impl Host {
         }
     }
 
+    /// 经通道递一个描述符和它的消息。不等：成功就是两样都进了插件的内核缓冲；
+    /// 失败当场返回，什么都没递过去，这一代照常（由调用的地方处理）。`fd` 调用方自己关。
+    /// 这一代不在、在结束、还没放行：`NotFound`。
+    pub fn send_fd(&self, id: &str, generation: u64, msg: &HostMsg, fd: std::os::fd::BorrowedFd) -> std::io::Result<()> {
+        let g = self
+            .live_gen(id, generation)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "这一代不在"))?;
+        let line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+        let ch = lock(&g.chan);
+        let c = ch.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "通道关了"))?;
+        finyard_plugin::chan::send(c.as_fd(), &line, fd)
+    }
+
+    /// `host.procs` 的 `reap`：交给这一代自己的跟的线程，办完它自己回 `reply`。
+    /// 同一代已经有一个在办：`Err("busy")`；这一代不在、没在跟（`keep`）：`Err("not_found")`。
+    pub fn procs_reap(&self, id: &str, generation: u64, call: u64, pid: i32, uid: u64) -> Result<(), &'static str> {
+        let g = self.live_gen(id, generation).ok_or("not_found")?;
+        if g.reaping.swap(true, Ordering::SeqCst) {
+            return Err("busy");
+        }
+        if !g.track.push(crate::track::ReapCmd { call, pid, uid }) {
+            g.reaping.store(false, Ordering::SeqCst);
+            return Err("not_found");
+        }
+        Ok(())
+    }
+
+    /// 这一代有没有一个 `reap` 在办（P5 的 16 个里算它一个）。
+    pub fn reaping(&self, id: &str, generation: u64) -> bool {
+        self.live_gen(id, generation).is_some_and(|g| g.reaping.load(Ordering::SeqCst))
+    }
+
     /// 插件给插件的消息交给谁。起插件之前设，只能设一次。
     pub fn set_route(&self, r: Route) {
         let _ = self.ctx.route.set(r);
     }
 
+    /// 画布的帧交给谁（W2）。只能设一次；没设的话 `canvas_frame` 当成不认识的消息丢掉。
+    pub fn set_canvas_hook(&self, h: CanvasHook) {
+        let _ = self.ctx.canvas.set(h);
+    }
+
     fn live_gen(&self, id: &str, generation: u64) -> Option<Arc<Gen>> {
-        // 先复制出来、放了 `ctx.live` 再查 `ending()`：一代的 `end` 被拿着时不挡别的插件（审查 r2-q5-7）
+        // 先复制出来、放了 `ctx.live` 再查 `ending`：一代的 `end` 被拿着时不挡别的插件
         let g = lock(&self.ctx.live).iter().find(|g| g.id == id && g.generation == generation).cloned();
         g.filter(|g| !g.ending() && g.released.get().is_some())
     }
@@ -832,7 +933,7 @@ struct Sup {
     shutting_down: bool,
     keeper_closing: bool,
     stoppers: usize,
-    /// 收尾线程没起来的：隔一会儿再起（审查 1-7）
+    /// 收尾线程没起来的：隔一会儿再起
     stop_retry: Vec<(Instant, Vec<Arc<Gen>>, bool)>,
     last_summary: Instant,
     /// 同一个插件同一种 `warn` 每分钟最多回一次
@@ -846,6 +947,17 @@ impl Sup {
 
     fn run(mut self, rx: Receiver<Internal>) {
         loop {
+            // 先把已经排着的处理完再看到期的：「到位」已经排着时，不先判它超时。一次最多 1000 条，不饿着计时
+            for _ in 0..1000 {
+                match rx.try_recv() {
+                    Ok(m) => {
+                        if self.handle(m) {
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             let now = Instant::now();
             self.timers(now);
             if now - self.last_summary >= Duration::from_secs(1) {
@@ -870,7 +982,7 @@ impl Sup {
     fn next_timer(&self) -> Option<Instant> {
         self.plugs
             .values()
-            .flat_map(|p| [p.restart_at, p.recover_by, p.handshake_by])
+            .flat_map(|p| [p.restart_at, recover_due(p), p.handshake_by])
             .flatten()
             .chain(self.closes.iter().map(|(t, _)| *t))
             .chain(self.stop_retry.iter().map(|r| r.0))
@@ -898,7 +1010,7 @@ impl Sup {
                 }
             }
             let p = self.plugs.get_mut(&id).expect("刚列出来的");
-            if p.recover_by.is_some_and(|t| now >= t) {
+            if recover_due(p).is_some_and(|t| now >= t) {
                 p.recover_by = None;
                 p.handshake_by = None;
                 p.restart_at = None;
@@ -1003,7 +1115,7 @@ impl Sup {
                 } else {
                     "pong 回来了：在跑"
                 });
-                // 应用的那一刻核对代次：旧一代、在结束的那一代判出来的，丢掉（审查 1-4）
+                // 应用的那一刻核对代次：旧一代、在结束的那一代判出来的，丢掉
                 if !g.ending() && self.plugs.get(&g.id).is_some_and(|p| is_cur(p, &g)) {
                     let state = if late { State::Unresponsive } else { State::Running };
                     self.set_state(&g.id, g.generation, state);
@@ -1042,6 +1154,14 @@ impl Sup {
                     }
                 }
             }
+            Internal::Track(g, why) => {
+                g.say(&format!("跟后代：{why}"));
+                self.emit(Event::Track {
+                    id: g.id.clone(),
+                    generation: g.generation,
+                    why,
+                });
+            }
             Internal::Exited(g, at, status) => {
                 if !g.ending() {
                     self.end_gen(&g, &format!("进程退出（{status}）"), true, None);
@@ -1060,7 +1180,7 @@ impl Sup {
                 if let Some(d) = test_total_over_delay() {
                     std::thread::sleep(d);
                 }
-                // 合计超了：结束还没应用字节数最多的那个插件（C5）。排着的旧通知不算数，处理时重新看合计（审查 3-3）：
+                // 合计超了：结束还没应用字节数最多的那个插件（C5）。排着的旧通知不算数，处理时重新看合计
                 // 前面一条已经结束了一个、合计降下来了，这一条就什么都不做
                 if self.ctx.total_inbox.load(Ordering::Relaxed) as u64 > self.ctx.limits.inbox_total_bytes {
                     let live = lock(&self.ctx.live).clone();
@@ -1197,14 +1317,16 @@ impl Sup {
                 // 多个插件一起收：一个收尾线程，三步对全部插件同时做，共用一个截止（D5）
                 self.spawn_stopper(fresh, true);
             }
-            Request::Arrived { id, generation } => {
+            Request::Arrived { id, generation, at } => {
                 if let Some(p) = self.plugs.get_mut(&id)
                     && p.handshaken
                     && p.cur.as_ref().is_some_and(|g| g.generation == generation)
+                    && p.recover_by.is_none_or(|t| at <= t)
                 {
                     p.recover_by = None;
                 }
             }
+            Request::TestStall(t) => std::thread::sleep(t.saturating_duration_since(Instant::now())),
             Request::Theme(theme) => {
                 let live = lock(&self.ctx.live).clone();
                 for g in live.iter().filter(|g| g.shaken.load(Ordering::SeqCst) && !g.ending()) {
@@ -1280,6 +1402,7 @@ impl Sup {
         }
         p.handshaken = true;
         p.handshake_by = None;
+        let dir = p.spec.dir.clone();
         // 带界面的插件「到位」要等视图画出来（D4），由调用方报 Arrived；别的算到握手完
         if !p.spec.wait_arrival {
             p.recover_by = None;
@@ -1295,6 +1418,8 @@ impl Sup {
             id: g.id.clone(),
             generation: g.generation,
             ms,
+            dir,
+            close_check: g.close_check.load(Ordering::SeqCst),
         });
         self.set_state(&g.id.clone(), g.generation, State::Running);
         // 起这一代之后换过主题：hello 里的是旧的，补发（C2）
@@ -1383,7 +1508,7 @@ impl Sup {
         match r {
             Ok(_) => self.stoppers += 1,
             Err(e) => {
-                // 这一代已经标了「在结束」，再点停用、重启都不会再安排：不能丢，隔一会儿再起（审查 1-7）
+                // 这一代已经标了「在结束」，再点停用、重启都不会再安排：不能丢，隔一会儿再起
                 crate::log::log(&format!("起不了收尾线程：{e}；{} 毫秒后再起", STOPPER_RETRY.as_millis()));
                 for g in &gens {
                     g.say(&format!("起不了收尾线程：{e}，过一会儿再起"));
@@ -1442,6 +1567,44 @@ struct StartJob {
     keeper: KeeperHandle,
     deadline: Option<Instant>,
     hello: HostMsg,
+}
+
+/// 跟的线程往外说的事，落到这一代、看门管家、管家线程上。
+struct GenSink {
+    g: Arc<Gen>,
+    keeper: KeeperHandle,
+}
+
+impl crate::track::Sink for GenSink {
+    fn dreg(&self, pid: i32, uid: u64) {
+        self.g.say(&format!("后代 {pid}（编号 {uid}）脱离了，交给看门进程登记"));
+        self.keeper.send(KMsg::DReg(pid, uid));
+    }
+
+    fn ddone(&self, pid: i32, uid: u64) {
+        self.keeper.send(KMsg::DDone(pid, uid));
+    }
+
+    fn confirmed(&self, pid: i32, uid: u64) -> bool {
+        self.keeper.dconfirmed(pid, uid)
+    }
+
+    fn problem(&self, why: &str) {
+        let _ = self.g.ctx.tx.send(Internal::Track(self.g.clone(), why.to_string()));
+    }
+
+    fn reply(&self, call: u64, r: Result<Value, (&'static str, String)>) {
+        let result = match r {
+            Ok(v) => finyard_plugin::proto::Outcome::Ok(v),
+            Err((code, text)) => finyard_plugin::proto::Outcome::Err(finyard_plugin::proto::CallError {
+                code: code.into(),
+                text: Some(text),
+            }),
+        };
+        self.g.say(&format!("host.procs reap 回 {call}：{result:?}"));
+        self.g.push(&HostMsg::Reply { id: call, result, conn: false });
+        self.g.reaping.store(false, Ordering::SeqCst);
+    }
 }
 
 impl StartJob {
@@ -1515,6 +1678,19 @@ impl StartJob {
             return fail(&mut child, why, Some(ident));
         }
 
+        // 跟住后代：登记成功之后、写 `go` 之前挂上根。挂不上明确降级：照第 1 步等退出，这一代不跟
+        let sink = GenSink {
+            g: g.clone(),
+            keeper: self.keeper.clone(),
+        };
+        let mut tracker = None;
+        if self.spec.track {
+            match crate::track::Tracker::start(pid, g.track.clone(), &sink) {
+                Ok(t) => tracker = Some(t),
+                Err(e) => crate::track::Sink::problem(&sink, &format!("这一代不跟：{e}")),
+            }
+        }
+
         // 放行：插件读到的第一行就是 hello
         let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return fail(&mut child, "管道不全".into(), Some(ident));
@@ -1564,14 +1740,21 @@ impl StartJob {
         g.push(&self.hello);
         let _ = tx.send(Internal::Released(g.clone()));
 
-        // 等根进程退出，先不回收；退出后立刻对进程组发 SIGKILL，删登记，然后才回收（D2）
-        reap::wait_exit_no_reap(pid);
-        let at = Instant::now();
+        // 等根进程退出，先不回收；退出后立刻对进程组发 SIGKILL，收后代，删登记，然后才回收
+        let at = match tracker.as_mut() {
+            Some(t) => t.run(),
+            None => {
+                reap::wait_exit_no_reap(pid);
+                Instant::now()
+            }
+        };
         {
             let _reaped = lock(&g.reaped);
             reap::sigpg(pid, libc::SIGKILL);
         }
-        // 先删登记、后回收（D5，审查 1-1）：看门进程说删了才回收。等的时候根进程还是僵尸，进程号还占着
+        let track_done = tracker.as_mut().map(|t| t.finish(at));
+        drop(tracker);
+        // 先删登记、后回收：看门进程说删了才回收。等的时候根进程还是僵尸，进程号还占着
         let status = if !self.unregister(ident) {
             // 没法确认看门进程手里没有它的登记：不回收，见 wait_done
             let _ = g.reaped_at.set(Instant::now());
@@ -1593,6 +1776,10 @@ impl StartJob {
         while !g.out_eof.load(Ordering::SeqCst) && t.elapsed() < Duration::from_millis(100) {
             std::thread::sleep(Duration::from_millis(1));
         }
+        let status = match track_done {
+            Some(d) => format!("{status}；{}", d.line()),
+            None => status,
+        };
         let _ = tx.send(Internal::Exited(g, at, status));
     }
 
@@ -1652,7 +1839,27 @@ impl StartJob {
                 cmd.env_remove(k);
             }
         }
-        cmd.spawn()
+        // 测试入口：闸门列描述符时第几次调用失败。闸门换成插件之前自己删掉这个变量
+        if let Ok(n) = std::env::var("FINYARD_TEST_GATE_LIST_FAIL") {
+            cmd.env("FINYARD_GATE_TEST_LIST_FAIL", n);
+        }
+        // 递描述符的通道：插件那头在子进程里放到 3 号
+        let (host_end, plug_end) = finyard_plugin::chan::pair()?;
+        let pfd = plug_end.as_raw_fd();
+        cmd.env(finyard_plugin::chan::ENV, "3");
+        // SAFETY: fork 之后、exec 之前只调 dup2、fcntl。
+        unsafe {
+            cmd.pre_exec(move || {
+                // 本来就在 3 号时 dup2(3, 3) 不清「执行时关闭」，要自己清
+                let r = if pfd == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(pfd, 3) };
+                if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        let child = cmd.spawn();
+        drop(plug_end);
+        let child = child?;
+        *lock(&self.g.chan) = Some(host_end);
+        Ok(child)
     }
 }
 
@@ -1772,6 +1979,7 @@ fn read_loop(g: &Arc<Gen>, out: OwnedFd) {
             match t.as_str() {
                 "hello" => {
                     let p = v.get("protocol").and_then(Value::as_u64).unwrap_or(0);
+                    g.close_check.store(v.get("close_check") == Some(&Value::Bool(true)), Ordering::SeqCst);
                     let _ = tx.send(Internal::Hello(g.clone(), p));
                     said_hello = true;
                     continue;
@@ -1784,12 +1992,57 @@ fn read_loop(g: &Arc<Gen>, out: OwnedFd) {
                 }
                 _ => {}
             }
+            // 画布的一帧（W2）不进收进队列：读线程经主程序挂的钩子认，核心不碰像素
+            if t == "canvas_frame"
+                && let Some(hook) = g.ctx.canvas.get()
+            {
+                if said_hello && !g.shaken.load(Ordering::SeqCst) {
+                    g.wait_shake();
+                }
+                if !g.shaken.load(Ordering::SeqCst) {
+                    g.drops.early.fetch_add(1, Ordering::Relaxed);
+                    warn("early");
+                    continue;
+                }
+                let Some((over, total)) = g.hold(l.len() + 1) else {
+                    g.drops.after_end.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let held = Held {
+                    g: g.clone(),
+                    sz: l.len() + 1,
+                    at: None,
+                };
+                if !hook(&g.id, g.generation, v, held) {
+                    warn("canvas");
+                }
+                if over {
+                    flooded = true;
+                    let _ = tx.send(Internal::End(g.clone(), "发得太多".into()));
+                } else if total as u64 > lim.inbox_total_bytes {
+                    let _ = tx.send(Internal::TotalOver);
+                }
+                continue;
+            }
             let m: PluginMsg = match serde_json::from_value(v) {
                 Ok(m) => m,
                 Err(_)
                     if !matches!(
                         t.as_str(),
-                        "set" | "list" | "view_ready" | "confirm" | "notify" | "call" | "sub" | "unsub" | "served" | "emit"
+                        "set"
+                            | "list"
+                            | "ui"
+                            | "view_ready"
+                            | "confirm"
+                            | "notify"
+                            | "call"
+                            | "sub"
+                            | "unsub"
+                            | "served"
+                            | "emit"
+                            | "canvas_size"
+                            | "clip"
+                            | "close_guard"
                     ) =>
                 {
                     g.drops.unknown.fetch_add(1, Ordering::Relaxed);
@@ -1805,10 +2058,11 @@ fn read_loop(g: &Arc<Gen>, out: OwnedFd) {
             let routed = matches!(
                 &m,
                 PluginMsg::Sub { .. } | PluginMsg::Unsub { .. } | PluginMsg::Served { .. } | PluginMsg::Emit { .. }
-            ) || matches!(&m, PluginMsg::Call { to: Some(_), .. });
+            ) || matches!(&m, PluginMsg::Call { to: Some(_), .. })
+                || matches!(&m, PluginMsg::Call { to: None, cap, .. } if cap == PROCS_CAP);
             let route = g.ctx.route.get().filter(|_| routed);
             if let Some(route) = route {
-                // 排在 hello 后面的：等管家对 hello 下了结论再看，不靠两个线程谁先跑（审查 07-p1-1）
+                // 排在 hello 后面的：等管家对 hello 下了结论再看，不靠两个线程谁先跑
                 if said_hello && !g.shaken.load(Ordering::SeqCst) {
                     g.wait_shake();
                 }
@@ -2045,25 +2299,25 @@ fn test_stop_pause() -> Option<Duration> {
     *D.get_or_init(|| test_ms("FINYARD_TEST_STOP_PAUSE_MS"))
 }
 
-/// 心跳定时器判出状态变化以后、交给管家之前停这么久（审查 1-4 的先后）。
+/// 心跳定时器判出状态变化以后、交给管家之前停这么久。
 fn test_tick_pause() -> Option<Duration> {
     static D: OnceLock<Option<Duration>> = OnceLock::new();
     *D.get_or_init(|| test_ms("FINYARD_TEST_TICK_PAUSE_MS"))
 }
 
-/// 管家握手时，发完 `Handshake`、标「握手完」之前停这么久（审查 07-p1-1 的先后）。
+/// 管家握手时，发完 `Handshake`、标「握手完」之前停这么久。
 fn test_hello_pause() -> Option<Duration> {
     static D: OnceLock<Option<Duration>> = OnceLock::new();
     *D.get_or_init(|| test_ms("FINYARD_TEST_HELLO_PAUSE_MS"))
 }
 
-/// 管家处理「合计超了」之前停这么久，让后面的「合计超了」排起来（审查 3-3 的先后）。
+/// 管家处理「合计超了」之前停这么久，让后面的「合计超了」排起来。
 fn test_total_over_delay() -> Option<Duration> {
     static D: OnceLock<Option<Duration>> = OnceLock::new();
     *D.get_or_init(|| test_ms("FINYARD_TEST_TOTAL_OVER_DELAY_MS"))
 }
 
-/// 前几次起收尾线程假装起不来（审查 1-7）。
+/// 前几次起收尾线程假装起不来。
 fn test_stopper_fail() -> bool {
     static N: OnceLock<AtomicUsize> = OnceLock::new();
     let n = N.get_or_init(|| AtomicUsize::new(std::env::var("FINYARD_TEST_STOPPER_FAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0)));
@@ -2079,11 +2333,11 @@ mod tests {
     type Hook = RefCell<Option<Box<dyn FnMut()>>>;
 
     thread_local! {
-        /// 读线程放进收进队列、放开锁以后马上调它：测试在这里插一步「界面线程取走」，造出审查 3-2 的先后
+        /// 读线程放进收进队列、放开锁以后马上调它：测试在这里插一步「界面线程取走」，造出3-2 的先后
         pub(super) static AFTER_ENQUEUE: Hook = RefCell::new(None);
-        /// 任务 23（C4）：放进队列以后、加合计以前
+        /// （C4）：放进队列以后、加合计以前
         pub(super) static BEFORE_ADD: Hook = RefCell::new(None);
-        /// 任务 25（T1）：拿收进队列的锁以前（错的写法在这之前看结束）
+        /// （T1）：拿收进队列的锁以前（错的写法在这之前看结束）
         pub(super) static BEFORE_LOCK: Hook = RefCell::new(None);
     }
 
@@ -2103,7 +2357,7 @@ mod tests {
         *ib = Inbox::default();
     }
 
-    /// 任务 23（C4）：读线程放进队列以后、加合计以前停 5 毫秒（钩子），另一个线程一直在取。
+    /// （C4）：读线程放进队列以后、加合计以前停 5 毫秒（钩子），另一个线程一直在取。
     /// 加合计在锁里，取的线程等着锁，合计不会先减后加、减成回绕的大数；最后是 0。
     #[test]
     fn total_never_wraps_with_concurrent_pop() {
@@ -2136,7 +2390,7 @@ mod tests {
         assert_eq!(host.ctx.total_inbox.load(Ordering::SeqCst), 0);
     }
 
-    /// 任务 23（C5）、任务 25（T1）：读线程拿收进队列的锁以前停住（钩子），另一个线程这时标结束、清空，清完钩子才放行。
+    /// （C5）、（T1）：读线程拿收进队列的锁以前停住（钩子），另一个线程这时标结束、清空，清完钩子才放行。
     /// 看结束在锁里：拿到锁看到已经在结束，不放进去，合计不留残值，队列是空的。
     /// 把看结束挪到锁外（钩子前面），这时看到的是「没在结束」，清空以后照样放进去：合计留 1000，队列里有一条。
     #[test]
@@ -2185,6 +2439,7 @@ mod tests {
             stuck: AtomicUsize::new(0),
             limits: Limits::DEFAULT,
             route: OnceLock::new(),
+            canvas: OnceLock::new(),
         });
         let log = Arc::new(Rotating::new(
             std::env::temp_dir().join(format!("fy-host-unit-{}.log", std::process::id())),
@@ -2209,7 +2464,7 @@ mod tests {
         }
     }
 
-    /// 审查 r2-q5-7（`mark_end`）：插件日志写得慢 500 毫秒时，又一次转入结束不能拿着 `g.end` 等日志，
+    /// r2-q5-7（`mark_end`）：插件日志写得慢 500 毫秒时，又一次转入结束不能拿着 `g.end` 等日志，
     /// 界面线程查这一代（`send`、`tick`、`pop_msg` 都查 `ending()`）不超过 5 毫秒。
     #[test]
     fn repeat_end_does_not_hold_end_while_logging() {
@@ -2237,7 +2492,7 @@ mod tests {
         assert!(took < Duration::from_millis(5), "界面线程等了 {took:?}");
     }
 
-    /// 审查 r2-q5-7（`live_gen`）：一代的 `g.end` 被拿着 500 毫秒时，有线程在查它；
+    /// r2-q5-7（`live_gen`）：一代的 `g.end` 被拿着 500 毫秒时，有线程在查它；
     /// 界面线程给另一个插件 `send` 不能跟着在 `ctx.live` 上等，不超过 5 毫秒。
     #[test]
     fn live_gen_does_not_hold_live_while_checking_end() {
@@ -2273,7 +2528,7 @@ mod tests {
         assert!(took < Duration::from_millis(5), "界面线程等了 {took:?}");
     }
 
-    /// 审查 1-5：这一代转入结束、收进队列清空以后，读线程再来一条不收，合计不留残值。
+    /// 1-5：这一代转入结束、收进队列清空以后，读线程再来一条不收，合计不留残值。
     #[test]
     fn enqueue_after_end_is_refused() {
         let (host, g, _rx) = rig();
@@ -2291,7 +2546,7 @@ mod tests {
         assert!(lock(&g.inbox).q.is_empty());
     }
 
-    /// 审查 3-2：放进去以后、读线程还没往下走，界面线程就把它取走了：合计不能被减成负的（回绕成很大的数）。
+    /// 3-2：放进去以后、读线程还没往下走，界面线程就把它取走了：合计不能被减成负的（回绕成很大的数）。
     #[test]
     fn total_never_wraps_when_popped_right_after_enqueue() {
         let (host, g, _rx) = rig();
@@ -2312,7 +2567,7 @@ mod tests {
         assert_eq!(host.ctx.total_inbox.load(Ordering::Relaxed), 0);
     }
 
-    /// 审查 1-8：一直不回 pong，还没回的 ping 记录有上限；判没响应用的最早时刻不变；回了以后照常清掉。
+    /// 1-8：一直不回 pong，还没回的 ping 记录有上限；判没响应用的最早时刻不变；回了以后照常清掉。
     #[test]
     fn outstanding_pings_are_capped() {
         let mut p = Ping::default();

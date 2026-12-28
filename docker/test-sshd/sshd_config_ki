@@ -1,0 +1,10 @@
+# 同 Dockerfile 里写的那份（容器内 2200 端口，只开键盘问答），finyard 加了最后一行（见 30-finyard-test.conf）
+Port 2200
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication yes
+PidFile /run/sshd-ki.pid
+PerSourcePenalties no

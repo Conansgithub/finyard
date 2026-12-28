@@ -1,17 +1,18 @@
 //! 小库的运行部分：接管标准输入输出、握手、主循环、发消息前先查上限、`call`。
 
+use crate::chan;
 use crate::proto::{CallError, Level, Limits, ListOp, Outcome, PluginMsg, json_len, p2p, rows, short_ok};
 use crate::proto::{HostMsg, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::ops::Deref;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -46,6 +47,10 @@ pub enum Error {
     BadName(String),
     /// 插件给插件的内容超了 192 KiB（P5）。
     TooLarge { bytes: u64, max: u64 },
+    /// 发出队列满了（`try_send`），这一条没发。
+    Full,
+    /// 要连接的调用（`call_to_conn`）回了 `ok`，却没带连接。
+    NoConn,
 }
 
 impl fmt::Display for Error {
@@ -62,6 +67,8 @@ impl fmt::Display for Error {
             Error::Closed => write!(f, "和主程序的管道断了"),
             Error::BadName(n) => write!(f, "名字不合规则：{n}"),
             Error::TooLarge { bytes, max } => write!(f, "内容 {bytes} 字节，上限 {max}"),
+            Error::Full => write!(f, "发出队列满了"),
+            Error::NoConn => write!(f, "回包没带连接"),
         }
     }
 }
@@ -97,11 +104,15 @@ pub struct Peer {
 pub struct Req {
     pub id: u64,
     pub from: String,
+    /// 使用方的代次：会话要绑在（`from`，`from_gen`）上
+    pub from_gen: u64,
     pub cap: String,
     pub method: String,
     pub args: Value,
     /// 是订阅：回 `ok` 就是接了，之后用 `emit(id, …)` 发事件
     pub sub: bool,
+    /// 要一条连接：处理函数里用 [`Ctx::take_fd`] 拿走它，回 `ok` 以后另一头交给使用方
+    pub conn: bool,
 }
 
 /// 提供方的处理函数怎么回。
@@ -157,12 +168,12 @@ struct SubState {
     /// 接通了的。读线程按 `wait`、`live` 决定哪些事件、`unsub` 往下交（P8）
     live: HashSet<u64>,
     /// 读线程已经交了断开（对方的 `unsub`，或者攒满了的 `slow`）、主循环还没处理到的号。
-    /// 主循环交订阅事件只认 `live` 和这里的，交 `on_unsub` 只认这里的；本地撤销三样都清，排着的全丢（审查 07-p1-5）
+    /// 主循环交订阅事件只认 `live` 和这里的，交 `on_unsub` 只认这里的；本地撤销三样都清，排着的全丢
     ended: HashSet<u64>,
 }
 
 impl SubState {
-    /// 本地不要了（`unsub` 或者超时撤销）：三样都清，排着的事件和断开都不交（审查 r2-q1-2）。
+    /// 本地不要了（`unsub` 或者超时撤销）：三样都清，排着的事件和断开都不交。
     fn drop_sub(&mut self, id: u64) {
         self.wait.remove(&id);
         self.live.remove(&id);
@@ -170,14 +181,19 @@ impl SubState {
     }
 }
 
+/// 别的线程在等的回包，连同经通道带来的描述符。
+type Answered = (Outcome, Option<OwnedFd>);
+
 struct Shared {
     out: SyncSender<Out>,
-    views: Mutex<BTreeSet<u64>>,
+    /// 开着的视图 → 它在哪一块分区（`view_open` 带的「布局号-分区号」，老的主程序不带）
+    views: Mutex<BTreeMap<u64, Option<String>>>,
     /// 别的线程在等的 `call`。读到输入结束后是 `None`，新来的 `call` 当场返回 `Closed`。
-    calls: Mutex<Option<HashMap<u64, mpsc::Sender<Outcome>>>>,
+    /// 回包经通道来的（转交连接），连同带来的描述符一起交过去。
+    calls: Mutex<Option<HashMap<u64, mpsc::Sender<Answered>>>>,
     next_id: AtomicU64,
     limits: OnceLock<Limits>,
-    /// 使用方订阅的状态。三样用同一把锁，每次转换拿着锁一步做完，别的线程看不到一半（审查 r2-q1-1）。
+    /// 使用方订阅的状态。三样用同一把锁，每次转换拿着锁一步做完，别的线程看不到一半。
     /// 锁里只改集合；发消息、调回调都在放锁以后。
     subs: Mutex<SubState>,
     /// 读线程交给主循环、还没处理的订阅事件：条数、字节数（P8 的上限）
@@ -188,11 +204,28 @@ struct Shared {
     /// 读线程交给主循环、还没处理的全部消息：条数、字节数。到了总上限读线程停下不读（P8）
     queued: Mutex<(usize, usize)>,
     queued_cv: std::sync::Condvar,
+    /// 标准输入读到结尾或者收到 `bye`：主循环每取一条之前先看它
+    ended: AtomicBool,
+    /// 收进队列里、还没处理的描述符（通道来的）。到了 [`QUEUED_FDS`] 通道线程丢掉新来的
+    fds_queued: AtomicUsize,
 }
+
+/// 收进队列里的一条。`Msg` 大、`End` 小：`End` 一次运行只有一个，不装箱。
+#[allow(clippy::large_enum_variant)]
+enum In {
+    /// 消息、读进来时的字节数、通道带来的描述符
+    Msg(HostMsg, usize, Option<OwnedFd>),
+    /// 标准输入读到结尾或者 `bye`（标记已经先置上了）
+    End,
+}
+
+type Queued = (HostMsg, usize, Option<OwnedFd>);
 
 /// 小库全部攒着的消息的总上限（P8）：到了读线程停下不读。
 const QUEUED_MSGS: usize = 4096;
 const QUEUED_BYTES: usize = 32 * 1024 * 1024;
+/// 排着没处理的描述符的上限。满了通道线程丢掉新来的，描述符跟着关。
+const QUEUED_FDS: usize = 16;
 
 impl Shared {
     fn new(out: SyncSender<Out>) -> Shared {
@@ -208,6 +241,8 @@ impl Shared {
             serve_subs: Mutex::default(),
             queued: Mutex::default(),
             queued_cv: std::sync::Condvar::new(),
+            ended: AtomicBool::new(false),
+            fds_queued: AtomicUsize::new(0),
         }
     }
 
@@ -221,8 +256,11 @@ impl Shared {
         self.subs.lock().unwrap().wait.insert(id);
     }
 
-    /// 主循环处理掉一条（`sz` 是读进来时的字节数）。
-    fn took(&self, sz: usize) {
+    /// 主循环处理掉一条（`sz` 是读进来时的字节数，`fd`：带着描述符）。
+    fn took(&self, sz: usize, fd: bool) {
+        if fd {
+            self.fds_queued.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut q = self.queued.lock().unwrap();
         q.0 = q.0.saturating_sub(1);
         q.1 = q.1.saturating_sub(sz);
@@ -246,7 +284,7 @@ impl Sender {
     }
 
     fn check_open(&self, view: u64) -> Result<(), Error> {
-        if self.inner.views.lock().unwrap().contains(&view) {
+        if self.inner.views.lock().unwrap().contains_key(&view) {
             Ok(())
         } else {
             Err(Error::ViewClosed(view))
@@ -277,6 +315,35 @@ impl Sender {
         self.inner.out.send(Out::Line(line)).map_err(|_| Error::Closed)
     }
 
+    /// 同 [`Sender::send`]，但不等：发出队列满了当场返回 [`Error::Full`]。
+    pub fn try_send(&self, msg: &PluginMsg) -> Result<(), Error> {
+        let mut line = serde_json::to_string(msg).map_err(|e| Error::Encode(e.to_string()))?;
+        line.push('\n');
+        let max = self.limits().line_bytes;
+        if line.len() as u64 > max {
+            return Err(Error::LineTooLong { bytes: line.len() as u64, max });
+        }
+        self.inner.out.try_send(Out::Line(line)).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => Error::Full,
+            mpsc::TrySendError::Disconnected(_) => Error::Closed,
+        })
+    }
+
+    /// 测试用：原样发一行（不核对、不编码），造不守规矩的消息。不进文档。
+    #[doc(hidden)]
+    pub fn send_raw_line(&self, line: &str) -> Result<(), Error> {
+        self.inner.out.send(Out::Line(format!("{line}\n"))).map_err(|_| Error::Closed)
+    }
+
+    /// 写剪贴板（W3）：`token` 是 `copy` 回调带来的凭条号。
+    pub fn clip(&self, view: u64, token: u64, text: &str) -> Result<(), Error> {
+        self.try_send(&PluginMsg::Clip {
+            view,
+            token,
+            text: text.to_string(),
+        })
+    }
+
     /// 等已经交给写线程的消息都写出去，最多等 `timeout`。
     pub fn flush(&self, timeout: Duration) {
         let (tx, rx) = mpsc::channel();
@@ -287,7 +354,13 @@ impl Sender {
 
     /// 现在开着的视图。
     pub fn views(&self) -> Vec<u64> {
-        self.inner.views.lock().unwrap().iter().copied().collect()
+        self.inner.views.lock().unwrap().keys().copied().collect()
+    }
+
+    /// 这个视图在哪一块分区：「布局号-分区号」。同一块分区换了插件、再换回来，号不变；
+    /// 布局坏了重建以后布局号换了，当成新分区。视图没开、老的主程序没带：`None`（当成「不记这一块」）。
+    pub fn pane_of(&self, view: u64) -> Option<String> {
+        self.inner.views.lock().unwrap().get(&view).cloned().flatten()
     }
 
     /// 设属性（C4）。
@@ -344,6 +417,19 @@ impl Sender {
         })
     }
 
+    /// 声明式界面：把一个视图换成这棵树（`docs/decl-ui.md`）。每次给整棵，变了哪些由主程序比；
+    /// 正在打的字、滚到哪由主程序留着。没变就别发，省得白白比一遍。
+    pub fn ui(&self, view: u64, root: impl Serialize) -> Result<(), Error> {
+        self.check_open(view)?;
+        let root = to_value(root)?;
+        let bytes = json_len(&root) as u64;
+        let max = self.limits().value_bytes;
+        if bytes > max {
+            return Err(Error::ValueTooLarge { bytes, max });
+        }
+        self.send(&PluginMsg::Ui { view, root })
+    }
+
     /// 发给我所有视图：设属性。
     pub fn set_all(&self, name: &str, value: impl Serialize) -> Result<(), Error> {
         let value = to_value(value)?;
@@ -393,6 +479,7 @@ impl Sender {
                     to: to.into(),
                     method,
                     args,
+                    conn: false,
                 },
                 (to, _) => PluginMsg::Call {
                     id,
@@ -400,6 +487,7 @@ impl Sender {
                     to: to.map(Into::into),
                     method,
                     args,
+                    conn: false,
                 },
             },
         ))
@@ -407,17 +495,28 @@ impl Sender {
 
     /// 发出去，等这个号的回包（别的线程用）。
     fn ask_wait(&self, id: u64, msg: &PluginMsg, timeout: Duration) -> Result<Value, Error> {
+        self.ask_wait_fd(id, msg, timeout).map(|(v, _)| v)
+    }
+
+    /// 同 `ask_wait`，回包经通道带来的描述符一起返回。
+    fn ask_wait_fd(&self, id: u64, msg: &PluginMsg, timeout: Duration) -> Result<(Value, Option<OwnedFd>), Error> {
+        // 截止从调用开始算：发出队列满了等的那一段也算在里面
+        let end = Instant::now() + timeout;
         let (tx, rx) = mpsc::channel();
         match self.inner.calls.lock().unwrap().as_mut() {
             Some(m) => m.insert(id, tx),
             None => return Err(Error::Closed),
         };
-        let got = self.send(msg).map(|_| rx.recv_timeout(timeout));
+        // 发出去就过了截止（发出队列满了等了太久）：不再收，照超时（之后到的回包没人等，连接关掉）
+        let got = self.send(msg).map(|_| match end.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => rx.recv_timeout(left),
+            _ => Err(RecvTimeoutError::Timeout),
+        });
         if let Some(m) = self.inner.calls.lock().unwrap().as_mut() {
             m.remove(&id);
         }
         match got? {
-            Ok(o) => outcome(o),
+            Ok((o, fd)) => outcome(o).map(|v| (v, fd)),
             Err(RecvTimeoutError::Timeout) => Err(Error::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(Error::Closed),
         }
@@ -432,6 +531,27 @@ impl Sender {
     pub fn call_to_timeout(&self, to: &str, cap: &str, method: &str, args: impl Serialize, timeout: Duration) -> Result<Value, Error> {
         let (id, msg) = self.ask_msg(Some(to), false, cap, method, args, timeout)?;
         self.ask_wait(id, &msg, timeout)
+    }
+
+    /// 调别的插件、要一条转交的连接，等 10 秒。回 `ok` 时连同连接一起返回；
+    /// 连接是本机的字节流套接字，带「执行时关闭」。给别的线程用；处理函数里用 `Ctx` 上同名的。
+    pub fn call_to_conn(&self, to: &str, cap: &str, method: &str, args: impl Serialize) -> Result<(Value, OwnedFd), Error> {
+        self.call_to_conn_timeout(to, cap, method, args, CALL_TIMEOUT)
+    }
+
+    pub fn call_to_conn_timeout(&self, to: &str, cap: &str, method: &str, args: impl Serialize, timeout: Duration) -> Result<(Value, OwnedFd), Error> {
+        let (id, msg) = self.conn_msg(to, cap, method, args, timeout)?;
+        let (v, fd) = self.ask_wait_fd(id, &msg, timeout)?;
+        Ok((v, fd.ok_or(Error::NoConn)?))
+    }
+
+    /// 要连接的 `call`：和 `call_to` 一样，多带 `"conn":true`。
+    fn conn_msg(&self, to: &str, cap: &str, method: &str, args: impl Serialize, timeout: Duration) -> Result<(u64, PluginMsg), Error> {
+        let (id, mut msg) = self.ask_msg(Some(to), false, cap, method, args, timeout)?;
+        if let PluginMsg::Call { conn, .. } = &mut msg {
+            *conn = true;
+        }
+        Ok((id, msg))
     }
 
     /// 订阅（P8）：等到提供方接了才返回订阅的号，默认等 10 秒。等超时了自己发 `unsub`。
@@ -563,9 +683,11 @@ pub struct Ctx<S> {
     picks: RefCell<HashMap<u64, ThenPick<S>>>,
     /// 不等回包的 `call`：回包到了（或到点、断了）主循环调 `then`。值是截止的时刻
     later_calls: RefCell<HashMap<u64, (Instant, ThenCall<S>)>>,
-    rx: Receiver<(HostMsg, usize)>,
+    rx: Receiver<In>,
     /// 等 `call` 回包时到的别的消息，先排在这里，处理函数返回后按顺序处理。
-    backlog: RefCell<VecDeque<(HostMsg, usize)>>,
+    backlog: RefCell<VecDeque<Queued>>,
+    /// 正在处理的这一条带来的描述符（通道来的）。处理函数用 [`Ctx::take_fd`] 拿走；没拿走的处理完就关
+    cur_fd: RefCell<Option<OwnedFd>>,
 }
 
 impl<S> Deref for Ctx<S> {
@@ -576,31 +698,66 @@ impl<S> Deref for Ctx<S> {
 }
 
 impl<S> Ctx<S> {
-    /// 下一条要处理的消息。输入结束了返回 `None`。
+    /// 输入结束了（标准输入读到结尾或者收到 `bye`）。
+    fn ended(&self) -> bool {
+        self.inner.ended.load(Ordering::SeqCst)
+    }
+
+    /// 下一条要处理的消息。输入结束了返回 `None`：先看结束标记，不排在普通消息后面。
     fn next(&self) -> Option<HostMsg> {
-        let queued = self.backlog.borrow_mut().pop_front();
-        queued.or_else(|| self.rx.recv().ok()).map(|m| self.took(m))
+        self.next_until(None).ok().flatten()
     }
 
     /// 同 `next`，最多等到 `until`。到点返回 `Err(())`；输入结束返回 `Ok(None)`。
     fn next_until(&self, until: Option<Instant>) -> Result<Option<HostMsg>, ()> {
+        if self.ended() {
+            return Ok(None);
+        }
         let queued = self.backlog.borrow_mut().pop_front();
         if let Some(m) = queued {
             return Ok(Some(self.took(m)));
         }
-        let Some(t) = until else {
-            return Ok(self.rx.recv().ok().map(|m| self.took(m)));
+        let got = match until {
+            None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(t) => self.rx.recv_timeout(t.saturating_duration_since(Instant::now())),
         };
-        match self.rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
-            Ok(m) => Ok(Some(self.took(m))),
+        match got {
+            Ok(In::Msg(m, sz, fd)) if !self.ended() => Ok(Some(self.took((m, sz, fd)))),
+            Ok(In::Msg(m, sz, fd)) => {
+                drop(self.took((m, sz, fd)));
+                self.cur_fd.borrow_mut().take();
+                Ok(None)
+            }
+            Ok(In::End) | Err(RecvTimeoutError::Disconnected) => Ok(None),
             Err(RecvTimeoutError::Timeout) => Err(()),
-            Err(RecvTimeoutError::Disconnected) => Ok(None),
         }
     }
 
-    fn took(&self, (m, sz): (HostMsg, usize)) -> HostMsg {
-        self.inner.took(sz);
+    /// 取出来要处理了：还配额，带来的描述符放进 `cur_fd` 给处理函数拿。
+    fn took(&self, (m, sz, fd): Queued) -> HostMsg {
+        self.inner.took(sz, fd.is_some());
+        *self.cur_fd.borrow_mut() = fd;
         m
+    }
+
+    /// 正在处理的这一条经通道带来的描述符，拿走所有权。
+    /// 只能拿一次；处理函数没拿走的，这一条处理完就关。不是通道来的消息返回 `None`。
+    pub fn take_fd(&self) -> Option<OwnedFd> {
+        self.cur_fd.borrow_mut().take()
+    }
+
+    /// 主循环结束：队列里剩下的连同描述符全部丢掉（描述符跟着关），在等的同步调用回「断了」。
+    fn drain(&self) {
+        self.cur_fd.borrow_mut().take();
+        for (_, sz, fd) in self.backlog.borrow_mut().drain(..) {
+            self.inner.took(sz, fd.is_some());
+        }
+        while let Ok(i) = self.rx.try_recv() {
+            if let In::Msg(_, sz, fd) = i {
+                self.inner.took(sz, fd.is_some());
+            }
+        }
+        *self.inner.calls.lock().unwrap() = None;
     }
 
     /// 不等回包的 `call`（C9）：发出去就返回这次的 `id`，处理函数照常往下走、返回。
@@ -670,7 +827,7 @@ impl<S> Ctx<S> {
     ) -> Result<u64, Error> {
         let (id, msg) = self.ask_msg(Some(to), true, cap, method, args, CALL_TIMEOUT)?;
         self.inner.sub_waiting(id);
-        // 没发出去：撤回刚记下的「在等」，不然这个号永远没人清（审查 07-p1-6）
+        // 没发出去：撤回刚记下的「在等」，不然这个号永远没人清
         if let Err(e) = self.send(&msg) {
             self.inner.subs.lock().unwrap().wait.remove(&id);
             return Err(e);
@@ -692,16 +849,32 @@ impl<S> Ctx<S> {
         start: Option<&str>,
         then: impl FnOnce(&mut S, &Ctx<S>, Result<String, String>) -> Result<(), Error> + 'static,
     ) -> Result<u64, Error> {
+        self.pick(view, "folder", title, start, Box::new(then))
+    }
+
+    /// 同 `pick_folder`，选的是一个文件：只能选文件、只能选一个，应用包这类目录选不了。
+    /// 拿到的路径之后可能已经挪走、换了类型：读的时候照读文件出错处理。
+    pub fn pick_file(
+        &self,
+        view: u64,
+        title: &str,
+        start: Option<&str>,
+        then: impl FnOnce(&mut S, &Ctx<S>, Result<String, String>) -> Result<(), Error> + 'static,
+    ) -> Result<u64, Error> {
+        self.pick(view, "file", title, start, Box::new(then))
+    }
+
+    fn pick(&self, view: u64, kind: &str, title: &str, start: Option<&str>, then: ThenPick<S>) -> Result<u64, Error> {
         self.check_open(view)?;
         let req = self.next_id();
         self.send(&PluginMsg::Pick {
             req,
             view,
-            kind: "folder".into(),
+            kind: kind.into(),
             title: title.into(),
             start: start.map(Into::into),
         })?;
-        self.picks.borrow_mut().insert(req, Box::new(then));
+        self.picks.borrow_mut().insert(req, then);
         Ok(req)
     }
 
@@ -713,6 +886,35 @@ impl<S> Ctx<S> {
     pub fn call_to_timeout(&self, to: &str, cap: &str, method: &str, args: impl Serialize, timeout: Duration) -> Result<Value, Error> {
         let (id, msg) = self.ask_msg(Some(to), false, cap, method, args, timeout)?;
         self.wait_reply(id, &msg, timeout)
+    }
+
+    /// 调别的插件、要一条转交的连接，等 10 秒。等的时候照常回 `pong`、别的消息排着。
+    pub fn call_to_conn(&self, to: &str, cap: &str, method: &str, args: impl Serialize) -> Result<(Value, OwnedFd), Error> {
+        let (id, msg) = self.tx.conn_msg(to, cap, method, args, CALL_TIMEOUT)?;
+        let (v, fd) = self.wait_reply_fd(id, &msg, CALL_TIMEOUT)?;
+        Ok((v, fd.ok_or(Error::NoConn)?))
+    }
+
+    /// 不等回包地要一条转交的连接：回包到了（或到点、断了）主循环调 `then`。有界面的插件用这个。
+    pub fn call_to_conn_then(
+        &self,
+        to: &str,
+        cap: &str,
+        method: &str,
+        args: impl Serialize,
+        then: impl FnOnce(&mut S, &Ctx<S>, Result<(Value, OwnedFd), Error>) -> Result<(), Error> + 'static,
+    ) -> Result<u64, Error> {
+        let (id, msg) = self.tx.conn_msg(to, cap, method, args, CALL_TIMEOUT)?;
+        // 不等：截止从调用开始算；发出队列满了当场回 `Full`，不挡主循环
+        let end = Instant::now() + CALL_TIMEOUT;
+        self.try_send(&msg)?;
+        // 回包带来的连接是正在处理的这一条的描述符
+        let f: ThenCall<S> = Box::new(move |s, cx, r| {
+            let r = r.and_then(|v| cx.take_fd().map(|fd| (v, fd)).ok_or(Error::NoConn));
+            then(s, cx, r)
+        });
+        self.later_calls.borrow_mut().insert(id, (end, f));
+        Ok(id)
     }
 
     /// 订阅（P8）：等到提供方接了才返回订阅的号，默认 10 秒；等超时了自己发 `unsub`。
@@ -742,24 +944,33 @@ impl<S> Ctx<S> {
 
     /// 发出去，在主循环这个线程上等这个号的回包。
     fn wait_reply(&self, id: u64, msg: &PluginMsg, timeout: Duration) -> Result<Value, Error> {
-        self.send(msg)?;
+        self.wait_reply_fd(id, msg, timeout).map(|(v, _)| v)
+    }
+
+    /// 同 `wait_reply`，回包经通道带来的描述符（`call_to_conn` 要的）一起返回。
+    fn wait_reply_fd(&self, id: u64, msg: &PluginMsg, timeout: Duration) -> Result<(Value, Option<OwnedFd>), Error> {
         let end = Instant::now() + timeout;
+        self.send(msg)?;
         loop {
+            if self.ended() {
+                return Err(Error::Closed);
+            }
+            // 过了截止：排着的回包也不收了（发出队列满了等了太久、别的消息一直来）
+            if Instant::now() >= end {
+                return Err(Error::Timeout);
+            }
             match self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok((HostMsg::Reply { id: got, result }, sz)) if got == id => {
-                    self.inner.took(sz);
-                    return outcome(result);
+                Ok(In::Msg(HostMsg::Reply { id: got, result, .. }, sz, fd)) if got == id => {
+                    self.inner.took(sz, fd.is_some());
+                    return outcome(result).map(|v| (v, fd));
                 }
-                Ok((HostMsg::Ping { n }, sz)) => {
-                    self.inner.took(sz);
+                Ok(In::Msg(HostMsg::Ping { n }, sz, fd)) => {
+                    self.inner.took(sz, fd.is_some());
                     self.send(&PluginMsg::Pong { n })?
                 }
-                Ok(m @ (HostMsg::Bye, _)) => {
-                    self.backlog.borrow_mut().push_back(m);
-                    return Err(Error::Closed);
-                }
                 // 别的（含 `call_then` 在等的回包）排着，处理函数返回后交给主循环
-                Ok(m) => self.backlog.borrow_mut().push_back(m),
+                Ok(In::Msg(m, sz, fd)) => self.backlog.borrow_mut().push_back((m, sz, fd)),
+                Ok(In::End) => return Err(Error::Closed),
                 Err(RecvTimeoutError::Timeout) => return Err(Error::Timeout),
                 Err(RecvTimeoutError::Disconnected) => return Err(Error::Closed),
             }
@@ -804,6 +1015,20 @@ type OnSubEvent<S> = Box<dyn FnMut(&mut S, &Ctx<S>, u64, &str, &Value) -> Result
 type OnUnsub<S> = Box<dyn FnMut(&mut S, &Ctx<S>, u64, &str) -> Result<(), Error>>;
 type OnPeer<S> = Box<dyn FnMut(&mut S, &Ctx<S>, &Peer) -> Result<(), Error>>;
 type OnServe<S> = Box<dyn FnMut(&mut S, &Ctx<S>, &Req) -> Serve>;
+type OnCloseCheck<S> = Box<dyn FnMut(&mut S, &Ctx<S>, u64) -> Guard>;
+type OnGeom<S> = Box<dyn FnMut(&mut S, &Ctx<S>, u64, &str, u32, u32, f64) -> Result<(), Error>>;
+type OnBuf<S> = Box<dyn FnMut(&mut S, &Ctx<S>, crate::surface::CanvasReply) -> Result<(), Error>>;
+type OnAck<S> = Box<dyn FnMut(&mut S, &Ctx<S>, crate::surface::Ack) -> Result<(), Error>>;
+type OnExit<S> = Box<dyn FnMut(&mut S, &Ctx<S>)>;
+
+/// 关之前问一声的回答（W3）。`text` 是 `None`：这一刻里面没有在跑的。`state` 是插件自己的记号，说的是问的这一刻里面是什么。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Guard {
+    pub text: Option<String>,
+    pub state: String,
+    /// 查不出
+    pub unknown: bool,
+}
 
 /// 一个插件。`main` 里第一件事就建它：建的时候接管标准输入输出（C1）。
 pub struct App<S> {
@@ -821,12 +1046,19 @@ pub struct App<S> {
     serves: HashMap<String, OnServe<S>>,
     /// 定时回调：间隔、下一次的时刻、回调
     timers: Vec<(Duration, Instant, OnTick<S>)>,
+    on_close_check: Option<OnCloseCheck<S>>,
+    on_canvas_geom: Option<OnGeom<S>>,
+    on_canvas_buf: Option<OnBuf<S>>,
+    on_canvas_ack: Option<OnAck<S>>,
+    on_exit: Option<OnExit<S>>,
 }
 
 impl<S> App<S> {
     /// 一个进程只能建一次。
     pub fn new(state: S) -> App<S> {
         assert!(!TAKEN.swap(true, Ordering::SeqCst), "finyard-plugin：App 只能建一次");
+        // 通道要在接管标准流之前认：接管时可能把协议管道复制到 3 号
+        let chan = take_chan();
         let (rd, wr) = take_stdio().expect("finyard-plugin：接管标准输入输出失败");
         let _ = FDS.set((rd.as_raw_fd(), wr.as_raw_fd()));
         let (out_tx, out_rx) = mpsc::sync_channel(256);
@@ -836,6 +1068,13 @@ impl<S> App<S> {
             .expect("起写线程");
         let shared = Arc::new(Shared::new(out_tx));
         let (in_tx, rx) = mpsc::channel();
+        if let Some(c) = chan {
+            let (sh, tx) = (shared.clone(), in_tx.clone());
+            thread::Builder::new()
+                .name("finyard-chan".into())
+                .spawn(move || chan_loop(c, tx, sh))
+                .expect("起通道线程");
+        }
         let sh = shared.clone();
         thread::Builder::new()
             .name("finyard-read".into())
@@ -844,7 +1083,7 @@ impl<S> App<S> {
         App::with(state, shared, rx)
     }
 
-    fn with(state: S, shared: Arc<Shared>, rx: Receiver<(HostMsg, usize)>) -> App<S> {
+    fn with(state: S, shared: Arc<Shared>, rx: Receiver<In>) -> App<S> {
         App {
             state,
             cx: Ctx {
@@ -854,6 +1093,7 @@ impl<S> App<S> {
                 later_calls: RefCell::default(),
                 rx,
                 backlog: RefCell::default(),
+                cur_fd: RefCell::default(),
             },
             callbacks: HashMap::new(),
             on_open: None,
@@ -866,7 +1106,36 @@ impl<S> App<S> {
             on_peer: None,
             serves: HashMap::new(),
             timers: vec![],
+            on_close_check: None,
+            on_canvas_geom: None,
+            on_canvas_buf: None,
+            on_canvas_ack: None,
+            on_exit: None,
         }
+    }
+
+    /// 关之前问一声（W3）：主程序要关这个视图（点 ×、换插件、退出）时调，当场回答。注册了 `hello` 就带 `close_check`。
+    pub fn on_close_check(mut self, f: impl FnMut(&mut S, &Ctx<S>, u64) -> Guard + 'static) -> Self {
+        self.on_close_check = Some(Box::new(f));
+        self
+    }
+
+    /// 画布的大小（W1）：视图、画布名、物理像素宽高、缩放倍数。
+    pub fn on_canvas_geom(mut self, f: impl FnMut(&mut S, &Ctx<S>, u64, &str, u32, u32, f64) -> Result<(), Error> + 'static) -> Self {
+        self.on_canvas_geom = Some(Box::new(f));
+        self
+    }
+
+    /// 要的段到了（或者没要成）。成功的小库已经映射好了。
+    pub fn on_canvas_buf(mut self, f: impl FnMut(&mut S, &Ctx<S>, crate::surface::CanvasReply) -> Result<(), Error> + 'static) -> Self {
+        self.on_canvas_buf = Some(Box::new(f));
+        self
+    }
+
+    /// 一帧的结局。
+    pub fn on_canvas_ack(mut self, f: impl FnMut(&mut S, &Ctx<S>, crate::surface::Ack) -> Result<(), Error> + 'static) -> Self {
+        self.on_canvas_ack = Some(Box::new(f));
+        self
     }
 
     /// 定时回调：握手以后每隔 `every` 在主循环里调一次，和别的处理函数同一个线程，不会同时跑。
@@ -943,7 +1212,23 @@ impl<S> App<S> {
 
     /// 主循环。读到输入结束或收到 `bye` 就返回，`main` 跟着返回，进程退出码 0。
     /// 主程序报的版本不对：回自己的版本，以退出码 1 退出。
+    /// 返回之前，排着没处理的消息丢掉，经通道收到的描述符都关掉，别的线程在等的 `call` 回 `Closed`。
+    /// 要结束了（收到 `bye`、标准输入读到结尾，两种都调）：`run` 返回之前调一次。在这里收尾要快，
+    /// 主程序给 `bye` 1 秒，之后就关掉进程。
+    pub fn on_exit(mut self, f: impl FnMut(&mut S, &Ctx<S>) + 'static) -> Self {
+        self.on_exit = Some(Box::new(f));
+        self
+    }
+
     pub fn run(mut self) {
+        self.run_loop();
+        if let Some(f) = self.on_exit.as_mut() {
+            f(&mut self.state, &self.cx);
+        }
+        self.cx.drain();
+    }
+
+    fn run_loop(&mut self) {
         loop {
             match self.cx.next() {
                 None | Some(HostMsg::Bye) => return,
@@ -951,6 +1236,7 @@ impl<S> App<S> {
                     let _ = self.cx.send(&PluginMsg::Hello {
                         protocol: PROTOCOL,
                         sdk: SDK.into(),
+                        close_check: self.on_close_check.is_some(),
                     });
                     if protocol != PROTOCOL {
                         eprintln!("finyard-plugin：主程序的协议版本是 {protocol}，我只认 {PROTOCOL}，退出");
@@ -973,7 +1259,10 @@ impl<S> App<S> {
             match self.cx.next_until(until) {
                 Ok(None) => return,
                 Ok(Some(m)) => {
-                    if !self.dispatch(m) {
+                    let go = self.dispatch(m);
+                    // 处理函数没拿走的描述符：处理完就关
+                    self.cx.cur_fd.borrow_mut().take();
+                    if !go {
                         return;
                     }
                 }
@@ -1021,13 +1310,17 @@ impl<S> App<S> {
             on_unsub,
             on_peer,
             serves,
+            on_close_check,
+            on_canvas_geom,
+            on_canvas_buf,
+            on_canvas_ack,
             ..
         } = self;
         let r = match m {
             HostMsg::Bye => return false,
             HostMsg::Ping { n } => cx.send(&PluginMsg::Pong { n }),
-            HostMsg::ViewOpen { view, w, h } => {
-                cx.inner.views.lock().unwrap().insert(view);
+            HostMsg::ViewOpen { view, w, h, pane } => {
+                cx.inner.views.lock().unwrap().insert(view, pane);
                 let r = on_open.as_mut().map_or(Ok(()), |f| f(s, cx, view, w, h));
                 r.and(cx.send(&PluginMsg::ViewReady { view }))
             }
@@ -1044,6 +1337,45 @@ impl<S> App<S> {
                 }
             },
             HostMsg::Theme { theme } => on_theme.as_mut().map_or(Ok(()), |f| f(s, cx, &theme)),
+            HostMsg::CloseCheck { view, req } => match on_close_check.as_mut() {
+                Some(f) => {
+                    let g = f(s, cx, view);
+                    cx.try_send(&PluginMsg::CloseGuard {
+                        view,
+                        req,
+                        text: g.text,
+                        state: Some(g.state).filter(|s| !s.is_empty()),
+                        unknown: g.unknown,
+                    })
+                }
+                None => Ok(()),
+            },
+            HostMsg::CanvasGeom { view, name, w, h, scale } => on_canvas_geom.as_mut().map_or(Ok(()), |f| f(s, cx, view, &name, w, h, scale)),
+            HostMsg::CanvasBuf {
+                view,
+                name,
+                req,
+                buf,
+                w,
+                h,
+                row_h,
+                rows,
+                err,
+                text,
+            } => {
+                let result = match (buf, w, h, row_h, rows, cx.take_fd()) {
+                    (Some(buf), Some(w), Some(h), Some(row_h), Some(rows), Some(fd)) => {
+                        crate::surface::Mem::map(fd, buf, w, h, row_h, rows).map_err(|e| ("map".to_string(), e.to_string()))
+                    }
+                    _ => Err((err.unwrap_or_else(|| "bad".into()), text.unwrap_or_default())),
+                };
+                let r = crate::surface::CanvasReply { view, name, req, result };
+                on_canvas_buf.as_mut().map_or(Ok(()), |f| f(s, cx, r))
+            }
+            HostMsg::CanvasAck { view, name, buf, seq, ok, why } => {
+                let a = crate::surface::Ack { view, name, buf, seq, ok, why };
+                on_canvas_ack.as_mut().map_or(Ok(()), |f| f(s, cx, a))
+            }
             HostMsg::Event {
                 sub: Some(sub), name, data, ..
             } => {
@@ -1073,18 +1405,22 @@ impl<S> App<S> {
             HostMsg::Serve {
                 id,
                 from,
+                from_gen,
                 cap,
                 method,
                 args,
                 sub,
+                conn,
             } => {
                 let req = Req {
                     id,
                     from,
+                    from_gen,
                     cap,
                     method,
                     args,
                     sub,
+                    conn,
                 };
                 let r = match serves.get_mut(&req.cap) {
                     Some(f) => f(s, cx, &req),
@@ -1125,10 +1461,18 @@ impl<S> App<S> {
                 eprintln!("finyard-plugin：主程序警告 code={code} view={view:?} name={name:?}");
                 Ok(())
             }
-            HostMsg::Reply { id, result } => {
+            HostMsg::Reply { id, result, .. } => {
                 let then = cx.later_calls.borrow_mut().remove(&id);
-                // 没人等的（等的 call 已经超时）丢掉
-                then.map_or(Ok(()), |(_, f)| f(s, cx, outcome(result)))
+                match then {
+                    // 过了截止才到（主循环忙、还没扫到期的）：照超时交，带来的连接关掉
+                    Some((end, f)) if Instant::now() >= end => {
+                        drop(cx.take_fd());
+                        f(s, cx, Err(Error::Timeout))
+                    }
+                    Some((_, f)) => f(s, cx, outcome(result)),
+                    // 没人等的（等的 call 已经超时）丢掉
+                    None => Ok(()),
+                }
             }
             // 只握一次手
             HostMsg::Hello { .. } => Ok(()),
@@ -1188,7 +1532,7 @@ fn gate(sh: &Shared, m: HostMsg) -> Option<HostMsg> {
             Some(HostMsg::Unsub { sub, reason: "slow".into() })
         }
         HostMsg::Unsub { sub, .. } => {
-            // 拿掉「接通」、记下「断了还没交」在同一把锁里一步做完（审查 r2-q1-1）
+            // 拿掉「接通」、记下「断了还没交」在同一把锁里一步做完
             let mut st = sh.subs.lock().unwrap();
             let mine = st.live.remove(sub) || st.wait.contains(sub);
             #[cfg(test)]
@@ -1206,8 +1550,10 @@ fn gate(sh: &Shared, m: HostMsg) -> Option<HostMsg> {
             }
             Some(m)
         }
-        HostMsg::Reply { id, result: Outcome::Ok(_) } => {
-            // 拿着锁一起改：等的那边超时撤销插不进中间（审查 07-p1-4）
+        HostMsg::Reply {
+            id, result: Outcome::Ok(_), ..
+        } => {
+            // 拿着锁一起改：等的那边超时撤销插不进中间
             let mut st = sh.subs.lock().unwrap();
             if st.wait.remove(id) {
                 #[cfg(test)]
@@ -1221,7 +1567,7 @@ fn gate(sh: &Shared, m: HostMsg) -> Option<HostMsg> {
 }
 
 /// 读线程：切行、解析，排进主循环。
-fn read_loop(rd: File, tx: mpsc::Sender<(HostMsg, usize)>, sh: Arc<Shared>) {
+fn read_loop(rd: File, tx: mpsc::Sender<In>, sh: Arc<Shared>) {
     let mut r = BufReader::new(rd);
     let mut buf = Vec::new();
     loop {
@@ -1231,16 +1577,18 @@ fn read_loop(rd: File, tx: mpsc::Sender<(HostMsg, usize)>, sh: Arc<Shared>) {
             Ok(_) => {}
         }
         match serde_json::from_slice::<HostMsg>(&buf) {
+            // 结束不排队、不用等队列有空位
+            Ok(HostMsg::Bye) => break,
             Ok(m) => {
                 let Some(m) = gate(&sh, m) else { continue };
                 // 别的线程在等的 reply 直接交过去；其余的（含主循环自己等的 reply）排进主循环。
                 let m = match m {
-                    HostMsg::Reply { id, result } => match sh.calls.lock().unwrap().as_mut().and_then(|c| c.remove(&id)) {
+                    HostMsg::Reply { id, result, conn } => match sh.calls.lock().unwrap().as_mut().and_then(|c| c.remove(&id)) {
                         Some(w) => {
-                            let _ = w.send(result);
+                            let _ = w.send((result, None));
                             continue;
                         }
-                        None => HostMsg::Reply { id, result },
+                        None => HostMsg::Reply { id, result, conn },
                     },
                     m => m,
                 };
@@ -1254,7 +1602,7 @@ fn read_loop(rd: File, tx: mpsc::Sender<(HostMsg, usize)>, sh: Arc<Shared>) {
                     q.0 += 1;
                     q.1 += sz;
                 }
-                if tx.send((m, sz)).is_err() {
+                if tx.send(In::Msg(m, sz, None)).is_err() {
                     break;
                 }
             }
@@ -1262,8 +1610,222 @@ fn read_loop(rd: File, tx: mpsc::Sender<(HostMsg, usize)>, sh: Arc<Shared>) {
             Err(e) => eprintln!("finyard-plugin：忽略一条消息：{e}"),
         }
     }
+    // 先置标记、再放「结束」：主循环取下一条之前就看得到，不排在普通消息后面
+    sh.ended.store(true, Ordering::SeqCst);
+    let _ = tx.send(In::End);
     // 让正在等的 call 马上知道断了。
     *sh.calls.lock().unwrap() = None;
+}
+
+/// 测试钩子：通道线程收到描述符、还没设「执行时关闭」时调。只给 testkit 用。
+static CHAN_HOOK: OnceLock<fn(RawFd)> = OnceLock::new();
+
+/// 测试钩子：通道上来的回包一律丢掉。只给 testkit 用。
+static CHAN_DROP_REPLY: AtomicBool = AtomicBool::new(false);
+
+fn chan_test_drop_reply() -> bool {
+    CHAN_DROP_REPLY.load(Ordering::SeqCst)
+}
+
+/// 只给测试用（testkit）：见 [`CHAN_DROP_REPLY`]。
+#[doc(hidden)]
+pub fn test_chan_drop_reply() {
+    CHAN_DROP_REPLY.store(true, Ordering::SeqCst);
+}
+
+/// 测试钩子：通道上来的 `serve` 当成收进队列满了丢掉（V3 `p2p_conn_lost_serve`）。只给 testkit 用。
+static CHAN_DROP_SERVE: AtomicBool = AtomicBool::new(false);
+
+/// 只给测试用（testkit）：见 [`CHAN_DROP_SERVE`]。
+#[doc(hidden)]
+pub fn test_chan_drop_serve() {
+    CHAN_DROP_SERVE.store(true, Ordering::SeqCst);
+}
+
+/// 只给测试用（testkit）：这个号还算不算「在等回」。
+#[doc(hidden)]
+pub fn test_serving(tx: &Sender, id: u64) -> bool {
+    tx.inner.serving.lock().unwrap().contains(&id)
+}
+
+/// 只给测试用（testkit）：见 [`CHAN_HOOK`]。要在 [`App::new`] 之前设。
+#[doc(hidden)]
+pub fn test_chan_hook(f: fn(RawFd)) {
+    let _ = CHAN_HOOK.set(f);
+}
+
+/// 认通道：环境里有 `FINYARD_CHAN=3`，核对 3 号是本机数据报套接字，复制到带「执行时关闭」的新号上，
+/// 关掉 3 号，从环境里删掉这个变量。没有这个变量不碰 3 号（老的主程序下 3 号是空的）。核对不过：写日志，关掉 3 号，当没有通道。
+fn take_chan() -> Option<OwnedFd> {
+    std::env::var_os(chan::ENV)?;
+    let ok = std::env::var_os(chan::ENV).is_some_and(|v| v == "3") && chan::is_local_dgram(3);
+    // SAFETY: 删环境变量：小库要求在起别的线程之前建 App（见 App::new）；只对 3 号做 fcntl、close。
+    let fd = unsafe {
+        std::env::remove_var(chan::ENV);
+        let fd = if ok { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4) } else { -1 };
+        libc::close(3);
+        fd
+    };
+    if !ok {
+        eprintln!("finyard-plugin：FINYARD_CHAN 不对，或者 3 号不是本机的数据报套接字：当没有通道");
+        return None;
+    }
+    if fd < 0 {
+        eprintln!("finyard-plugin：复制通道失败：{}，当没有通道", io::Error::last_os_error());
+        return None;
+    }
+    // SAFETY: 刚复制出来的，只归这里。
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// 通道线程：收一条、查、交进收进队列。坏的、排不进的：描述符全关、写日志，接着收下一条。
+/// 不因为队列满了停下（那样主程序那头会塞满）：满了就丢。
+fn chan_loop(c: OwnedFd, tx: mpsc::Sender<In>, sh: Arc<Shared>) {
+    loop {
+        let got = match chan::recv(c.as_raw_fd(), CHAN_HOOK.get().copied()) {
+            Ok(Some(g)) => g,
+            // 主程序关了它那头，或者出错：不再收。主循环的结束只看标准输入那条路
+            Ok(None) | Err(_) => return,
+        };
+        let chan::Got { data, mut fds, bad } = got;
+        let why = bad.or_else(|| match serde_json::from_slice::<Value>(&data) {
+            Ok(v) if matches!(v.get("t").and_then(Value::as_str), Some("serve" | "reply" | "canvas_buf")) => None,
+            Ok(_) => Some("t 不是通道上走的那几种"),
+            Err(_) => Some("JSON 解不开"),
+        });
+        let m = match why {
+            Some(w) => Err(w),
+            None => serde_json::from_slice::<HostMsg>(&data).map_err(|_| "JSON 对不上消息"),
+        };
+        let m = match m {
+            Ok(m) => m,
+            Err(w) => {
+                eprintln!("finyard-plugin：通道上丢掉一条（{w}），收到的 {} 个描述符都关了", fds.len());
+                continue;
+            }
+        };
+        let fd = fds.pop();
+        let Some(m) = gate(&sh, m) else { continue };
+        let m = match m {
+            // 别的线程在等的：回包连同描述符交过去
+            HostMsg::Reply { id, result, conn } => match sh.calls.lock().unwrap().as_mut().and_then(|c| c.remove(&id)) {
+                Some(w) => {
+                    if chan_test_drop_reply() {
+                        eprintln!("finyard-plugin：测试钩子：丢掉通道上来的回包 {id}，描述符关了");
+                        continue;
+                    }
+                    let _ = w.send((result, fd));
+                    continue;
+                }
+                None => HostMsg::Reply { id, result, conn },
+            },
+            m => m,
+        };
+        if matches!(m, HostMsg::Reply { .. }) && chan_test_drop_reply() {
+            eprintln!("finyard-plugin：测试钩子：丢掉通道上来的回包，描述符关了");
+            continue;
+        }
+        // 测试钩子：丢掉通道上来的 `serve`，走和收进队列满了一样的那条路（撤号、关描述符）
+        let full = CHAN_DROP_SERVE.load(Ordering::SeqCst) && matches!(m, HostMsg::Serve { .. });
+        let sz = data.len();
+        {
+            let mut q = sh.queued.lock().unwrap();
+            if full || (q.0 > 0 && (q.0 >= QUEUED_MSGS || q.1 + sz > QUEUED_BYTES)) || sh.fds_queued.load(Ordering::SeqCst) >= QUEUED_FDS {
+                drop(q);
+                // `gate` 记下的号一起撤：这个 `serve` 不会再有人回
+                if let HostMsg::Serve { id, .. } = &m {
+                    sh.serving.lock().unwrap().remove(id);
+                    sh.serve_subs.lock().unwrap().remove(id);
+                }
+                eprintln!("finyard-plugin：收进队列满了，通道上丢掉一条，描述符关了");
+                continue;
+            }
+            q.0 += 1;
+            q.1 += sz;
+            sh.fds_queued.fetch_add(1, Ordering::SeqCst);
+        }
+        if tx.send(In::Msg(m, sz, fd)).is_err() {
+            return;
+        }
+    }
+}
+
+/// `<sys/proc_info.h>` 的 `proc_uniqidentifierinfo`。
+#[repr(C)]
+struct UniqInfo {
+    p_uuid: [u8; 16],
+    p_uniqueid: u64,
+    p_puniqueid: u64,
+    p_idversion: i32,
+    p_orig_ppidversion: i32,
+    p_reserve3: u64,
+    p_reserve4: u64,
+}
+
+/// 进程的（唯一编号，父亲的唯一编号）。僵尸、已经没了：`Err(ESRCH)`。主程序收后代用的也是这一份。
+#[doc(hidden)]
+pub fn proc_ids(pid: i32) -> Result<(u64, u64), i32> {
+    proc_ids_ver(pid).map(|v| (v.0, v.1))
+}
+
+/// 再加上（进程版本号，fork 那一刻父亲的进程版本号）。进程版本号全系统递增、每次 exec 换新的；
+/// 后一个 exec、过继都不变。
+#[doc(hidden)]
+pub fn proc_ids_ver(pid: i32) -> Result<(u64, u64, i32, i32), i32> {
+    const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
+    // SAFETY: 全零是这个结构的合法值。
+    let mut u: UniqInfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<UniqInfo>() as i32;
+    // SAFETY: 缓冲大小和 size 一致。
+    let n = unsafe { libc::proc_pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0, (&mut u as *mut UniqInfo).cast(), size) };
+    if n == size {
+        Ok((u.p_uniqueid, u.p_puniqueid, u.p_idversion, u.p_orig_ppidversion))
+    } else {
+        Err(io::Error::last_os_error().raw_os_error().filter(|&e| e != 0).unwrap_or(libc::ESRCH))
+    }
+}
+
+/// 进程的唯一编号：起了子进程马上记下，它退了以后就查不到了。
+pub fn proc_uid(pid: u32) -> Option<u64> {
+    proc_ids(pid as i32).ok().map(|u| u.0)
+}
+
+/// 起子进程时在 `pre_exec` 里调：关掉 3 号以后没带「执行时关闭」的描述符。
+/// 小库收描述符和给它设上「执行时关闭」之间有一个很小的空当，这时别的线程起子进程，子进程会多拿到它；
+/// 用了画布、转交连接的插件起子进程时要调。带标记的不动（标准库靠一条带标记的管道回报 exec 失败）。
+/// 不分配内存（缓冲是静态的）；列不全（描述符超过 4096 个、系统调用失败）返回错误，子进程不 exec。
+///
+/// ```no_run
+/// use std::os::unix::process::CommandExt;
+/// let mut c = std::process::Command::new("/bin/ls");
+/// unsafe { c.pre_exec(finyard_plugin::close_leaked_fds) };
+/// ```
+pub fn close_leaked_fds() -> io::Result<()> {
+    const N: usize = 4096;
+    static mut LIST: [libc::proc_fdinfo; N] = [libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; N];
+    let size = (N * size_of::<libc::proc_fdinfo>()) as i32;
+    // SAFETY: fork 之后只有这一个线程在用这块静态缓冲；只关列出来的、没带标记的号。
+    unsafe {
+        let buf = &raw mut LIST;
+        let got = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, buf.cast(), size);
+        if got <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if got >= size {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let n = got as usize / size_of::<libc::proc_fdinfo>();
+        for i in 0..n {
+            let fd = (*buf)[i].proc_fd;
+            if fd >= 3 {
+                let fl = libc::fcntl(fd, libc::F_GETFD);
+                if fl >= 0 && fl & libc::FD_CLOEXEC == 0 {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1273,14 +1835,14 @@ mod tests {
     use std::rc::Rc;
 
     thread_local! {
-        /// 读线程把「在等」的订阅改成「接通」的中间调一下（审查 07-p1-4 造先后用）
+        /// 读线程把「在等」的订阅改成「接通」的中间调一下
         pub(super) static MID_ACCEPT: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
-        /// 读线程收到对方的 `unsub`，把号从「接通」转到「断了还没交」的中间调一下（审查 r2-q1-1 造先后用）
+        /// 读线程收到对方的 `unsub`，把号从「接通」转到「断了还没交」的中间调一下
         pub(super) static MID_END: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
     }
 
     /// 不接管标准输入输出的一套：发出的行从 `out` 收。
-    fn rig<S>(state: S) -> (App<S>, Receiver<Out>, mpsc::Sender<(HostMsg, usize)>) {
+    fn rig<S>(state: S) -> (App<S>, Receiver<Out>, mpsc::Sender<In>) {
         let (out_tx, out) = mpsc::sync_channel(256);
         let (in_tx, rx) = mpsc::channel();
         (App::with(state, Arc::new(Shared::new(out_tx)), rx), out, in_tx)
@@ -1295,7 +1857,7 @@ mod tests {
         }
     }
 
-    /// 审查 07-p1-4：读线程刚把号从「在等」里拿出来、还没放进「接通」，等的那边这时超时撤销。
+    /// 07-p1-4：读线程刚把号从「在等」里拿出来、还没放进「接通」，等的那边这时超时撤销。
     /// 撤销要么排在接通之后把它撤掉，要么接通时看到它已经不在等：最后都不能留在「接通」里。
     #[test]
     fn timeout_cannot_interleave_accept() {
@@ -1325,6 +1887,7 @@ mod tests {
             HostMsg::Reply {
                 id: 7,
                 result: Outcome::Ok(Value::Null),
+                conn: false,
             },
         );
         MID_ACCEPT.with(|f| f.borrow_mut().take());
@@ -1333,7 +1896,7 @@ mod tests {
         assert!(sh.subs.lock().unwrap().wait.is_empty());
     }
 
-    /// 审查 07-p1-5：读线程已经交过来的事件、断开，本地 `unsub` 以后不再交给插件。
+    /// 07-p1-5：读线程已经交过来的事件、断开，本地 `unsub` 以后不再交给插件。
     /// 对方先断的：断之前排着的事件照样交，再交 `on_unsub`。
     #[test]
     fn unsub_drops_queued_events() {
@@ -1370,7 +1933,7 @@ mod tests {
         assert!(sh.subs.lock().unwrap().ended.is_empty(), "交完断开还记着");
     }
 
-    /// 审查 07-p1-6：`sub_then` 发不出去（整行超了），不留「在等」的记录。
+    /// 07-p1-6：`sub_then` 发不出去（整行超了），不留「在等」的记录。
     #[test]
     fn sub_then_send_fail_leaves_nothing() {
         let (app, _out, _in) = rig(());
@@ -1419,7 +1982,7 @@ mod tests {
         (app, seen)
     }
 
-    /// 审查 r2-q1-1：对方 `unsub` 转换到一半时，主循环查这个号是不是还能交。
+    /// r2-q1-1：对方 `unsub` 转换到一半时，主循环查这个号是不是还能交。
     /// 转换不能被看到一半：查的那边要么看到「接通」，要么看到「断了还没交」，都能交，事件不丢。
     #[test]
     fn remote_end_is_one_step_for_delivery() {
@@ -1435,7 +1998,7 @@ mod tests {
         assert!(seen.load(Ordering::SeqCst), "转换到一半，排着的事件被当成没人要");
     }
 
-    /// 审查 r2-q1-1：对方 `unsub` 转换到一半时本地 `unsub`。本地撤了的，排着的事件和断开都不能再交。
+    /// r2-q1-1：对方 `unsub` 转换到一半时本地 `unsub`。本地撤了的，排着的事件和断开都不能再交。
     #[test]
     fn local_unsub_mid_remote_end() {
         let (app, _out, _in) = rig(());
@@ -1453,7 +2016,7 @@ mod tests {
         assert_eq!(seen.get(), (0, 0), "本地撤了以后还交了");
     }
 
-    /// 审查 r2-q1-2：接通、来了事件、对方断了都排着，这时等的那边超时自己撤。排着的都不能再交。
+    /// r2-q1-2：接通、来了事件、对方断了都排着，这时等的那边超时自己撤。排着的都不能再交。
     #[test]
     fn timeout_drops_queued_end() {
         let (app, _out, _in) = rig(());
@@ -1465,6 +2028,7 @@ mod tests {
             HostMsg::Reply {
                 id: 3,
                 result: Outcome::Ok(Value::Null),
+                conn: false,
             },
         );
         let e = gate(&sh, ev(3)).unwrap();
@@ -1477,5 +2041,94 @@ mod tests {
 
     fn json_big(s: &str) -> Value {
         serde_json::json!({ "pad": s })
+    }
+
+    /// 测试里直接 `sendmsg`：任意长度、任意个描述符（`chan::send` 守着「恰好一个、最多 8 KiB」，造不出坏的）。
+    fn raw_send(c: RawFd, data: &[u8], fds: &[RawFd]) {
+        let mut iov = libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        #[repr(C, align(8))]
+        struct Cb([u8; 64]);
+        let mut cb = Cb([0; 64]);
+        // SAFETY: 控制区够大、对齐。
+        unsafe {
+            let mut m: libc::msghdr = std::mem::zeroed();
+            m.msg_iov = &mut iov;
+            m.msg_iovlen = 1;
+            if !fds.is_empty() {
+                let n = std::mem::size_of_val(fds) as u32;
+                m.msg_control = cb.0.as_mut_ptr().cast();
+                m.msg_controllen = libc::CMSG_SPACE(n) as _;
+                let h = libc::CMSG_FIRSTHDR(&m);
+                (*h).cmsg_level = libc::SOL_SOCKET;
+                (*h).cmsg_type = libc::SCM_RIGHTS;
+                (*h).cmsg_len = libc::CMSG_LEN(n) as _;
+                for (i, fd) in fds.iter().enumerate() {
+                    std::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<RawFd>().add(i), *fd);
+                }
+            }
+            assert!(libc::sendmsg(c, &m, 0) >= 0, "{}", io::Error::last_os_error());
+        }
+    }
+
+    fn eof_soon(r: &mut std::io::PipeReader) -> bool {
+        use std::io::Read;
+        // SAFETY: 设非阻塞再读。
+        unsafe {
+            let fl = libc::fcntl(r.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(r.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        let mut b = [0u8; 16];
+        for _ in 0..200 {
+            match r.read(&mut b) {
+                Ok(0) => return true,
+                Ok(_) => return false,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        false
+    }
+
+    /// `v_chan_bad`：没带描述符、带两个、JSON 坏了、`t` 不认识、被截断：收到的描述符全关了，通道线程照常收下一条；
+    /// 好的那一条连同描述符交进收进队列。
+    #[test]
+    fn chan_bad_datagrams_closed() {
+        let (host, plug) = chan::pair().unwrap();
+        let (app, _out, tx) = rig(());
+        let sh = app.cx.tx.inner.clone();
+        thread::spawn(move || chan_loop(plug, tx, sh));
+        let h = host.as_raw_fd();
+        let good = br#"{"t":"serve","id":1,"from":"x","cap":"test.fd","method":"w","args":{}}"#;
+        let pipe = || std::io::pipe().unwrap();
+        // 没带描述符
+        raw_send(h, good, &[]);
+        // 带两个
+        let ((mut r1, w1), (mut r2, w2)) = (pipe(), pipe());
+        raw_send(h, good, &[w1.as_raw_fd(), w2.as_raw_fd()]);
+        drop((w1, w2));
+        assert!(eof_soon(&mut r1) && eof_soon(&mut r2), "带两个的没全关");
+        // JSON 坏了、t 不认识、被截断
+        for (what, data) in [
+            ("JSON 坏了", b"{not json".to_vec()),
+            ("t 不认识", br#"{"t":"cb","view":1,"name":"x","args":[]}"#.to_vec()),
+            ("被截断", vec![b' '; chan::MAX + 100]),
+        ] {
+            let (mut r, w) = pipe();
+            raw_send(h, &data, &[w.as_raw_fd()]);
+            drop(w);
+            assert!(eof_soon(&mut r), "{what}：描述符没关");
+        }
+        // 好的：照常收
+        let (mut r, w) = pipe();
+        raw_send(h, good, &[w.as_raw_fd()]);
+        drop(w);
+        match app.cx.rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(In::Msg(HostMsg::Serve { id: 1, .. }, _, Some(fd))) => drop(fd),
+            _ => panic!("好的那一条没交进队列"),
+        }
+        assert!(eof_soon(&mut r));
+        assert!(app.cx.rx.try_recv().is_err(), "坏的也交进去了");
     }
 }

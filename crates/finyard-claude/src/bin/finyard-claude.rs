@@ -51,7 +51,16 @@ fn main() {
     };
     let app = App::new(());
     let tx = app.sender();
-    let cfg = Config::from_env(PathBuf::from(data), Arc::new(|s: &str| eprintln!("{s}")));
+    let mut cfg = Config::from_env(PathBuf::from(data), Arc::new(|s: &str| eprintln!("{s}")));
+    // claude 退了：请主程序收掉它脱离出去的后代（X3）。在另一个线程上等回答，回了写一行日志
+    let tx3 = tx.clone();
+    cfg.reap = Some(Arc::new(move |pid: i32, uid: u64| {
+        let tx = tx3.clone();
+        std::thread::spawn(move || {
+            let r = tx.call("host.procs", "reap", serde_json::json!({"pid": pid, "uid": uid}));
+            eprintln!("claude（进程号 {pid}）的后代：host.procs reap 回 {r:?}");
+        });
+    }));
     // 事件发不出去（太大、管道断了）：断掉这个订阅，使用方照 Q3 第 4 步重订
     let me: Arc<OnceLock<Agent>> = Arc::default();
     let (tx2, me2) = (tx.clone(), me.clone());

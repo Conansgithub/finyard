@@ -1,0 +1,17 @@
+[package]
+name = "finyard-fake-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# 模拟一个讲 ACP（Agent Client Protocol）的外部代理，只用于离线测试，不随程序发行。
+# 库部分是测试用的客户端（起 fake-acp、发请求、等消息），别的 crate 的测试可以直接拿来用。
+[[bin]]
+name = "fake-acp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true

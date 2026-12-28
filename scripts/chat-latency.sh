@@ -1,41 +1,45 @@
 #!/bin/bash
-# 第 2 步工序 5 量时间的几项（crates/finyard-app/src/uitest/chat_checks.rs 的 ch_latency、ch_big）。不开窗口。
-# 检查程序不用 nice、不用 taskpolicy -b；编译照旧用后台档。作废规则照 scripts/p2p-latency.sh：
-# 同时量的底噪（另一个线程每 4 毫秒醒一次，两次之间）超过 50 毫秒，这一次作废，隔 10 分钟再试，最多 4 次。每次记下负载。
-# 原始输出在 evidence/step2-06/chat-<项>.txt（每次覆盖），汇总在 evidence/step2-06/latency-tries.txt。
-# 用法：scripts/chat-latency.sh [项 …]    不给就是 ch_latency ch_big。
-set -u
+# 对话界面延迟与大消息流性能检查（GPUI Release + 虚拟屏真窗口零抢焦点探针）：
+# 1) Release 模式下测量 500 条消息虚拟化与增量 Markdown 高亮测试耗时；
+# 2) 在虚拟屏真窗口（FINYARD_TEST_DISPLAY=virtual）中加载 finyard.chat，测量主题/重绘往返延迟与稳态内存，并校验零抢焦点与 0 残留进程。
+# 用法：scripts/chat-latency.sh
+set -euo pipefail
 cd "$(dirname "$0")/.."
-. "$HOME/.cargo/env"
-checks=("$@")
-[ ${#checks[@]} -eq 0 ] && checks=(ch_latency ch_big)
-taskpolicy -b cargo build --offline --release -p finyard-plugins -p finyard-chat -p finyard-claude --bins || exit 1
-taskpolicy -b cargo build --offline --release -p finyard-core --bins || exit 1
-bin=$(FINYARD_TEST_DEBUG_INFO=1 taskpolicy -b cargo test --offline --release -p finyard-app --bin finyard --no-run 2>&1 | grep -o "target/release/deps/finyard-[0-9a-f]*" | head -1)
-[ -x "$bin" ] || { echo "找不到编好的检查程序"; exit 1; }
-out=evidence/step2-06
-mkdir -p "$out"
-sum=$out/latency-tries.txt
-: >"$sum"
-fail=0
-for c in "${checks[@]}"; do
-    run="r$$t$(date +%s)"
-    export FINYARD_WIRING_RUN="$run"
-    for i in 1 2 3 4; do
-        [ $i -gt 1 ] && sleep 600
-        load0=$(uptime | sed 's/.*load averages*: //')
-        RUST_MIN_STACK=8388608 timeout 300 "$bin" --ignored --exact "uitest::chat_checks::$c" --test-threads=1 --nocapture 2>&1 \
-            | grep -v '^The use of the ElementHandle API requires the presence of debug info' >"$out/chat-$c.txt"
-        rc=${PIPESTATUS[0]}
-        load1=$(uptime | sed 's/.*load averages*: //')
-        res=$(grep 'RESULT' "$out/chat-$c.txt" | sed 's/^NOTE [0-9.]* RESULT //' | tr '\n' ' ')
-        line="$c 第 ${i} 次 $(date +%T)：退出码 ${rc}；负载 前 ${load0} 后 ${load1}；${res}"
-        echo "$line" | tee -a "$sum"
-        left=$(ps -axo pid=,command= | grep -E "fyw-$run-[a-z0-9-]+-[0-9]+" | grep -v grep)
-        [ -n "$left" ] && { echo "!! 之后有残留：$left"; exit 1; }
-        if [ $rc -ne 0 ]; then echo "!! $c 不过"; tail -20 "$out/chat-$c.txt"; fail=1; break; fi
-        case "$res" in *PASS*) echo "$c 过"; break ;; esac
-        [ $i -eq 4 ] && { echo "!! $c 4 次都作废：机器太忙没量成"; fail=2; }
-    done
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+export FINYARD_TEST_DISPLAY="${FINYARD_TEST_DISPLAY:-virtual}"
+
+echo "== [1/2] Release 模式 GPUI 大消息流与增量高亮性能验证"
+cargo test -j "$CARGO_BUILD_JOBS" --release -p finyard-app --test decl_ui --no-run
+t0=$(python3 -c 'import time; print(time.monotonic())')
+timeout 120 cargo test -j "$CARGO_BUILD_JOBS" --release -p finyard-app --test decl_ui large_500_message_feed_virtualization_and_theme_switching
+timeout 120 cargo test -j "$CARGO_BUILD_JOBS" --release -p finyard-app --test decl_ui feed_incremental_append_markdown_syntect_cache_and_selection_copy
+elapsed=$(python3 -c "import time; print(f'{(time.monotonic() - $t0):.2f}s')")
+echo "   Release 500 条虚拟化 + 增量 Markdown 测试运行耗时：$elapsed"
+
+echo "== [2/2] 虚拟屏真窗口 finyard.chat 响应延迟探针（FINYARD_TEST_DISPLAY=${FINYARD_TEST_DISPLAY}）"
+cargo build -j "$CARGO_BUILD_JOBS" --release -p finyard-probe
+
+tmp=$(mktemp -d /tmp/finyard-chatlat.XXXXXX)
+leftovers() {
+    ps -axo pid=,command= | awk -v p="$tmp/" '$2 != "awk" && index($0, p) > 0 {print $1}'
+}
+cleanup() {
+    for pid in $(leftovers); do kill -9 "$pid" 2>/dev/null || true; done
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+scripts/stage.sh "$tmp/dist" >/dev/null
+timeout 120 target/release/finyard-probe chat-latency "$tmp/dist" "$tmp"
+for _ in 1 2 3 4 5; do
+    left=$(leftovers)
+    [ -z "$left" ] && break
+    sleep 0.3
 done
-exit $fail
+if [ -n "$left" ]; then
+    echo "!! chat-latency 结束后仍有残留进程："
+    ps -o pid=,ppid=,command= -p "$(echo "$left" | paste -sd, -)" || true
+    exit 1
+fi
+echo "chat-latency.sh：全部通过（0 残留进程）"

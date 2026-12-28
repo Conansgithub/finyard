@@ -9,7 +9,7 @@ protocol = 1
 exec = "bin/example"
 
 [ui]
-file = "ui/main.slint"
+mode = "declarative"
 # 1200×800 的窗口切成四块也要排得下（E11）
 min_width = 320
-min_height = 240
+min_height = 280

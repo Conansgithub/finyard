@@ -1,0 +1,28 @@
+[package]
+name = "finyard-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# 测试构建：每出一帧在日志里写一行 FRAME 并带测试钩子，正式发行版不启用
+testhooks = []
+
+[dependencies]
+finyard-plugin = { path = "../finyard-plugin" }
+libc.workspace = true
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+fontique = "=0.11.1"
+swash = "=0.2.10"
+
+[[bin]]
+name = "finyard-term"
+path = "src/main.rs"
+
+# 测试构建：同一份代码启用 testhooks 编译，不影响正式的 finyard-term 二进制
+[[bin]]
+name = "finyard-term-test"
+path = "src/bin/test.rs"
+required-features = ["testhooks"]

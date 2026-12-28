@@ -1,0 +1,9 @@
+id = "finyard.acp"
+name = "外部代理"
+version = "0.1.0"
+protocol = 1
+provides = ["agent"]
+uses = ["host.coord", "host.worktree", "host.procs"]
+description = "在 finyard 里用 agy、Claude Code 这些外部编程代理。闲着的代理到点自动停，说话就唤醒。"
+[process]
+exec = "bin/finyard-acp"

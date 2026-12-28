@@ -1,13 +1,23 @@
-//! 对话插件里不靠管道的那一块：Claude Code 插件的条目（Q4）怎么变成对话的行、摘要怎么变成会话列表的行、钟点。
-//! 行的样子见 `plugins/chat/ui/main.slint` 的 `Line`、`Sess`。
+//! 对话插件里不靠管道的那一块：提供方的条目（Q4）怎么变成对话的行、摘要怎么变成会话列表的行、钟点。
+//! 行都是声明式界面的节点（`docs/decl-ui.md`）：对话的行放进消息流，会话的行放进列表。
+//!
+//! 工作区总览插件（`finyard-workspaces`）也用这个库：[`fleet`] 管全部 `agent` 提供方，[`jump`] 请对话插件打开一个会话。
+use finyard_plugin::Error;
+use finyard_plugin::agent::{State5, SummaryExt};
+use finyard_plugin::decl;
 use finyard_plugin::serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub mod fleet;
+pub mod jump;
+pub mod place;
+pub mod ui;
 
 /// 一个对话在一个视图里最多放的行数、字节数（R3）。
 pub const MAX_LINES: usize = 1500;
 pub const MAX_BYTES: usize = 800 * 1024;
-/// 主程序一个列表属性最多的行数（C4）。按 `proto::rows` 数：里面的数组每一项也算一行。
-pub const LIST_ROWS: u64 = 2000;
+/// 主程序一段消息流最多的行数（C4）。行里嵌着的节点每个也算一行（[`count_rows`]）。
+pub const LIST_ROWS: usize = 2000;
 
 pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
@@ -15,6 +25,22 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 pub fn n(v: &Value, k: &str) -> u64 {
     v[k].as_u64().unwrap_or(0)
+}
+
+/// 对方回的 `err.code`。不是对方回的（超时、管道断了）是空的。
+pub fn code(e: &Error) -> &str {
+    match e {
+        Error::Remote(c) => &c.code,
+        _ => "",
+    }
+}
+
+/// 出错的原因，给人看。
+pub fn why(e: &Error) -> String {
+    match e {
+        Error::Remote(c) => c.text.clone().unwrap_or_else(|| c.code.clone()),
+        e => e.to_string(),
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -57,7 +83,21 @@ pub fn span(ms: u64) -> String {
 }
 
 pub fn usd(x: f64) -> String {
-    format!("${x:.2}")
+    // 一笔都没有时加出来的是 -0
+    format!("${:.2}", x + 0.0)
+}
+
+/// 能选中、能复制的一段字。`mono` 是代码块、命令、工具的输出。
+fn words(label: &str, text: &str, mono: bool) -> Value {
+    json!({"type": "text", "style": if mono { "code" } else { "read" }, "label": label, "text": text})
+}
+
+fn button(label: &str, text: &str, name: &str, args: Value) -> Value {
+    json!({"type": "button", "label": label, "text": text, "action": {"name": name, "args": args}})
+}
+
+fn faint(text: &str) -> Value {
+    json!({"type": "text", "style": "small", "shade": "faint", "text": text})
 }
 
 /// 回答的一段字切成正文和代码块：``` 包着的是代码块（等宽、按字换行）。记号照样留着（第 7 步再按格式显示）。
@@ -111,15 +151,30 @@ pub fn blocks_from(text: &str, st: &mut Fence) -> Vec<Value> {
 fn push_block(out: &mut Vec<Value>, cur: &mut String, mono: bool) {
     let t = cur.trim_end_matches('\n');
     if !t.trim().is_empty() {
-        out.push(json!({"text": t, "mono": mono}));
+        out.push(words("对话:回答", t, mono));
     }
     cur.clear();
 }
 
-/// 一个对话的一行（`Line`）。
-fn line(kind: i32, n: u64, text: &str) -> Value {
-    json!({"kind": kind, "n": n, "text": text, "time": "", "blocks": [], "tools": [], "open": false, "card": 0,
-        "opts": [], "writing": -1})
+/// 对话的一行：消息流的一个节点。`n` 是条目号。
+fn line(n: u64, mut node: Value) -> Value {
+    node["key"] = json!(format!("n{n}"));
+    node
+}
+
+/// 你的话。`key`：还没成为条目的没有号。
+fn user(key: String, text: &str, at_ms: u64) -> Value {
+    json!({"type": "user", "key": key, "badge": "你", "label": "对话:你的话", "text": text, "since": clock(at_ms)})
+}
+
+/// 一行灰字：答过了、撤回了的卡片，提供方的一句说明。
+fn gray(n: u64, label: &str, text: &str) -> Value {
+    line(n, json!({"type": "text", "shade": "faint", "label": label, "text": text}))
+}
+
+/// 要人动手的一张卡片。
+fn card(n: u64, label: &str, title: &str, since: String, kids: Vec<Value>) -> Value {
+    line(n, json!({"type": "card", "label": label, "text": title, "since": since, "children": kids}))
 }
 
 /// 一个选择题卡片上，这个对话这边记着的：每道题点了哪几个、自己写的字、正在写第几道。
@@ -195,6 +250,8 @@ pub fn tools_text(tools: &[&Value]) -> String {
 /// `items` 是这个对话收到的条目（按 `n`）；`lo..=hi` 是这一屏放哪些；`open_tools` 是点开了的工具行（按它第一个工具的 `n`）；
 /// `choices` 是选择题点到哪了；`pending` 是按了回车、还没成为条目的你的话；`now` 是现在（墙上的钟，毫秒）。
 pub struct Screen<'a> {
+    /// 哪个对话。「自己写」的输入框带着它：条目号每个对话都从 1 数，换到别的对话不能带着上一个对话打了一半的字
+    pub conv: &'a str,
     pub items: &'a BTreeMap<u64, Value>,
     pub lo: u64,
     pub hi: Option<u64>,
@@ -202,38 +259,18 @@ pub struct Screen<'a> {
     pub choices: &'a BTreeMap<u64, ChoiceSel>,
     pub pending: &'a [(String, u64)],
     pub now: u64,
+    /// 这个提供方按美元记花费（`capabilities.budget_usd`）。不记的一轮完了只写用时
+    pub usd: bool,
 }
 
 impl Screen<'_> {
     pub fn lines(&self) -> Vec<Value> {
         let mut out: Vec<Value> = vec![];
         // 这一轮的工具行在 out 里的位置，和它收着的工具
-        let mut tool_line: Option<(usize, Vec<&Value>)> = None;
-        let flush = |out: &mut Vec<Value>, tl: &mut Option<(usize, Vec<&Value>)>, open: &BTreeSet<u64>| {
-            if let Some((i, tools)) = tl.take() {
-                let n0 = n(&out[i], "n");
-                out[i]["text"] = json!(tools_text(&tools));
-                if open.contains(&n0) {
-                    let full = full_tools(&tools);
-                    out[i]["open"] = json!(true);
-                    out[i]["tools"] = json!(
-                        tools
-                            .iter()
-                            .enumerate()
-                            .map(|(j, t)| {
-                                // 一行放不下的工具只放摘要，第一个放不下的说一声
-                                let (input, output) = if j < full { (s(t, "input"), s(t, "output")) } else { ("", "") };
-                                let output = if j == full && output.is_empty() {
-                                    format!("（后面 {} 个工具的输出太多，没放）", tools.len() - full)
-                                } else {
-                                    output.to_string()
-                                };
-                                json!({"summary": s(t, "summary"), "input": input, "output": output,
-                                    "state": match s(t, "state") { "running" => 0, "error" => 2, "interrupted" => 3, _ => 1 }})
-                            })
-                            .collect::<Vec<_>>()
-                    );
-                }
+        let mut tool_line: Option<(usize, u64, Vec<&Value>)> = None;
+        let flush = |out: &mut Vec<Value>, tl: &mut Option<(usize, u64, Vec<&Value>)>| {
+            if let Some((i, n0, tools)) = tl.take() {
+                out[i] = self.tools(n0, &tools);
             }
         };
         let hi = self.hi.unwrap_or(u64::MAX);
@@ -245,90 +282,127 @@ impl Screen<'_> {
             }
             match s(it, "kind") {
                 "user" => {
-                    flush(&mut out, &mut tool_line, self.open_tools);
-                    let mut l = line(0, k, s(it, "text"));
-                    l["time"] = json!(clock(n(it, "at_ms")));
-                    out.push(l);
+                    flush(&mut out, &mut tool_line);
+                    out.push(user(format!("n{k}"), s(it, "text"), n(it, "at_ms")));
                 }
                 "text" => {
                     let b = blocks_from(s(it, "text"), &mut fence);
                     if !b.is_empty() {
-                        let mut l = line(1, k, "");
-                        l["blocks"] = json!(b);
-                        out.push(l);
+                        out.push(line(k, json!({"type": "reply", "badge": "C", "children": b})));
                     }
                 }
                 "tool" => match &mut tool_line {
-                    Some((_, tools)) => tools.push(it),
+                    Some((.., tools)) => tools.push(it),
                     None => {
-                        out.push(line(2, k, ""));
-                        tool_line = Some((out.len() - 1, vec![it]));
+                        out.push(Value::Null);
+                        tool_line = Some((out.len() - 1, k, vec![it]));
                     }
                 },
-                "permit" => {
-                    let what = s(it, "summary");
-                    let l = match s(it, "state") {
-                        "waiting" => {
-                            let mut l = line(3, k, &format!("{what}\n{}", s(it, "input")));
-                            l["time"] = json!(format!("等了 {}", span(self.now.saturating_sub(n(it, "at_ms")))));
-                            l
-                        }
-                        st => {
-                            let w = match st {
-                                "allowed" => "批准了",
-                                "denied" => "拒绝了",
-                                _ => "撤回了",
-                            };
-                            let mut l = line(3, k, &format!("{w}：{what}"));
-                            l["card"] = json!(1);
-                            l
-                        }
-                    };
-                    out.push(l);
-                }
+                "permit" => out.push(self.permit(k, it)),
                 "choice" => out.push(self.choice(k, it)),
-                "note" => out.push(line(5, k, s(it, "text"))),
+                "note" => out.push(gray(k, "对话:灰字", s(it, "text"))),
                 "turn_end" => {
-                    flush(&mut out, &mut tool_line, self.open_tools);
+                    flush(&mut out, &mut tool_line);
                     if it["local"] != true {
-                        let money = format!("这一轮 {} · {}", usd(it["turn_usd"].as_f64().unwrap_or(0.0)), span(n(it, "ms")));
-                        let t = match s(it, "result") {
-                            "interrupted" => format!("打断了 · {money}"),
-                            "error" => format!("出错了 · {money}"),
-                            "budget" => format!("到了花费上限 · {money}"),
-                            _ => money,
-                        };
-                        out.push(line(6, k, &t));
+                        out.push(self.turn_end(k, it));
                     }
                 }
                 _ => {}
             }
         }
-        flush(&mut out, &mut tool_line, self.open_tools);
+        flush(&mut out, &mut tool_line);
         // 按了回车、还没成为条目的你的话（跟着最新时才放）
         if self.hi.is_none() {
-            for (i, (t, at)) in self.pending.iter().enumerate() {
-                let mut l = line(0, 0, t);
-                // 还没有条目号：用负数，点不到别的行
-                l["n"] = json!(-1 - i as i64);
-                l["time"] = json!(clock(*at));
-                out.push(l);
-            }
+            let own = |(i, (t, at)): (usize, &(String, u64))| user(format!("p{i}"), t, *at);
+            out.extend(self.pending.iter().enumerate().map(own));
         }
         out
     }
 
+    fn waited(&self, it: &Value) -> String {
+        format!("等了 {}", span(self.now.saturating_sub(n(it, "at_ms"))))
+    }
+
+    /// 一轮里的工具合成一行，点开看每一个。`n0` 是第一个工具的条目号。
+    fn tools(&self, n0: u64, tools: &[&Value]) -> Value {
+        let open = self.open_tools.contains(&n0);
+        let mut kids = vec![];
+        if open {
+            let full = full_tools(tools);
+            for (j, t) in tools.iter().enumerate() {
+                let end = match s(t, "state") {
+                    "running" => " · 在跑",
+                    "error" => " · 出错了",
+                    "interrupted" => " · 打断了",
+                    _ => "",
+                };
+                kids.push(json!({"type": "text", "shade": "dim", "label": "对话:一个工具", "text": format!("{}{end}", s(t, "summary"))}));
+                // 一行放不下的工具只放摘要，第一个放不下的说一声
+                if j < full {
+                    let io = [("对话:输入", s(t, "input")), ("对话:输出", s(t, "output"))];
+                    kids.extend(io.iter().filter(|x| !x.1.is_empty()).map(|(l, x)| words(l, x, true)));
+                } else if j == full {
+                    let rest = tools.len() - full;
+                    kids.push(words("对话:输出", &format!("（后面 {rest} 个工具的输出太多，没放）"), true));
+                }
+            }
+        }
+        line(
+            n0,
+            json!({"type": "fold", "label": "对话:工具", "text": tools_text(tools), "open": open,
+                "action": {"name": "tools", "args": [n0]}, "children": kids}),
+        )
+    }
+
+    /// 等你批准。只有「批准」「拒绝」：批准只管这一次。
+    fn permit(&self, k: u64, it: &Value) -> Value {
+        let what = s(it, "summary");
+        let w = match s(it, "state") {
+            "waiting" => {
+                let mut yes = button("批准", "批准", "permit", json!([k, true]));
+                yes["tone"] = json!("call");
+                let no = button("拒绝", "拒绝", "permit", json!([k, false]));
+                let kids = vec![
+                    words("对话:要批准的", &format!("{what}\n{}", s(it, "input")), true),
+                    json!({"type": "toolbar", "children": [yes, no, {"type": "spacer"}, faint("只批这一次")]}),
+                ];
+                return card(k, "对话:批准卡片", "等你批准", self.waited(it), kids);
+            }
+            "allowed" => "批准了",
+            "denied" => "拒绝了",
+            _ => "撤回了",
+        };
+        gray(k, "对话:批准过的", &format!("{w}：{what}"))
+    }
+
+    fn turn_end(&self, k: u64, it: &Value) -> Value {
+        let took = span(n(it, "ms"));
+        let money = if self.usd {
+            format!("这一轮 {} · {took}", usd(it["turn_usd"].as_f64().unwrap_or(0.0)))
+        } else {
+            format!("这一轮 {took}")
+        };
+        let t = match s(it, "result") {
+            "interrupted" => format!("打断了 · {money}"),
+            "error" => format!("出错了 · {money}"),
+            "budget" => format!("到了花费上限 · {money}"),
+            _ => money,
+        };
+        let copy = button("对话:复制整条", "复制整条", "copy", json!([k, {"clip": true}]));
+        line(k, json!({"type": "toolbar", "children": [copy, faint(&t)]}))
+    }
+
+    /// 选择题：每道题一组按钮，最后一个「自己写」。
     fn choice(&self, k: u64, it: &Value) -> Value {
-        let qs = it["questions"].as_array().cloned().unwrap_or_default();
+        let qs = it["questions"].as_array().map(Vec::as_slice).unwrap_or_default();
         if s(it, "state") != "waiting" {
-            let first = qs.first().map(|q| s(q, "question").to_string()).unwrap_or_default();
+            let first = qs.first().map_or("", |q| s(q, "question"));
             let w = if s(it, "state") == "answered" { "答了" } else { "撤回了" };
-            let mut l = line(4, k, &format!("{w}：{first}"));
-            l["card"] = json!(1);
-            return l;
+            return gray(k, "对话:答过的", &format!("{w}：{first}"));
         }
         let sel = self.choices.get(&k).cloned().unwrap_or_else(|| ChoiceSel::new(qs.len()));
-        let mut opts = vec![];
+        let row = |kids: Vec<Value>| json!({"type": "toolbar", "children": kids});
+        let mut kids = vec![];
         for (q, qu) in qs.iter().enumerate() {
             let head = s(qu, "header");
             let title = if head.is_empty() {
@@ -336,22 +410,31 @@ impl Screen<'_> {
             } else {
                 format!("{head} · {}", s(qu, "question"))
             };
-            opts.push(json!({"kind": 0, "q": q, "i": 0, "label": title, "desc": "", "picked": false}));
+            kids.push(json!({"type": "text", "style": "strong", "label": "对话:题目", "text": title}));
             for (i, o) in qu["options"].as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
-                let picked = sel.picked.get(q).is_some_and(|p| p.contains(&i));
-                opts.push(json!({"kind": 1, "q": q, "i": i, "label": s(o, "label"), "desc": s(o, "description"), "picked": picked}));
+                let mut b = button("", s(o, "label"), "pick-opt", json!([k, q, i]));
+                if sel.picked.get(q).is_some_and(|p| p.contains(&i)) {
+                    b["tone"] = json!("primary");
+                }
+                let desc = s(o, "description");
+                kids.push(row(if desc.is_empty() { vec![b] } else { vec![b, faint(desc)] }));
             }
-            let own = sel.texts.get(q).cloned().flatten();
-            opts.push(json!({"kind": 2, "q": q, "i": 0, "label": own.unwrap_or_default(), "desc": "", "picked": false}));
+            if sel.writing == q as i32 {
+                let key = format!("own/{}/{k}/{q}", self.conv);
+                let done = json!({"name": "write-done", "args": [k, q, {"input": key}]});
+                kids.push(json!({"type": "input", "key": key, "label": "对话:自己写", "placeholder": "写你的回答，回车交", "submit": done}));
+            } else {
+                let own = sel.texts.get(q).cloned().flatten().unwrap_or_default();
+                let b = button("", "自己写", "write-opt", json!([k, q]));
+                kids.push(row(if own.is_empty() { vec![b] } else { vec![b, faint(&own)] }));
+            }
         }
         if needs_done(&it["questions"]) {
-            opts.push(json!({"kind": 3, "q": 0, "i": 0, "label": "", "desc": "", "picked": false}));
+            let mut b = button("", "好了", "choice-done", json!([k]));
+            b["tone"] = json!("call");
+            kids.push(row(vec![b]));
         }
-        let mut l = line(4, k, "");
-        l["time"] = json!(format!("等了 {}", span(self.now.saturating_sub(n(it, "at_ms")))));
-        l["opts"] = json!(opts);
-        l["writing"] = json!(sel.writing);
-        l
+        card(k, "对话:选择题卡片", "等你回答", self.waited(it), kids)
     }
 }
 
@@ -408,15 +491,19 @@ fn fence_at(items: &BTreeMap<u64, Value>, lo: u64) -> Fence {
     st
 }
 
-/// 一行里嵌着的块太多（主程序按嵌套数行，q4 第 6 条）：回答的块合成一个正文块，字都在。返回改没改。
-pub fn squeeze(l: &mut Value) -> bool {
-    let b = l["blocks"].as_array().map_or(0, Vec::len);
-    if b <= 64 {
-        return false;
+/// 一行里嵌着的块太多（主程序按嵌套数行，q4 第 6 条）：回答的块合成一个正文块，字都在。
+pub fn squeeze(l: &mut Value) {
+    let kids = l["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if l["type"] != "reply" || kids.len() <= 64 {
+        return;
     }
-    let t: Vec<&str> = l["blocks"].as_array().unwrap().iter().map(|x| s(x, "text")).collect();
-    l["blocks"] = json!([{"text": t.join("\n"), "mono": false}]);
-    true
+    let t: Vec<&str> = kids.iter().map(|x| s(x, "text")).collect();
+    l["children"] = json!([words("对话:回答", &t.join("\n"), false)]);
+}
+
+/// 一组行按主程序的数法有多少行：里面的节点每个也算一行（C4）。
+pub fn count_rows(rows: &[Value]) -> usize {
+    rows.iter().map(decl::count).sum()
 }
 
 /// 一行的字节数（JSON），守 800 KiB 用。
@@ -424,11 +511,9 @@ pub fn bytes(l: &Value) -> usize {
     finyard_plugin::serde_json::to_string(l).map_or(0, |s| s.len())
 }
 
-/// 行太多、太大了没有：外层 1500 行、800 KiB（R3），按主程序的数法（里面的数组也算）2000 行（C4）。
+/// 行太多、太大了没有：外层 1500 行、800 KiB（R3），按主程序的数法（里面的节点也算）2000 行（C4）。
 pub fn too_big(lines: &[Value]) -> bool {
-    lines.len() > MAX_LINES
-        || lines.iter().map(|l| 1 + finyard_plugin::proto::rows(l)).sum::<u64>() > LIST_ROWS
-        || lines.iter().map(bytes).sum::<usize>() > MAX_BYTES
+    lines.len() > MAX_LINES || count_rows(lines) > LIST_ROWS || lines.iter().map(bytes).sum::<usize>() > MAX_BYTES
 }
 
 /// 「复制整条」：从 `turn_end` 的 `n` 往前，到上一个你的话（或上一轮完了）为止的全部 `text`。
@@ -487,44 +572,64 @@ impl TurnCopy {
     }
 }
 
-/// 会话列表的分组：0 等你、1 在跑、2 歇着。
-pub fn group_of(state: &str) -> usize {
-    match state {
-        "waiting" => 0,
-        "starting" | "running" => 1,
-        _ => 2,
+/// 会话按 5 态分组，照这个先后排：要人动手的在最前面。
+pub const GROUPS: [State5; 5] = [State5::WaitingHuman, State5::Working, State5::WaitingAgent, State5::Idle, State5::Stopped];
+
+/// 5 态给人看的字。
+pub fn state_word(st: State5) -> &'static str {
+    match st {
+        State5::WaitingHuman => "等你",
+        State5::Working => "在干活",
+        State5::WaitingAgent => "等别的代理",
+        State5::Idle => "空闲",
+        State5::Stopped => "已停",
     }
 }
 
-/// 会话列表的一行（`Sess`）。`asks_choice` 是这个对话在等的是选择题。
-pub fn sess_row(sm: &Value, now: u64, asks_choice: bool) -> Value {
-    let st = s(sm, "state");
+/// 空闲着的外部代理还有多久停（摘要的 `idle_deadline_ms`）。不在倒计时是 `None`。
+pub fn idle_left(sm: &Value, now: u64) -> Option<String> {
+    SummaryExt::from_summary(sm).idle_deadline_ms.map(|t| span(t.saturating_sub(now)))
+}
+
+/// 会话列表的一行。`key` 是点它时回给插件的号，`label` 是代理名，`asks_choice` 是这个对话在等的是选择题。
+pub fn sess_row(key: &str, sm: &Value, st: State5, label: &str, now: u64, asks_choice: bool) -> Value {
     let upd = n(sm, "updated_ms");
     let bg = n(sm, "bg");
+    // v1 的 `starting`、`broken` 比 5 态细，照样说出来
+    let v1 = s(sm, "state");
     let (status, mut sub, hl) = match st {
-        "waiting" => (4, "Claude".to_string(), if asks_choice { "等你回答" } else { "等你批准" }),
-        "running" => (0, "Claude · 在跑".into(), ""),
-        "starting" => (1, "Claude · 在起".into(), ""),
-        "broken" => (6, "Claude".into(), "接不上"),
-        _ => (2, "Claude · 歇着".into(), ""),
+        State5::WaitingHuman => (Some("ask"), label.to_string(), if asks_choice { "等你回答" } else { "等你批准" }),
+        State5::Working if v1 == "starting" => (Some("start"), format!("{label} · 在起"), ""),
+        State5::Working => (Some("run"), format!("{label} · 在干活"), ""),
+        State5::WaitingAgent => (Some("start"), format!("{label} · 等别的代理"), ""),
+        State5::Idle => (
+            Some("stopped"),
+            match idle_left(sm, now) {
+                Some(left) => format!("{label} · 空闲，{left}后停"),
+                None => format!("{label} · 空闲"),
+            },
+            "",
+        ),
+        State5::Stopped if v1 == "broken" => (Some("error"), label.to_string(), "接不上"),
+        // 已停的不画记号
+        State5::Stopped => (None, format!("{label} · 已停"), ""),
     };
-    if bg > 0 && hl.is_empty() {
-        sub = format!("Claude · 后台有 {bg} 个命令在跑");
+    if bg > 0 && hl.is_empty() && st != State5::Stopped {
+        sub = format!("{label} · 后台有 {bg} 个命令在跑");
     }
     let since = match st {
-        "waiting" => format!("等了 {}", span(now.saturating_sub(upd))),
-        "starting" | "running" => format!("{}前", span(now.saturating_sub(upd))),
+        State5::WaitingHuman => format!("等了 {}", span(now.saturating_sub(upd))),
+        State5::Working | State5::WaitingAgent => format!("{}前", span(now.saturating_sub(upd))),
         _ => clock(upd),
     };
     let title = if s(sm, "title").is_empty() { "新对话" } else { s(sm, "title") };
-    json!({"group": false, "gtext": "", "gcount": "", "tone": 0, "conv": s(sm, "conv"), "status": status,
-        "title": title, "sub": sub, "hl": hl, "bars": sm["bars"].as_array().cloned().unwrap_or_default(), "since": since})
+    json!({"type": "row", "key": format!("s/{key}"), "status": status, "text": title, "sub": sub, "hl": hl, "hl_end": true, "since": since,
+        "bars": sm["bars"].as_array().cloned().unwrap_or_default(), "action": {"name": "open", "args": [key]}})
 }
 
-pub fn group_row(g: usize, count: usize) -> Value {
-    let t = ["等你", "在跑", "歇着"][g];
-    json!({"group": true, "gtext": t, "gcount": count.to_string(), "tone": if g == 0 { 1 } else { 0 }, "conv": "",
-        "status": 0, "title": "", "sub": "", "hl": "", "bars": [], "since": ""})
+pub fn group_row(st: State5, count: usize) -> Value {
+    let tone = if st == State5::WaitingHuman { "call" } else { "plain" };
+    json!({"type": "group", "key": format!("g/{}", state_word(st)), "text": state_word(st), "count": count.to_string(), "tone": tone})
 }
 
 /// 最近动过的先：按（`updated_ms`，`conv`）从大到小（Q3 `list` 的排法）。
@@ -547,17 +652,6 @@ pub fn recent_folders(sorted: &[&Value]) -> Vec<String> {
     out
 }
 
-/// Claude Code 插件不在时对话顶上那一行（P4 的五档）。`None` 是一条 `peer` 都没收到过。
-pub fn banner(peer: Option<&str>) -> &'static str {
-    match peer {
-        Some("up") => "",
-        Some("stuck") => "Claude Code 插件没响应",
-        Some("down") => "Claude Code 插件在重启",
-        Some("off") => "Claude Code 插件停着，去插件管理启用",
-        _ => "没装 Claude Code 插件",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,12 +668,12 @@ mod tests {
     fn code_blocks_split() {
         let b = blocks("先看这个：\n```rust\nlet a = 1;\n```\n好了");
         assert_eq!(b.len(), 3);
-        assert_eq!(b[1]["mono"], true);
+        assert_eq!(b[1]["style"], "code");
         assert_eq!(b[1]["text"], "```rust\nlet a = 1;\n```");
         assert_eq!(b[2]["text"], "好了");
         // 没收尾的代码块（还在出字）也按代码块
         let b = blocks("x\n```\nfn a()");
-        assert_eq!(b[1]["mono"], true);
+        assert_eq!(b[1]["style"], "code");
     }
 
     /// 一个代码块被切成两个条目（第二段没有开头的围栏），连围栏那一行也被切成两半：接着认，不错位。
@@ -592,6 +686,7 @@ mod tests {
         items.insert(4, it("text", json!({"text": " = 2;\n```\n说完了"})));
         items.insert(5, it("turn_end", json!({"result": "ok", "turn_usd": 0.0, "ms": 1})));
         let sc = Screen {
+            conv: "a",
             items: &items,
             lo: 0,
             hi: None,
@@ -599,23 +694,26 @@ mod tests {
             choices: &BTreeMap::new(),
             pending: &[],
             now: 0,
+            usd: true,
         };
         let l = sc.lines();
         let monos: Vec<Vec<bool>> = l[1..4]
             .iter()
-            .map(|x| x["blocks"].as_array().unwrap().iter().map(|b| b["mono"] == true).collect())
+            .map(|x| x["children"].as_array().unwrap().iter().map(|b| b["style"] == "code").collect())
             .collect();
         // 第 2 条：正文、半个围栏（还不认得）；第 3 条：整段代码；第 4 条：代码的后一半、正文
         assert_eq!(monos, vec![vec![false], vec![true], vec![true, false]], "{l:?}");
-        assert_eq!(l[3]["blocks"][1]["text"], "说完了");
+        assert_eq!(l[3]["children"][1]["text"], "说完了");
         // 单独一段时照旧
-        assert_eq!(blocks("x\n```\nfn a()")[1]["mono"], true);
+        assert_eq!(blocks("x\n```\nfn a()")[1]["style"], "code");
     }
 
     /// 外层不到 1500 行、里面的块合起来超过 2000 行，也算太多（主程序按嵌套数）。
     #[test]
     fn nested_rows_count() {
-        let l: Vec<Value> = (0..1001).map(|_| json!({"blocks": [{"text": "a"}]})).collect();
+        let l: Vec<Value> = (0..1001)
+            .map(|_| json!({"type": "reply", "children": [{"type": "text", "text": "a"}]}))
+            .collect();
         assert!(too_big(&l));
         assert!(!too_big(&l[..999]));
     }
@@ -632,6 +730,7 @@ mod tests {
         items.insert(7, it("turn_end", json!({"result": "ok", "local": true})));
         let open: BTreeSet<u64> = [2].into();
         let sc = Screen {
+            conv: "a",
             items: &items,
             lo: 0,
             hi: None,
@@ -639,13 +738,16 @@ mod tests {
             choices: &BTreeMap::new(),
             pending: &[],
             now: 0,
+            usd: true,
         };
         let l = sc.lines();
-        let kinds: Vec<i64> = l.iter().map(|x| x["kind"].as_i64().unwrap()).collect();
-        assert_eq!(kinds, vec![0, 2, 1, 6]);
+        let kinds: Vec<&str> = l.iter().map(|x| s(x, "type")).collect();
+        assert_eq!(kinds, vec!["user", "fold", "reply", "toolbar"]);
         assert_eq!(l[1]["text"], "读了 2 个文件 · 改了 1 个 · 12 秒");
-        assert_eq!(l[1]["tools"].as_array().unwrap().len(), 3);
-        assert_eq!(l[3]["text"], "这一轮 $0.04 · 18 秒");
+        assert_eq!(l[1]["children"].as_array().unwrap().len(), 3);
+        assert_eq!(l[3]["children"][1]["text"], "这一轮 $0.04 · 18 秒");
+        // 不按美元记花费的提供方：不写钱
+        assert_eq!(Screen { usd: false, ..sc }.lines()[3]["children"][1]["text"], "这一轮 18 秒");
         let mut tc = TurnCopy::new(6);
         assert!(matches!(tc.feed(&items, 1000), Fed::Done(t) if t == "嗯"));
     }
@@ -674,8 +776,39 @@ mod tests {
         let ids: Vec<&str> = v.iter().map(|x| s(x, "conv")).collect();
         assert_eq!(ids, vec!["c", "b", "a"]);
         assert_eq!(recent_folders(&v), vec!["/x", "/y"]);
-        assert_eq!(sess_row(&b, 10, false)["sub"], "Claude · 后台有 2 个命令在跑");
-        assert_eq!(sess_row(&a, 40_005, true)["hl"], "等你回答");
-        assert_eq!(sess_row(&a, 40_005, true)["since"], "等了 40 秒");
+        let row = |sm: &Value, st, now, ch| sess_row("k", sm, st, "Claude Code", now, ch);
+        assert_eq!(row(&b, State5::Idle, 10, false)["sub"], "Claude Code · 后台有 2 个命令在跑");
+        assert_eq!(row(&a, State5::WaitingHuman, 40_005, true)["hl"], "等你回答");
+        assert_eq!(row(&a, State5::WaitingHuman, 40_005, true)["since"], "等了 40 秒");
+    }
+
+    /// 5 态各自的行：记号、字；v1 的「在起」「接不上」照样看得出来。
+    #[test]
+    fn five_state_rows() {
+        let sm = |state: &str| json!({"conv": "c", "state": state, "updated_ms": 1000, "bg": 0});
+        let row = |state: &str, st| {
+            let r = sess_row("c", &sm(state), st, "agy（ACP）", 61_000, false);
+            (
+                r["status"].as_str().unwrap_or("").to_string(),
+                r["sub"].as_str().unwrap().to_string(),
+                r["hl"].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(row("waiting", State5::WaitingHuman), ("ask".into(), "agy（ACP）".into(), "等你批准".into()));
+        assert_eq!(row("running", State5::Working), ("run".into(), "agy（ACP） · 在干活".into(), "".into()));
+        assert_eq!(row("starting", State5::Working), ("start".into(), "agy（ACP） · 在起".into(), "".into()));
+        assert_eq!(row("idle", State5::WaitingAgent), ("start".into(), "agy（ACP） · 等别的代理".into(), "".into()));
+        assert_eq!(row("idle", State5::Idle), ("stopped".into(), "agy（ACP） · 空闲".into(), "".into()));
+        assert_eq!(row("off", State5::Stopped), ("".into(), "agy（ACP） · 已停".into(), "".into()));
+        assert_eq!(row("broken", State5::Stopped), ("error".into(), "agy（ACP）".into(), "接不上".into()));
+        let mut idle = sm("idle");
+        idle["idle_deadline_ms"] = json!(61_000 + 12 * 60_000);
+        assert_eq!(sess_row("c", &idle, State5::Idle, "X", 61_000, false)["sub"], "X · 空闲，12 分钟后停");
+        let g = group_row(State5::WaitingAgent, 3);
+        assert_eq!(
+            (g["text"].as_str(), g["count"].as_str(), g["tone"].as_str()),
+            (Some("等别的代理"), Some("3"), Some("plain"))
+        );
+        assert_eq!(group_row(GROUPS[0], 1)["tone"], "call", "只有「等你」用颜色");
     }
 }

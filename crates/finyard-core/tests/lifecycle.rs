@@ -1,4 +1,4 @@
-//! 任务 10 的检查：一个插件进程从起到收。不开窗口。
+//! 集成检查：插件进程从启动到回收的完整生命周期。不开窗口。
 //!
 //! 都标了 `ignore`：要起几百个进程、要等几十秒，不放进平常的 `cargo test`。
 //! 跑法见 `scripts/lifecycle.sh`（先编 `testkit`，再一项一项跑：`--ignored --test-threads=1`）。
@@ -21,7 +21,7 @@ use common::*;
 /// 看门进程报到后停止读、管道被填满：之后每个启动请求都在 250 毫秒左右得到「登记失败」，
 /// 管家线程还能处理取消；没有一个放行。
 /// 写缓冲积压 5 秒后看门进程算死一次、被换掉；换了以后新的启动请求能放行。
-/// 任务 20（审查 1-1，协调者定的 A）：闸门要等看门进程说删了登记才回收。这个看门进程不读，删登记写不进去，
+/// 闸门要等看门进程说删了登记才回收。这个看门进程不读，删登记写不进去，
 /// 所以闸门留成僵尸（占着进程号）、等它的线程和管道都留着，直到它 5 秒后被换掉。线程、文件数回到基线
 /// 改成从换掉那一刻起 1 秒内核对（绝对截止）。1.5 秒那一刻核对的是：每个登记都有结论、没有放行、没有活着的闸门。
 #[test]
@@ -178,7 +178,7 @@ fn r3_reap_deadline_inside_round() {
     sig(w0, libc::SIGKILL);
     r.note(&format!("kill -9 看门进程 {w0}"));
     let un = r.wait("WATCHER_UNWATCHED", 3000);
-    // 任务 23（R2-2）：清理改由主程序拿着回收锁做，报告是主程序的 REAPED 行
+    // （R2-2）：清理改由主程序拿着回收锁做，报告是主程序的 REAPED 行
     let rep = r.wait("REAPED ", 3000);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(r.count("REAPED "), 1, "同一批失败的根要共用一次清理");
@@ -338,9 +338,9 @@ fn normal_quit() {
     r.finish();
 }
 
-/// F4「正常退出和崩溃」的后一半（任务 18）：发行版构建下测试命令 `panic`，主线程 panic，`panic = "abort"` 让整个进程立刻死掉；
+/// F4「正常退出和崩溃」的后一半：发行版构建下测试命令 `panic`，主线程 panic，`panic = "abort"` 让整个进程立刻死掉；
 /// 看门进程 3 秒内收掉全部插件，`watcher.log` 里有一行。用的是发行版的测试用主程序和看门进程。
-/// 真主程序 `finyard` 的 `panic` 命令要开窗口，这里不跑（见任务 18 的报告）。
+/// 真主程序 `finyard` 的 `panic` 命令要开窗口，这里不跑。
 #[test]
 #[ignore]
 fn host_panic_release() {
@@ -382,7 +382,7 @@ fn host_panic_release() {
 }
 
 /// 看门进程被杀：100 毫秒内重新登记完；再强杀主程序，没有残留。
-/// 100 毫秒从发 SIGKILL 的那一刻算（任务 20，审查 6-3）：发现它死之前的时间也算进去。
+/// 100 毫秒从发 SIGKILL 的那一刻算：发现它死之前的时间也算进去。
 /// 用的是测试用主程序打出 `WATCHER_UP` 那一行的时刻，比管家真正登记完还晚（主循环一轮 10 毫秒），只会算多不会算少。
 #[test]
 #[ignore]
@@ -584,11 +584,12 @@ fn multi_reap_shared_deadline() {
 
 /// 已知收不到 1（对照，D6 第 1 条）：插件起一个同组子进程和一个 setsid 子进程后自己退出。
 /// 同组的被收掉；setsid 的留下，父进程是 1。留下的由收尾杀掉。
+/// 以后默认跟住后代、收得到它：这一项照清单写了 `detached = "keep"` 起（`x_track_keep` 是同一件事的新检查）。
 #[test]
 #[ignore]
 fn known_leak_setsid_after_parent_exit() {
     let mut r = Run::new("leak-setsid", &[]);
-    r.start("lv", "leave", "");
+    r.start_keep("lv", "leave", "");
     r.wait("EXITED lv 1", 5000);
     std::thread::sleep(Duration::from_millis(500));
     let kids: Vec<Ps> = r.ps().into_iter().filter(|p| p.cmd.contains(" child ")).collect();
@@ -746,7 +747,7 @@ fn stale_messages_dropped() {
     r.finish();
 }
 
-/// 描述符：换成插件程序那一刻只有 0、1、2。
+/// 描述符：换成插件程序那一刻只有 0、1、2，加上 3 号的通道：本机数据报套接字，环境里有 FINYARD_CHAN=3。
 #[test]
 #[ignore]
 fn fds_at_exec() {
@@ -757,7 +758,7 @@ fn fds_at_exec() {
     let log = r.file("logs/plugins/fd.log");
     let line = log.lines().find(|l| l.contains("FDS ")).unwrap_or_default().to_string();
     r.note(&line);
-    assert!(line.ends_with("FDS [0, 1, 2]"), "{line}");
+    assert!(line.ends_with(r#"FDS [0, 1, 2, 3] chan3=true env=Some("3")"#), "{line}");
     r.finish();
 }
 
@@ -894,9 +895,9 @@ fn handshake_timeout() {
     r.finish();
 }
 
-// ───────────────────────────── 任务 20：审查后的第二轮（进程管理）
+// ───────────────────────────── 后的第二轮（进程管理）
 
-/// 审查 6-2：`wait_gone` 的截止从触发的那一刻算。造一个触发后 3.1 秒才没的进程，200 毫秒后才开始等：
+/// 6-2：`wait_gone` 的截止从触发的那一刻算。造一个触发后 3.1 秒才没的进程，200 毫秒后才开始等
 /// 要判不过（旧写法从进函数算 3 秒，会判过）。
 #[test]
 #[ignore]
@@ -924,7 +925,7 @@ fn wait_gone_counts_from_trigger() {
     r.finish();
 }
 
-/// 审查 1-1：根进程退出后，先等看门进程说删了登记，再回收。看门进程回 `done` 之前先等 300 毫秒、
+/// 1-1：根进程退出后，先等看门进程说删了登记，再回收。看门进程回 `done` 之前先等 300 毫秒、
 /// 再看一眼根进程：回收了的话那时已经查不到（「不在了」），没回收是僵尸、还占着进程号（「还在」）。
 #[test]
 #[ignore]
@@ -953,7 +954,7 @@ fn unregister_before_reap() {
     r.finish();
 }
 
-/// 审查 1-1 的另一头（D5 的规矩）：看门进程读了 `done` 却一直不回话。5 秒算它死一次、杀掉换新的
+/// 1-1 的另一头（D5 的规矩）：看门进程读了 `done` 却一直不回话。5 秒算它死一次、杀掉换新的
 /// （死了的手里什么登记都没有），然后才回收根进程。不会一直等。
 #[test]
 #[ignore]
@@ -977,7 +978,7 @@ fn done_unanswered_watcher_replaced() {
     r.finish();
 }
 
-/// 审查 1-3：看门进程报到后马上死了，报到和读到结尾被一次读到，又有登记在等：只算死一次，
+/// 1-3：看门进程报到后马上死了，报到和读到结尾被一次读到，又有登记在等：只算死一次，
 /// 新起的看门进程不被杀。死亡次数照实记：之后再杀一次，是第 2 次，不放弃。
 #[test]
 #[ignore]
@@ -1005,7 +1006,7 @@ fn watcher_ready_then_dies_counts_once() {
     r.finish();
 }
 
-/// 审查 1-4：旧一代的「没响应」盖不到新一代头上。插件停住，心跳定时器判出没响应以后、交出去之前停 2.5 秒
+/// 1-4：旧一代的「没响应」盖不到新一代头上。插件停住，心跳定时器判出没响应以后、交出去之前停 2.5 秒
 /// （测试入口）；这期间插件被杀、新一代起来在跑。之后旧一代的「没响应」要丢掉，不发出来。
 #[test]
 #[ignore]
@@ -1037,7 +1038,7 @@ fn stale_unresponsive_dropped() {
     r.finish();
 }
 
-/// 审查 3-3：合计超了的通知排着两条：处理第二条时合计已经降下来，不能再结束一个。
+/// 3-3：合计超了的通知排着两条：处理第二条时合计已经降下来，不能再结束一个。
 /// 管家处理每条「合计超了」之前先停 300 毫秒（测试入口），big 的下一条 20 毫秒后就到，第二条排起来。
 #[test]
 #[ignore]
@@ -1068,7 +1069,7 @@ fn inbox_total_over_queued() {
     r.finish();
 }
 
-/// 审查 1-7：收尾线程起不来（测试入口让前 2 次假装起不来）：记日志，过一会儿再起，插件照样被收掉。
+/// 1-7：收尾线程起不来（测试入口让前 2 次假装起不来）：记日志，过一会儿再起，插件照样被收掉。
 #[test]
 #[ignore]
 fn stopper_retry() {
@@ -1088,7 +1089,7 @@ fn stopper_retry() {
     r.finish();
 }
 
-/// 审查 6-10：插件一直发不带换行的数据（64 MiB），到单行上限就按规矩丢，直到换行。主程序内存不跟着涨，
+/// 6-10：插件一直发不带换行的数据（64 MiB），到单行上限就按规矩丢，直到换行。主程序内存不跟着涨，
 /// 之后的正确消息照常收到，这一代不结束。
 #[test]
 #[ignore]
@@ -1121,7 +1122,7 @@ fn no_newline_stream() {
     r.finish();
 }
 
-/// 审查 1-2：60 秒内看门进程已经死了两次，两条登记同时到点；处理第一条时往看门进程写 `done` 失败（第三次死），
+/// 1-2：60 秒内看门进程已经死了两次，两条登记同时到点；处理第一条时往看门进程写 `done` 失败（第三次死），
 /// 登记表被清空。管家不能 panic：两条都得到结论，放弃再起看门进程；之后的启动请求回「看门进程起不来」
 /// （管家线程死了的话回的是「等不到结论」，发行版整个主程序都没了）。
 /// 第 2 代看门进程报到前先等 300 毫秒、收到 2 条 reg 后不回话并关掉标准输入（测试入口）。
@@ -1155,7 +1156,7 @@ fn expire_when_watcher_dies_midway() {
     r.finish();
 }
 
-/// 协调者补的（任务 20）：等着看门进程回「删了」的时候，它 60 秒内第 3 次死、主程序放弃它：
+/// 测试约定补的：等着看门进程回「删了」的时候，它 60 秒内第 3 次死、主程序放弃它
 /// 等着的回收也要放行（死了的手里什么都没有），线程、文件数回到基线。
 /// 先杀两次看门进程；第 2 代读了 `done` 一直不回（测试入口）；插件被杀以后在等回话，这时杀第 2 代。
 #[test]
@@ -1207,7 +1208,7 @@ fn watcher_gave_up_releases_waiting_reap() {
     r.finish();
 }
 
-// ───────────────────────────── 任务 23：复核找出来的几处
+// ───────────────────────────── 复核找出来的几处
 
 /// 进程表里这个进程的状态：`None` 是查不到了，`Some("Z")` 是僵尸。
 fn stat_of(pid: i32) -> Option<String> {
@@ -1277,7 +1278,7 @@ fn rereg_fail_root_reaped_before_cleanup() {
     r.finish();
 }
 
-// ───────────────────────────── 任务 25：第二次复核找出来的几处
+// ───────────────────────────── 第二次复核找出来的几处
 
 /// S1：看门进程死了，管家回收它时拿着进程号的锁卡住 12 秒（测试入口 `FINYARD_TEST_KEEPER_REAP_HOLD_MS`）。
 /// 这时插件根进程退出：等「删了」6 秒到点，去杀看门进程，拿锁也只等 2 秒，拿不到就不回收、留成僵尸，这一代照样结束。
@@ -1309,5 +1310,208 @@ fn kill_watcher_lock_has_deadline() {
     // 管家醒过来以后照常换新的看门进程
     r.wait("WATCHER_DOWN 0", 8000);
     r.wait("WATCHER_READY 1", 5000);
+    r.finish();
+}
+
+// ---- 递描述符的通道----
+
+/// 某个进程开着的描述符（按号排）。
+fn fds_of(pid: i32) -> Vec<i32> {
+    // SAFETY: 先问大小再按大小给缓冲。
+    unsafe {
+        let need = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
+        assert!(need > 0, "列不出 {pid} 的描述符");
+        let mut buf = vec![0u8; need as usize * 2];
+        let got = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), buf.len() as i32);
+        let n = got.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>();
+        let list = std::slice::from_raw_parts(buf.as_ptr() as *const libc::proc_fdinfo, n);
+        let mut v: Vec<i32> = list.iter().map(|i| i.proc_fd).collect();
+        v.sort();
+        v
+    }
+}
+
+/// `v_chan_fd`：主程序经通道给 fdrecv 递一个管道的写端和一条 `serve`，插件往里写一行，主程序读到。
+/// F4 最后一项：两个插件同时起，往 a 递的 b 收不到。另：看门进程只开着 0、1、2。
+#[test]
+#[ignore]
+fn v_chan_fd() {
+    let mut r = Run::new("chan-fd", &[]);
+    r.start("a", "fdrecv", "");
+    r.start("b", "fdrecv", "");
+    r.wait("STATE a 1 Running", 5000);
+    r.wait("STATE b 2 Running", 5000);
+    r.cmd("sendfd a hi");
+    r.wait("SENDFD a ok=1 err=-", 3000);
+    let l = r.wait("FDLINE a 0 ", 3000);
+    r.note(&l);
+    assert!(l.ends_with("FDLINE a 0 a hi"), "{l}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!r.file("logs/plugins/b.log").contains("FDRECV"), "b 收到了递给 a 的");
+    let w = fds_of(r.watcher_pid(0));
+    r.note(&format!("看门进程开着 {w:?}"));
+    assert_eq!(w, [0, 1, 2]);
+    r.finish();
+}
+
+/// `v_chan_full`：fdrecv 不读通道，主程序连着递：先是成功，后来当场失败（ENOBUFS 或 EAGAIN），这一代照常在跑；
+/// 停掉插件以后，主程序打开的描述符数回到起插件之前。
+#[test]
+#[ignore]
+fn v_chan_full() {
+    let mut r = Run::new("chan-full", &[]);
+    // 基线在起过、停过一次以后量：插件日志这些按插件留着的不算（同 thread_reclaim）；每一代漏一个照样量得出
+    r.start("d", "fdrecv", "deaf");
+    r.wait("STATE d 1 Running", 5000);
+    r.cmd("stop d");
+    r.wait("STATE d 1 Stopped", 5000);
+    std::thread::sleep(Duration::from_millis(1500));
+    let (_, fd0, ..) = r.stats();
+    r.cmd("restart d");
+    r.wait("STATE d 2 Running", 5000);
+    r.cmd("sendfd d x 5000");
+    let l = r.wait("SENDFD d ", 10_000);
+    r.note(&l);
+    let ok: usize = l
+        .split("ok=")
+        .nth(1)
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    assert!(ok > 0 && ok < 5000, "{l}");
+    assert!(l.contains("Some(55)") || l.contains("Some(35)"), "不是 ENOBUFS、EAGAIN：{l}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        r.count("STATE d 2 "),
+        r.count("STATE d 2 Running") + r.count("STATE d 2 Starting"),
+        "这一代被结束了"
+    );
+    r.cmd("stop d");
+    r.wait("STATE d 2 Stopped", 5000);
+    r.wait_n("FDEOF d ", ok, 5000);
+    std::thread::sleep(Duration::from_millis(1500));
+    let (_, fd1, ..) = r.stats();
+    r.note(&format!("递成功 {ok} 个以后失败；描述符 {fd0} → {fd1}"));
+    assert_eq!(fd1, fd0);
+    r.finish();
+}
+
+/// `v_chan_race`：通道线程收到描述符、还没设「执行时关闭」时（测试钩子），起两个子进程：
+/// `pre_exec` 里调了 `close_leaked_fds` 的只有 0、1、2；没调的多拿到那一个（证明这个空当是真的）。之后照常处理。
+#[test]
+#[ignore]
+fn v_chan_race() {
+    let mut r = Run::new("chan-race", &[]);
+    r.start("c", "fdrecv", "race");
+    r.wait("STATE c 1 Running", 5000);
+    r.cmd("sendfd c x");
+    r.wait("FDLINE c 0 c x", 5000);
+    let log = r.file("logs/plugins/c.log");
+    let l = log.lines().find(|l| l.contains("RACE ")).unwrap_or_default().to_string();
+    r.note(&l);
+    let fd = l.split("fd=").nth(1).and_then(|v| v.split_whitespace().next()).unwrap();
+    assert!(l.contains("with=[0, 1, 2] "), "{l}");
+    assert!(l.ends_with(&format!("without=[0, 1, 2, {fd}]")), "{l}");
+    r.finish();
+}
+
+/// `v_chan_dropped`（3a 这一半）：主循环忙着时递 20 个：排得下的 16 个处理了，排不下的 4 个当场丢掉、描述符关了（读端马上读到结尾）。
+#[test]
+#[ignore]
+fn v_chan_dropped() {
+    let mut r = Run::new("chan-drop", &[]);
+    r.start("d", "fdrecv", "");
+    r.wait("STATE d 1 Running", 5000);
+    r.cmd("cb d sleep [2500]");
+    std::thread::sleep(Duration::from_millis(300));
+    r.cmd("sendfd d x 20");
+    r.wait("SENDFD d ok=20 err=-", 3000);
+    std::thread::sleep(Duration::from_millis(800));
+    let (eof, line) = (r.count("FDEOF d "), r.count("FDLINE d "));
+    r.note(&format!("主循环忙着时：读到结尾 {eof} 个，写了一行的 {line} 个"));
+    assert_eq!((eof, line), (4, 0));
+    r.wait_n("FDLINE d ", 16, 5000);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.count("FDEOF d "), 4);
+    assert_eq!(r.file("logs/plugins/d.log").matches("通道上丢掉一条").count(), 4);
+    r.finish();
+}
+
+/// 开工时处理（3a）：主循环忙着、排满 16 个描述符时收到 `bye`：结束不用等队列有空位，排着的描述符都关了（一个都没被处理），
+/// 插件 1 秒内自己退出（没等到 SIGTERM）。同步调用回「断了」、标准输入结束那一种在 finyard-plugins 的 `tests/sdk.rs`（`chan_end_*`）。
+#[test]
+#[ignore]
+fn v_chan_bye_full() {
+    let mut r = Run::new("chan-bye", &[]);
+    r.start("d", "fdrecv", "");
+    r.wait("STATE d 1 Running", 5000);
+    r.cmd("cb d sleep [700]");
+    std::thread::sleep(Duration::from_millis(100));
+    r.cmd("sendfd d x 17");
+    r.wait("SENDFD d ok=17 err=-", 3000);
+    r.wait("FDEOF d ", 2000);
+    assert_eq!(r.count("FDEOF d "), 1, "排不下的第 17 个应该当场丢掉");
+    let t0 = mono_ms();
+    r.cmd("stop d");
+    let s = r.wait("STATE d 1 Stopped", 5000);
+    r.wait_n("FDEOF d ", 17, 3000);
+    let log = r.file("logs/plugins/d.log");
+    r.note(&format!("bye 到退出 {:.0} ms", t_of(&s) - t0));
+    assert!(t_of(&s) - t0 < 1000.0, "插件没在 1 秒内退出");
+    assert_eq!(r.count("FDLINE d "), 0, "bye 以后还处理了排着的");
+    assert!(log.contains("FDRECV_END"), "{log}");
+    r.finish();
+}
+
+/// `v_gate_closed`：闸门列描述符失败（第 1 次调用、第 2 次调用各一回）：插件一行没跑。
+/// 闸门退出在主程序看来和换不成插件程序一样，是这一代意外结束：照 D4 重起，1 分钟内第 3 次以后出错。
+#[test]
+#[ignore]
+fn v_gate_closed() {
+    for n in ["1", "2"] {
+        let mut r = Run::new(&format!("gate-closed-{n}"), &[("FINYARD_TEST_GATE_LIST_FAIL", n)]);
+        r.start("k", "kit", "");
+        let e = r.wait("STATE k 3 Error", 8000);
+        r.note(&format!("第 {n} 次调用失败：{e}"));
+        let data = r.home.join("data/k");
+        let started = std::fs::read_dir(&data).map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("started-")));
+        assert!(!started.unwrap_or(false), "插件程序跑起来了");
+        assert!(r.file("logs/plugins/k.log").contains("关描述符失败"), "{}", r.file("logs/plugins/k.log"));
+        r.finish();
+    }
+}
+
+/// `v_gate_closed` 的看门那一半：看门进程列描述符失败就退出，当「看门进程起不来」，插件不起。
+#[test]
+#[ignore]
+fn v_watch_closed() {
+    let mut r = Run::new("watch-closed", &[("FINYARD_TEST_WATCH_LIST_FAIL", "2")]);
+    r.start("k", "kit", "");
+    let e = r.wait("STATE k 1 Error", 30_000);
+    r.note(&e);
+    assert!(e.contains("看门进程起不来"), "{e}");
+    assert!(!r.ps().iter().any(|p| p.cmd.contains("--gate")));
+    r.finish();
+}
+
+/// F4 第 2 项：小库初始化以后，通道挪到了别的号上、带「执行时关闭」；0、1、2 以外都带；环境里没有 FINYARD_CHAN；
+/// 它起的子进程只有 0、1、2。第 1 项见 `fds_at_exec`。
+#[test]
+#[ignore]
+fn fds_after_sdk() {
+    let mut r = Run::new("fds-sdk", &[]);
+    r.start("s", "fdsdk", "");
+    r.wait("STATE s 1 Running", 5000);
+    std::thread::sleep(Duration::from_millis(300));
+    let log = r.file("logs/plugins/s.log");
+    let l0 = log.lines().find(|l| l.contains("FDS0 ")).unwrap_or_default().to_string();
+    let l1 = log.lines().find(|l| l.contains("FDS1 ")).unwrap_or_default().to_string();
+    r.note(&l0);
+    r.note(&l1);
+    assert!(l0.ends_with(r#"FDS0 open=[0, 1, 2, 3] chan3=true env=Some("3")"#), "{l0}");
+    assert!(
+        l1.ends_with("FDS1 moved=true moved_cloexec=true not_cloexec=[] env=None child=[0, 1, 2]"),
+        "{l1}"
+    );
     r.finish();
 }

@@ -1,12 +1,14 @@
 //! 有哪些插件、各是什么状态、哪些该起（A2、A4、B1–B4），和插件管理用的能力 `host.plugins`（C9）。
+//! 别的核心能力（`host.worktree`、`host.needs`、`host.coord`）的转发在 [`hostcaps`]。
 //!
 //! 一个「插件表」线程拿着全部状态：内置插件（启动时读一次）、用户插件目录（监听，只在有通知时重扫）、
 //! 启用记录、每个插件的状态和「从几点起」。进程的起停交给 [`Host`]，它的事件也进这个线程。
 //! 调用方只经 [`Plugins`] 说话；`call` 在 [`Plugins::pop_msg`] 取到时转给插件表，不交给调用方。
 use crate::host::{self, Held, Host, Request, Spec};
 
+mod hostcaps;
 mod p2p;
-use crate::manifest::{self, Manifest};
+use crate::manifest::{self, Manifest, Ui};
 use crate::settings::Settings;
 use crate::theme::{self, Theme};
 use finyard_plugin::proto::{CallError, HostMsg, Outcome, PluginMsg};
@@ -31,6 +33,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const LOGS_MAX: usize = 64 * 1024;
 const LIST_MAX: usize = 200;
 const CAP: &str = "host.plugins";
+/// 用户放进来的插件带了 `.slint` 界面：不收，写给人看的原因。声明式界面（[`manifest::Ui::Decl`]）照常收。
+pub const USER_SLINT: &str = "你放进来的插件不能带 .slint 界面：这种界面只给 finyard 自带的插件过渡用，不对外开放。\
+     要界面就把 plugin.toml 的 [ui] 改成 mode = \"declarative\"（见 docs/decl-ui.md）；删掉 [ui] 一节，它就能当没有界面的插件启用";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -97,9 +102,10 @@ pub enum Event {
     SettingsBad(crate::home::SetAside),
     /// 调用方要做的事没做成。
     Refused { what: &'static str, id: String, why: String },
-    /// 这个带界面的插件要起了，先请界面查、编它的界面文件（B3「启用 → 编译界面文件 → 启动中」、E7）。
-    /// 界面编完用 [`Plugins::ui_result`] 回话；回话之前不起进程。只在 `ui_gate` 时发。
-    NeedUi { id: String, dir: PathBuf },
+    /// 人点了启用（或者重启一个界面文件有错的）：先请界面查、编它的界面文件（B3「启用 → 编译界面文件 → 启动中」、E7）。
+    /// 界面编完用 [`Plugins::ui_result`] 带着同一个 `ask` 回话；回话之前不起进程。只在 `ui_gate` 时发。
+    /// 主程序起来时自动起的、崩溃重启的不发：界面要开视图时自己编。
+    NeedUi { id: String, dir: PathBuf, ask: u64 },
 }
 
 /// 人能做的三个动作（B3）。
@@ -117,7 +123,10 @@ pub struct Config {
     pub builtin: Option<PathBuf>,
     /// 带界面的插件先等界面编过界面文件再起（[`Event::NeedUi`]）。没有界面的调用方（测试用主程序）给 false。
     pub ui_gate: bool,
-    /// 只给检查用：记「每个插件每个方法调了几次」（[`Plugins::call_counts`]）。正式启动给 false，什么都不记（任务 18，审查 2-2）
+    /// 用户插件目录里的插件能不能带 `.slint` 界面。正式启动一律给 false：`.slint` 只给内置插件过渡用（[`USER_SLINT`]）。
+    /// 只有测试给 true：它们把带界面的测试插件装在用户目录里，查放进来、确认、热加载这些
+    pub user_slint: bool,
+    /// 只给检查用：记「每个插件每个方法调了几次」（[`Plugins::call_counts`]）。正式启动给 false，什么都不记
     pub count_calls: bool,
 }
 
@@ -125,7 +134,7 @@ enum R {
     Host(host::Event),
     Fs(notify::Result<notify::Event>),
     Act(Action, String),
-    /// 启用，但先核对现在这一份就是确认框上写的那一份（`copy`，任务 18）
+    /// 启用，但先核对现在这一份就是确认框上写的那一份
     EnableCopy(String, String),
     SetTheme(String),
     Call {
@@ -138,8 +147,19 @@ enum R {
     },
     /// 读线程直接交来的插件给插件的消息（P3「走哪条路」）
     P2p(String, u64, PluginMsg, Held),
+    /// 别的线程办完了一个核心能力的 `call`（`host.worktree` 要等 `git`），回到这里再回给插件
+    Reply {
+        caller: String,
+        generation: u64,
+        id: u64,
+        result: Result<Value, CallError>,
+    },
+    /// 协调那边别的线程交进来的事（代理通道）
+    Coord(crate::coord::Inbound),
     List(Sender<Vec<Value>>),
-    UiResult(String, Result<(), String>),
+    UiResult(String, u64, Result<(), String>),
+    /// 界面开视图前编，编不过：这一代收掉
+    UiFailed(String, u64, String),
     Shutdown,
 }
 
@@ -148,6 +168,8 @@ pub struct Plugins {
     host: Host,
     tx: Sender<R>,
     theme: Theme,
+    builtin: Option<PathBuf>,
+    user_slint: bool,
     /// 收到过的 `call`：（插件，方法）→ 次数。给检查看「点了没有发 call」「没人看就不问」。
     /// 只在 `count_calls` 时记，只记权限检查过了、主程序认识的方法（插件表线程记）
     calls: Calls,
@@ -200,7 +222,16 @@ impl Plugins {
         let want_theme = (theme.id != settings.theme()).then(|| settings.theme().to_string());
         let first_theme = theme.clone();
         let calls = Calls::default();
+        let t4 = tx.clone();
+        let coord = crate::coord::Coord::new(
+            &cfg.root,
+            Arc::new(move |m| {
+                let _ = t4.send(R::Coord(m));
+            }),
+        );
         let table = Table {
+            coord,
+            caps: hostcaps::State::default(),
             calls: cfg.count_calls.then(|| calls.clone()),
             copy_key: std::hash::RandomState::new(),
             host: host.clone(),
@@ -222,16 +253,17 @@ impl Plugins {
             want_theme,
             done: false,
             ui_gate: cfg.ui_gate,
-            ui_ok: BTreeSet::new(),
+            user_slint: cfg.user_slint,
+            ui_need: BTreeMap::new(),
+            next_ask: 0,
             ui_bad: BTreeMap::new(),
             fixed_noted: BTreeSet::new(),
-            ui_asked: BTreeSet::new(),
             health: Health::default(),
             cur_theme: first_theme.id.clone(),
             p2p: p2p::State::default(),
         };
         let mut table = table;
-        // 只给检查用：「线程没结束」「回收失败」平时造不出来，用它证明 health 里有这一项时插件管理会显示（任务 14）
+        // 只给检查用：「线程没结束」「回收失败」平时造不出来，用它证明 health 里有这一项时插件管理会显示
         if let Ok(v) = std::env::var("FINYARD_TEST_HEALTH") {
             for k in v.split(',') {
                 match k {
@@ -247,6 +279,8 @@ impl Plugins {
                 host,
                 tx,
                 theme: first_theme,
+                builtin: cfg.builtin,
+                user_slint: cfg.user_slint,
                 calls,
             },
             orx,
@@ -262,9 +296,20 @@ impl Plugins {
         &self.theme
     }
 
-    /// 回 [`Event::NeedUi`]：界面文件编过了，或者有错（写给人看的原因）。
-    pub fn ui_result(&self, id: &str, r: Result<(), String>) {
-        let _ = self.tx.send(R::UiResult(id.into(), r));
+    /// 这个插件文件夹里的 `.slint` 能不能编：只有内置目录下的能（测试另说，见 [`Config::user_slint`]）。
+    /// 扫描时已经拦过一道；界面编之前再问一次，因为它重读磁盘上的清单，插件能趁两次扫描之间给自己加上 `.slint`。
+    pub fn slint_allowed(&self, dir: &Path) -> bool {
+        self.user_slint || self.builtin.as_deref().is_some_and(|b| dir.starts_with(b))
+    }
+
+    /// 回 [`Event::NeedUi`]（`ask` 原样带回）：界面文件编过了，或者有错（写给人看的原因）。
+    pub fn ui_result(&self, id: &str, ask: u64, r: Result<(), String>) {
+        let _ = self.tx.send(R::UiResult(id.into(), ask, r));
+    }
+
+    /// 界面要给这一代开视图时自己编，编不过：这一代还是当前的就收掉，标「出错：界面文件有错」。
+    pub fn ui_failed(&self, id: &str, generation: u64, why: &str) {
+        let _ = self.tx.send(R::UiFailed(id.into(), generation, why.into()));
     }
 
     /// 同 [`Host::pop_msg`]，但 `call` 交给插件表，不给调用方。按到达顺序，所以 `call` 也在它前面的消息应用之后才办。
@@ -272,11 +317,22 @@ impl Plugins {
         loop {
             let (id, generation, m) = self.host.pop_msg()?;
             let PluginMsg::Call {
-                id: call, cap, method, args, ..
+                id: call,
+                cap,
+                method,
+                args,
+                conn,
+                ..
             } = m
             else {
                 return Some((id, generation, m));
             };
+            // 调核心的不能要连接
+            if conn {
+                let result = Outcome::Err(err("bad_args", "调核心的 call 不能带 conn"));
+                self.host.send(&id, generation, &HostMsg::Reply { id: call, result, conn: false });
+                continue;
+            }
             let _ = self.tx.send(R::Call {
                 caller: id,
                 generation,
@@ -408,14 +464,15 @@ struct Table {
     want_theme: Option<String>,
     done: bool,
     ui_gate: bool,
-    /// 界面文件编过了的（这次运行里，按 id）。崩溃重启照用（D4），人点启用时重编
-    ui_ok: BTreeSet<String>,
+    user_slint: bool,
+    /// 起进程之前要先编界面文件的（人点了启用、重启界面文件有错的）：id → 发过的 NeedUi 的 `ask`（还没发是 None）。
+    /// 不在这里的照常起，界面要开视图时自己编
+    ui_need: BTreeMap<String, Option<u64>>,
+    next_ask: u64,
     /// 界面文件有错的：原因
     ui_bad: BTreeMap<String, String>,
     /// 设置里写成停用的固定插件，日志已经记过一行的（只记一次）
     fixed_noted: BTreeSet<String>,
-    /// 已经发过 NeedUi、还没回话的
-    ui_asked: BTreeSet<String>,
     /// 主程序自己的毛病（C9 的 `health`）
     health: Health,
     /// 界面现在用着的主题插件的 id（`list` 里的 `in_use`）
@@ -426,6 +483,10 @@ struct Table {
     copy_key: std::hash::RandomState,
     /// 插件给插件（P 节）
     p2p: p2p::State,
+    /// `host.needs`、`host.coord` 的状态
+    coord: crate::coord::Coord,
+    /// `host.plugins` 以外的核心能力转发用的
+    caps: hostcaps::State,
 }
 
 /// C9 `health` 的四种。监听失效恢复了就没有；后三种这次运行里只增不减。
@@ -439,6 +500,8 @@ struct Health {
     stuck: Option<(u64, u64)>,
     /// 次数、第一次是几点、最近一次的结果
     reap: Option<(u64, u64, String)>,
+    /// 跟后代出的问题：次数、第一次是几点、最近一次是哪个插件、什么事
+    track: Option<(u64, u64, String)>,
 }
 
 impl Health {
@@ -455,6 +518,9 @@ impl Health {
         }
         if let Some((n, t, last)) = &self.reap {
             items.push(json!({"kind": "reap", "text": format!("收插件进程时没收干净，{n} 次。最近一次：{last}"), "since_unix_ms": t, "count": n}));
+        }
+        if let Some((n, t, last)) = &self.track {
+            items.push(json!({"kind": "track", "text": format!("跟插件起的后台进程时出了问题，{n} 次。最近一次：{last}"), "since_unix_ms": t, "count": n}));
         }
         json!({ "items": items })
     }
@@ -494,7 +560,9 @@ fn load_theme(dir: &Path) -> Option<Theme> {
 }
 
 /// 读一个目录下的插件文件夹。没有 `plugin.toml` 的不算（A4「清单后到」）。目录读不出来返回 Err。
-fn read_folders(dir: &Path, source: Source) -> std::io::Result<Vec<Folder>> {
+/// 不许带 `.slint` 的（`slint` 是 false）带了，当清单有错：后面哪一步都拿不到它的清单，不会起进程、不会编它的界面文件。
+/// 声明式界面没有要编的文件，谁的都收。
+fn read_folders(dir: &Path, source: Source, slint: bool) -> std::io::Result<Vec<Folder>> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir)?.flatten() {
         let path = e.path();
@@ -506,6 +574,7 @@ fn read_folders(dir: &Path, source: Source) -> std::io::Result<Vec<Folder>> {
         };
         let man = match manifest::read(&path) {
             Ok(None) => continue,
+            Ok(Some(m)) if matches!(m.ui, Some(Ui::Slint(_))) && !slint => Err(USER_SLINT.into()),
             Ok(Some(m)) => Ok(m),
             Err(e) => Err(e),
         };
@@ -515,7 +584,7 @@ fn read_folders(dir: &Path, source: Source) -> std::io::Result<Vec<Folder>> {
 }
 
 fn read_builtin(dir: &Path, folders: &mut BTreeMap<String, Folder>) {
-    match read_folders(dir, Source::Builtin) {
+    match read_folders(dir, Source::Builtin, true) {
         Ok(v) => {
             for f in v {
                 folders.insert(format!("b/{}", f.dir), f);
@@ -543,6 +612,7 @@ impl Table {
                 self.retry_at,
                 self.pending.iter().map(|p| p.deadline).min(),
                 self.p2p.next_deadline(),
+                self.coord.next_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -573,6 +643,8 @@ impl Table {
             self.reply(&p.caller, p.generation, p.id, Err(err("timeout", "主程序这边办事超过 5 秒")));
         }
         self.p2p_timers(now);
+        self.coord.tick(now);
+        self.coord_flush();
     }
 
     /// 先注册监听，成功后完整扫一次（A4 第 1 条）。失败就按 1、2、4…60 秒后再试注册。
@@ -673,19 +745,37 @@ impl Table {
                 args,
             } => self.call(caller, generation, id, &cap, &method, &args),
             R::P2p(from, generation, m, held) => self.p2p(from, generation, m, held),
-            R::UiResult(id, r) => {
-                self.ui_asked.remove(&id);
-                match r {
-                    Ok(()) => {
-                        self.ui_bad.remove(&id);
-                        self.ui_ok.insert(id);
-                    }
-                    Err(why) => {
-                        crate::log::log(&format!("{id} 的界面文件有错：{why}"));
-                        self.ui_ok.remove(&id);
-                        self.ui_bad.insert(id, why);
-                    }
+            R::Reply {
+                caller,
+                generation,
+                id,
+                result,
+            } => self.reply(&caller, generation, id, result),
+            R::Coord(m) => {
+                self.coord.inbound(m);
+                self.coord_flush();
+            }
+            R::UiResult(id, ask, r) => {
+                // 对不上的是旧的那次（停用过、又启用了一次）：丢掉
+                if self.ui_need.get(&id) != Some(&Some(ask)) {
+                    return;
                 }
+                self.ui_need.remove(&id);
+                if let Err(why) = r {
+                    crate::log::log(&format!("{id} 的界面文件有错：{why}"));
+                    self.ui_bad.insert(id, why);
+                }
+                self.reconcile();
+            }
+            R::UiFailed(id, generation, why) => {
+                // 清单里没有界面的不算界面文件有错：照常跑，只是没有视图
+                let has_ui = |p: &Proc| self.entries.get(&p.key).and_then(|r| r.man.as_ref()).is_some_and(|m| m.ui.is_some());
+                let cur = self.procs.get(&id).is_some_and(|p| p.generation == generation && !p.stopping && has_ui(p));
+                if !cur {
+                    return;
+                }
+                crate::log::log(&format!("{id} 的界面文件有错（第 {generation} 代开视图前编的）：{why}"));
+                self.ui_bad.insert(id, why);
                 self.reconcile();
             }
             R::List(tx) => {
@@ -710,7 +800,7 @@ impl Table {
             println!("SCAN {:.1} {why}", crate::procinfo::mono_ms());
         }
         let _ = self.out.send(Event::Scan(why));
-        let found = read_folders(&self.user, Source::User).unwrap_or_else(|e| {
+        let found = read_folders(&self.user, Source::User, self.user_slint).unwrap_or_else(|e| {
             crate::log::log(&format!("插件目录读不出来：{e}"));
             vec![]
         });
@@ -830,11 +920,14 @@ impl Table {
             .collect();
         for (id, w) in want.values() {
             if let (Some(id), Want::NeedUi(dir)) = (id, w)
-                && self.ui_asked.insert(id.clone())
+                && let Some(slot @ None) = self.ui_need.get_mut(id)
             {
+                self.next_ask += 1;
+                *slot = Some(self.next_ask);
                 let _ = self.out.send(Event::NeedUi {
                     id: id.clone(),
                     dir: dir.clone(),
+                    ask: self.next_ask,
                 });
             }
         }
@@ -860,7 +953,7 @@ impl Table {
                     );
                     self.host.request(Request::Start(spec.clone()));
                 }
-                // 人点重启、崩溃后自动重启都算「下次起」：管家记下新的，起下一代时用（任务 18，审查 2-7）
+                // 人点重启、崩溃后自动重启都算「下次起」：管家记下新的，起下一代时用
                 Some(p) if !p.stopping && p.key == *key && p.spec != *spec => {
                     p.spec = spec.clone();
                     self.host.request(Request::Spec(spec.clone()));
@@ -927,13 +1020,14 @@ impl Table {
                 Some(_) if self.ui_gate && m.ui.is_some() && self.ui_bad.contains_key(&m.id) => {
                     Want::Show(St::Error(format!("界面文件有错：{}", self.ui_bad[&m.id])))
                 }
-                Some(_) if self.ui_gate && m.ui.is_some() && !self.ui_ok.contains(&m.id) => Want::NeedUi(f.path.clone()),
+                Some(_) if self.ui_gate && m.ui.is_some() && self.ui_need.contains_key(&m.id) => Want::NeedUi(f.path.clone()),
                 Some((exe, args)) => Want::Run(Spec {
                     id: m.id.clone(),
                     dir: f.path.clone(),
                     exe: exe.clone(),
                     args: args.clone(),
                     wait_arrival: self.ui_gate && m.ui.is_some(),
+                    track: !m.keep,
                 }),
                 None => Want::Show(St::Enabled),
             },
@@ -1031,6 +1125,8 @@ impl Table {
             "description": m.map(|m| &m.description),
             "author": m.map(|m| &m.author),
             "theme": m.is_some_and(|m| m.theme.is_some()),
+            // 清单写了 detached = "keep"：不跟它的后代（X1）
+            "keep": m.is_some_and(|m| m.keep),
             "state": r.st.code(),
             "reason": r.st.reason(),
             "state_since_unix_ms": r.since,
@@ -1045,7 +1141,7 @@ impl Table {
         // P6：这一代记下的 provides、uses（没在跑的取清单的），和已启用的插件里谁用到它
         let live = r.pid.and(r.id.as_ref()).and_then(|_| self.p2p.caps_of(r.generation));
         let (provides, uses) = match (live, m) {
-            (Some((p, u)), _) => (p.to_vec(), u.to_vec()),
+            (Some(g), _) => (g.provides.clone(), g.uses.clone()),
             (None, Some(m)) => (m.provides.clone(), m.uses.clone()),
             (None, None) => (vec![], vec![]),
         };
@@ -1087,7 +1183,7 @@ impl Table {
         m.uses.iter().any(|u| !ok.contains(u))
     }
 
-    /// 「这一份」的记号（任务 18）：列表的键、文件夹路径、读出来的清单全文，变了哪一样记号都变。
+    /// 「这一份」的记号：列表的键、文件夹路径、读出来的清单全文，变了哪一样记号都变。
     fn copy_of(&self, key: &str) -> String {
         let Some(r) = self.entries.get(key) else { return String::new() };
         self.copy_hash(key, self.folders.get(key).map(|f| &f.path), &r.man)
@@ -1118,22 +1214,13 @@ impl Table {
         };
         let author = if m.author.is_empty() { "没写" } else { &m.author };
         let path = self.folders.get(key).map_or_else(|| self.user.join(&r.dir), |f| f.path.clone());
-        // P6：会用、会提供的能力，没有就不列
-        let mut more = String::new();
-        let uses: Vec<String> = m.uses.iter().filter(|u| !u.starts_with("host.")).cloned().collect();
-        if !uses.is_empty() {
-            more += &format!("\n会用：{}", cap_names(&uses));
-        }
-        if !m.provides.is_empty() {
-            more += &format!("\n会给别的插件提供：{}", cap_names(&m.provides));
-        }
         json!({
             "title": format!("启用「{name}」？"),
-            "text": format!("{first}\n作者：{author}\n文件夹：{}{more}", path.display()),
+            "text": format!("{first}\n作者：{author}\n文件夹：{}{}", path.display(), p2p::caps_text(&m.uses, &m.provides)),
         })
     }
 
-    /// 带了 `copy` 的启用：这个 `id` 现在能动的那一份的记号要和它一样（任务 18，审查 5-1）。没带不核对。
+    /// 带了 `copy` 的启用：这个 `id` 现在能动的那一份的记号要和它一样。没带不核对。
     /// 不只比表里缓存的（R1-2）：文件夹整个换掉以后、下一次扫描以前，缓存还是旧的。
     /// 所以把这一个插件的文件夹和清单从磁盘上重新读一次，用读到的再算一次记号，两样都对上才算。
     fn same_copy(&self, id: &str, copy: Option<&str>) -> Result<(), CallError> {
@@ -1178,6 +1265,8 @@ impl Table {
                 // 还没回的 call、watch 订阅随这一代作废（C9、D4）
                 self.pending.retain(|p| !(p.caller == id && p.generation == generation));
                 self.watchers.retain(|w| !(w.0 == id && w.1 == generation));
+                self.coord.gen_end(&id, generation);
+                self.coord_flush();
                 return self.p2p_gen_end(&id, generation);
             }
             host::Event::ThreadStuck { .. } => {
@@ -1185,6 +1274,10 @@ impl Table {
             }
             host::Event::Watcher(crate::keeper::WatcherEvent::GaveUp { .. }) => {
                 return self.set_health(|h| h.watcher = h.watcher.or(Some(unix_ms())));
+            }
+            host::Event::Track { id, why, .. } => {
+                let line = format!("{id}：{why}");
+                return self.set_health(|h| h.track = Some(h.track.take().map_or((1, unix_ms(), line.clone()), |(n, t, _)| (n + 1, t, line.clone()))));
             }
             host::Event::Reaped { report, .. } => {
                 if reap_failed(&report) {
@@ -1199,7 +1292,7 @@ impl Table {
     }
 
     /// 启用、停用、重启（B3）。返回要等的结果；`None` 是已经办完了。
-    /// `copied`：启用带了 `copy`，并且核对过就是确认框上那一份（任务 18）。
+    /// `copied`：启用带了 `copy`，并且核对过就是确认框上那一份。
     fn act(&mut self, a: Action, id: &str, caller: Option<&str>, copied: bool) -> Result<Option<Wait>, CallError> {
         // 「不在了」时点停用：删掉这条启用记录，这一项从列表里拿掉（B3）
         if a == Action::Disable && self.entries.values().any(|r| r.id.as_deref() == Some(id) && r.st == St::Gone) {
@@ -1228,13 +1321,13 @@ impl Table {
         match a {
             Action::Enable => {
                 if matches!(st, St::Discovered | St::Stopped) {
-                    // 清单多写了没同意过的 uses：只认针对这一份的确认（带 copy），不带的不能把新的记成同意过（P6，审查 07-p1-2）。
+                    // 清单多写了没同意过的 uses：只认针对这一份的确认（带 copy），不带的不能把新的记成同意过。
                     // 发请求的人看到的可能是变之前的那份「不用问」
                     if !copied && st == St::Stopped && self.uses_changed(r) {
                         return Err(err("changed", "插件的清单多写了要用的能力，请重新确认"));
                     }
-                    // 启用 → 编译界面文件 → 启动中（B3）：每次启用都重编
-                    self.ui_ok.remove(id);
+                    // 启用 → 编译界面文件 → 启动中（B3）：每次启用都重编，编过才起
+                    self.ui_need.insert(id.into(), None);
                     self.ui_bad.remove(id);
                     // 用户插件：存下这一次同意的 uses（P6）；内置的不问、不存
                     let r = match (r.source, &r.man) {
@@ -1254,7 +1347,7 @@ impl Table {
                 if st == St::Discovered {
                     return Err(err("not_allowed", format!("{id} 还没启用过")));
                 }
-                // 看实际正在用的那套，不看设置里写的：设置里的找不到时用的是内置浅色（审查 2-9）
+                // 看实际正在用的那套，不看设置里写的：设置里的找不到时用的是内置浅色
                 if st == St::Enabled && id == self.cur_theme {
                     return Err(err("not_allowed", "这套主题正在用，先换成别的再停"));
                 }
@@ -1262,12 +1355,15 @@ impl Table {
                     self.settings
                         .set_record(id, false, &dir)
                         .map_err(|e| err("io", format!("写不了 settings.json：{e}")))?;
+                    // 还在等界面编的那次作废，之后到的结果对不上 ask
+                    self.ui_need.remove(id);
                     self.reconcile();
                 }
                 Ok(Some(Wait::Stopped(id.into())))
             }
-            // 界面文件有错的没有进程：重启就是重新查、编一次
+            // 界面文件有错的没有进程：重启就是重新查、编一次，编过才起
             Action::Restart if self.ui_bad.remove(id).is_some() => {
+                self.ui_need.insert(id.into(), None);
                 self.reconcile();
                 Ok(Some(Wait::Enabled(id.into())))
             }
@@ -1331,17 +1427,16 @@ impl Table {
             Ok(v) => Outcome::Ok(v),
             Err(e) => Outcome::Err(e),
         };
-        self.host.send(caller, generation, &HostMsg::Reply { id, result });
+        self.host.send(caller, generation, &HostMsg::Reply { id, result, conn: false });
     }
 
     fn call(&mut self, caller: String, generation: u64, id: u64, cap: &str, method: &str, args: &Value) {
-        // 和调别的插件的共用 16 个（P5）
-        let waiting = self.pending.iter().filter(|p| p.caller == caller && p.generation == generation).count() + self.p2p.waiting(&caller, generation);
-        if waiting as u64 >= finyard_plugin::proto::Limits::DEFAULT.calls {
+        // 和调别的插件的、host.procs 的共用 16 个（P5、X3）
+        if self.waiting_all(&caller, generation) as u64 >= finyard_plugin::proto::Limits::DEFAULT.calls {
             return self.reply(&caller, generation, id, Err(err("busy", "同时在等回包的 call 已经 16 个")));
         }
         if cap != CAP {
-            return self.reply(&caller, generation, id, Err(err("unknown_cap", format!("没有能力 {cap}"))));
+            return self.host_cap_call(caller, generation, id, cap, method, args);
         }
         // 内置来源，并且清单里写了 uses = ["host.plugins"]（C9）
         let allowed = self
