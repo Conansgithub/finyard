@@ -61,10 +61,12 @@
 
 ## 运行期热重载管理方法（`agent` v1.2）
 
+桌面工作台左下角「代理管理」面板直接消费以下 4 个管理方法，全部操作均免重启热生效：
+
 - `catalog`：纯只读，绝不联网、绝不拉起外部进程；返回 `default_backend`、`path_ready`、`registry_cached_at`、`max_backends`、`active_count` 与完整 `items` 目录；
 - `refresh_catalog`：接收 `{"fetch_registry": bool}`（默认 `false`），后台单飞重扫登录 `PATH`，按需刷新官方注册表缓存，完成后热重载后端表、广播最新 `info` 并重新同步 `host.coord/watch`；
-- `install_backend`：接收 `{"id": "...", "allow_unverified": bool}`（默认 `false`），后台调用 `install_binary()` 经 SHA-256 校验安装官方注册表程序包并即时热重载；
-- `configure_backend`：支持 `op` 为 `set_default` / `set_enabled` / `upsert_custom` / `remove_custom`，校验后原子写回 `agents.json` 并热重载，停用或删除当前默认代理时自动清空 `default_backend`；运行中的旧会话不受中断。
+- `install_backend`：接收 `{"id": "...", "allow_unverified": bool}`（默认 `false`），后台调用 `install_binary()` 经 SHA-256 校验安装官方注册表程序包并即时热重载（无 SHA-256 校验和时界面须先弹出模态确认框）；
+- `configure_backend`：支持 `op` 为 `set_default` / `set_enabled` / `upsert_custom` / `remove_custom`，校验后原子写回 `agents.json` 并热重载，停用或删除当前默认代理时自动清空 `default_backend`；`upsert_custom` 支持可选 `"preserve_env": true` 在编辑时保留已隐藏的原有环境变量；运行中的旧会话不受中断。
 
 ## 注册表里的怎么起
 

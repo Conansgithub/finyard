@@ -3,8 +3,9 @@
 插件用 JSON 说「要显示什么」，主程序用自己编好的元件画。插件不带界面文件，写的代码也不进主程序。
 
 - **谁都能用**：随程序发的插件、放在 `<FINYARD_HOME>/plugins/` 里的插件走完全同一条声明式路径。
-- 主程序已全面切换为 GPUI + GPUI Kit 原生渲染，不再支持外部界面模板文件（清单 `[ui]` 写 `file` 会被拒绝，见 [protocol.md](protocol.md)）。
-- 自带的插件里有界面的 7 个全都用它：插件管理、示例插件、终端、SSH、待处理、工作区、对话。照着抄看示例插件 `crates/finyard-plugins/src/bin/example.rs`；消息流看对话插件 `crates/finyard-chat/src/ui.rs`。
+- 主程序已全面切换为 GPUI 0.3.0 + GPUI Kit 1.2.0 原生渲染与固定两栏桌面工作台，不再支持外部界面模板文件（清单 `[ui]` 写 `file` 会被拒绝，见 [protocol.md](protocol.md)）。
+- 自带的插件里有界面的 7 个全都用它：插件管理、示例插件、终端、SSH、待处理、工作区（同进程承载侧栏树与「代理管理」双视图）、对话。照着抄看示例插件 `crates/finyard-plugins/src/bin/example.rs`；消息流看对话插件 `crates/finyard-chat/src/ui.rs`。
+- 固定工作台壳层通过 `view_open.context` 与保留回调 `_host_context` 向视图下发模式和上下文（如侧栏 `mode: "sidebar"`、代理管理 `mode: "agents"`、对话 `mode: "workbench"`、终端 `cwd`），内置声明式插件通过 `navigate` 消息与主壳联动。
 
 ## 清单
 

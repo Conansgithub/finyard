@@ -1,7 +1,7 @@
 id = "finyard.chat"
 name = "对话"
 version = "0.1.0"
-description = "和各个代理对话（通过 ACP 三源平等接入的外部代理与内置可选兜底 freehand）：会话列表、出字、批准、选择题、排队、打断、换模型、选工作区"
+description = "工作台主舞台对话流（消费三源平等 ACP 与末尾兜底 freehand）：内联审批 4 类待处理卡与 6 工具协作进展卡、流式输出、工具折叠、换模型与空闲回收热同步"
 author = "finyard"
 protocol = 1
 # host.worktree：新对话认出文件夹在哪个工作区、列出同一仓库的别的工作区；只读，不建不删

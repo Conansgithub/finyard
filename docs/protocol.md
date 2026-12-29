@@ -80,12 +80,14 @@
 主程序发的：
 
 ```json
-{"t":"view_open","view":7,"w":600,"h":400,"pane":"k7q2ab90-3"}
+{"t":"view_open","view":7,"w":600,"h":400,"pane":"k7q2ab90-3","context":{"mode":"workbench"}}
 {"t":"view_resize","view":7,"w":640,"h":400}
 {"t":"view_close","view":7}
 ```
 
 - 宽高是逻辑像素。
+- `context`（可选）：固定工作台壳层为视图传入的初始上下文对象（例如左侧边栏 `{"mode":"sidebar"}`、主对话 `{"mode":"workbench"}`、代理管理 `{"mode":"agents"}`、终端 `{"wt_id":"…","cwd":"…"}`）；已打开视图的后续上下文更新通过保留回调 `_host_context`（`{"t":"cb","view":7,"name":"_host_context","args":[{…}]}`）定向推送，不认识的插件静默忽略。
+- 内置声明式插件可发送 `{"t":"navigate","action":"…","payload":{…}}` 请求固定工作台主壳切换工作区、打开会话、新建会话、切入代理管理或同步默认代理/空闲回收策略；未授权或未知动作由主壳忽略。
 - `pane`：这个视图在哪一块分区，「布局号-分区号」。想按分区记东西（比如终端每一块各自的会话）就用它当键：
   - 同一块分区换了别的插件、再换回来，号不变；退出再开也不变。关掉的分区的号不再给别的分区用。
   - 布局文件坏了、重建了，布局号会换，旧的号就对不上了：当成新分区。
@@ -649,7 +651,7 @@ v1.1 / v1.2 只加可选字段和可选方法：v1 的提供方不认识新字�
 | `catalog`（v1.2） | `{}` | `{"default_backend":…,"path_ready":…,"registry_cached_at":…,"max_backends":32,"active_count":…,"items":[…]}` | 纯只读，绝不联网、不拉进程 |
 | `refresh_catalog`（v1.2） | `{"fetch_registry":false}` | `{"fetched_registry":…,"fetch_error":…,"catalog":{…}}` | 后台单飞重扫登录 `PATH`，按需刷新注册表并热重载 |
 | `install_backend`（v1.2） | `{"id":…,"allow_unverified":false}` | `{"id":…,"bin_path":…,"catalog":{…}}` | 后台经 SHA-256 校验安装官方注册表程序包并热重载 |
-| `configure_backend`（v1.2） | `{"op":"set_default"\|"set_enabled"\|"upsert_custom"\|"remove_custom",…}` | `{"op":…,"default_backend":…,"catalog":{…}}` | 校验后原子写盘 `agents.json` 并热重载，旧会话不中断 |
+| `configure_backend`（v1.2） | `{"op":"set_default"\|"set_enabled"\|"upsert_custom"\|"remove_custom",…}` | `{"op":…,"default_backend":…,"catalog":{…}}` | 校验后原子写盘 `agents.json` 并热重载，旧会话不中断；`upsert_custom` 支持可选 `"preserve_env":true` 在未提交新 `env` 时保留原有密钥键 |
 
 订阅：`sessions`（事件 `info`、`summaries`）、`conv`（事件 `items`、`delta`），`args` 里的 `since` 是上次看到的修订号。
 

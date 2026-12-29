@@ -8,12 +8,13 @@
 
 ## 核心理念与架构特点
 
-- **底座只提供能力，不写死业务**：核心与界面层不含具体工作流，所有功能（包括插件管理、主题、Agent 适配、对话界面、终端、SSH）均以插件形式运行。
-- **纯 Rust，零 WebView / Node**：基于 **GPUI + GPUI Kit** 原生桌面渲染（macOS Metal 加速，仅需 CommandLineTools 即可编译），无 Electron、无浏览器内核与前端打包链。
-- **清晰三层解耦**：核心层（`finyard-core`）负责进程隔离与能力路由，纯逻辑壳层（`finyard-shell`）零 GUI 依赖管理布局/主题/声明式状态/画布同步，界面层（`finyard-app`）由 GPUI + GPUI Kit 负责渲染与平台交互。
+- **底座只提供能力，不写死业务**：核心层与纯逻辑壳层不含具体代理实现，插件管理、主题、ACP 代理接入、对话界面、工作区树、代理管理、待处理中心、终端、SSH 均以独立插件进程或纯数据主题运行（当前内置 **8 个进程插件 + 2 套主题**）。
+- **纯 Rust，零 WebView / Node**：基于 **GPUI 0.3.0 + GPUI Kit 1.2.0** 原生桌面渲染（macOS Metal 加速，仅需 CommandLineTools 即可编译），无 Electron、无浏览器内核与前端打包链。
+- **清晰三层解耦**：核心层（`finyard-core`）负责进程隔离、能力路由与三通道协调防自批；纯逻辑壳层（`finyard-shell`）零 GUI 依赖管理固定工作台槽位、布局持久化、主题令牌、声明式状态与共享内存画布；界面层（`finyard-app`）由 GPUI + GPUI Kit 渲染固定两栏桌面工作台。
+- **固定两栏桌面工作台（偏 Orca / T3 Code）**：收敛为「固定可折叠左侧边栏（待你拍板红点入口 + 仓库/工作区/会话紧凑折叠树 + 固底代理管理与设置）+ 右侧精简顶栏与无铬主舞台 + 一键展开的按工作区隔离多标签终端（收起 / 底抽屉 / 右分屏）」，彻底拿掉旧式自由分屏调试栏与每格运维按钮，将旧插件管理与示例收拢进「设置」。
 - **独立进程隔离与守护**：每个进程型插件运行在独立子进程中，通过标准输入/输出 JSON 行协议（v1）与 3 号描述符通道（`SCM_RIGHTS` 传递共享内存与连接）通信；配备独立看门进程（`finyard-watcher`）与后代追踪机制，主程序异常退出时自动回收插件进程树；插件崩溃自动重启，卡顿超时可检测且不阻塞界面线程。
-- **单层插件能力依赖**：插件可通过清单声明 `provides`（提供能力）与 `uses`（使用能力），核心负责鉴权转发与状态通知；限制单层依赖（提供能力的插件不能再依赖其他插件），杜绝循环依赖。
-- **不侵入外部 Agent 配置**：运行 Claude Code 等外部 Agent 时只读现有用户/项目配置，不修改 `~/.claude` 等原生配置文件。
+- **单层插件能力依赖与人机边界**：插件通过清单声明 `provides` 与 `uses`，提供能力的插件不能再消费其他插件能力，杜绝循环依赖；多代理协作沿用 6 工具协议（`assign` / `report_result` / `report_progress` / `ask` / `escalate` / `request_approval`）与三通道防自批隔离；终端插件严守「仅供人操作，输出绝不自动发给代理」边界。
+- **不侵入外部 Agent 配置**：运行外部 ACP 代理时只读现有用户/项目配置，不修改外部代理原生配置目录。
 
 ---
 
@@ -25,15 +26,15 @@
 |---|---|---|
 | **插件协议与 SDK** | `crates/finyard-plugin` | 协议 v1 消息类型、配额常量、描述符通道（`chan`）、像素画布客户端（`surface`），以及面向 Rust 插件的异步/同步 SDK |
 | **底座核心与看门进程** | `crates/finyard-core` | 单实例锁、插件目录热监听（FSEvents）、清单校验、进程生命周期管理、`finyard-watcher` 守护、后代进程追踪、连接与共享内存描述符转交、插件间调用与订阅转发、git 工作区能力（`host.worktree`）、待处理与代理协调的事件流和状态（`host.needs`、`host.coord`） |
-| **纯逻辑壳层** | `crates/finyard-shell` | 零 GUI 依赖的布局切分树、主题令牌映射、关闭守护事务、通知队列、声明式状态机（离树草稿、消息流、光标状态）、共享内存画布状态机与外部探针控制协议解析 |
-| **桌面界面层** | `crates/finyard-app` | 基于 GPUI + GPUI Kit 的桌面主程序：任意切分的多分区窗口与稳定分区号持久化、浅/深色主题实时切换、全部 23 种声明式 JSON 组件、Markdown 语法高亮与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 绘制与纹理零泄漏释放）、中文输入法适配、确认框/通知条、原生文件与文件夹选择框及虚拟屏测试支持 |
-| **内置基础插件** | `crates/finyard-plugins` | 插件管理（`manager`：状态/启停/重启/日志/内存监控与主题切换）、示例插件（`example`）、测试工具插件（`testkit`） |
-| **统一外部代理插件** | `crates/finyard-acp` | 零一等公民架构，经 ACP（Agent Client Protocol）统一提供 `agent` 能力（v1.2）：所有外部编程代理通过本机 `PATH` 自动探测、官方 ACP 注册表与本地 `agents.json` 三源平等接入并支持热重载，无隐式默认代理；内置纯 Rust `freehand` 仅作为末尾普通可选兜底（见 [plugins/acp/README.md](plugins/acp/README.md) 与 [plugins/acp/REGISTRY.md](plugins/acp/REGISTRY.md)） |
-| **内置智能体 `freehand`** | `crates/finyard-freehand` | 纯 Rust 的极简编程智能体，就在统一外部代理插件里跑，不用装命令行工具；用 ChatGPT 订阅、API Key 或本机的模型，默认每条命令跑之前都先问（见 [crates/finyard-freehand/README.md](crates/finyard-freehand/README.md)） |
-| **对话界面插件** | `crates/finyard-chat` | 消费 `agent` 能力的对话 UI，同时接多个提供方：会话分组列表、选代理与工作区、空闲时长设置、工具调用折叠、权限/选择题交互卡片与流式输出 |
-| **工作区总览插件** | `crates/finyard-workspaces` | 按「等你、在干活、等别的代理、空闲、已停」看全部会话；登记仓库，为任务建独立的 git 工作区并就地开对话，安全清理 |
-| **待处理插件与协调工具桥** | `crates/finyard-needs` | 权限请求、代理提问、请求批准与异常集中回答，另有操作记录查询；`finyard-mcp` 是挂给外部代理的 MCP 服务，只有交办、交回、汇报、提问、上报、请求批准 6 个工具，没有批准类工具 |
-| **本地终端插件** | `crates/finyard-term` | 基于 `alacritty_terminal`、`fontique`、`swash` 与共享内存像素画布的本地/远程终端，支持中文输入、选中复制粘贴、回滚、关闭前确认及按分区记忆工作目录 |
+| **纯逻辑壳层** | `crates/finyard-shell` | 零 GUI 依赖的固定工作台状态机（`workbench.rs`）、`layout.json` v2 持久化与旧版 v1 静默平滑迁移、按工作区 `wt_id` 隔离的多标签终端组、55 项主题令牌映射、关闭守护事务、通知队列、声明式状态机、共享内存画布状态机与外部探针控制协议解析 |
+| **桌面界面层** | `crates/finyard-app` | 基于 GPUI 0.3.0 + GPUI Kit 1.2.0 的固定两栏工作台主程序：固定左侧边栏与精简顶栏、无铬声明式主舞台、设置页收拢（浅/深主题、5/15/30/60 分钟空闲回收热生效、旧插件管理与示例调试）、25 种声明式原语、Markdown 语法高亮与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 绘制与隐藏标签纹理即时释放 `live_images <= 1`）、中文输入法适配、确认框/通知条、原生文件选择框及虚拟屏零抢焦点测试支持 |
+| **内置基础插件** | `crates/finyard-plugins` | 插件管理（`manager`，收拢至「设置 → 插件管理」：状态/启停/重启/日志/内存监控）、示例插件（`example`，收拢至「设置 → 示例与调试」）、测试工具插件（`testkit`） |
+| **统一外部代理插件** | `crates/finyard-acp` | 零一等公民架构，经 ACP（Agent Client Protocol）统一提供 `agent` 能力（v1.2）：所有外部编程代理通过本机 `PATH` 自动探测、官方 ACP 注册表与本地 `agents.json` 三源平等接入并支持免重启热重载，无隐式默认代理；内置纯 Rust `freehand` 仅作为末尾普通可选兜底（见 [plugins/acp/README.md](plugins/acp/README.md) 与 [plugins/acp/REGISTRY.md](plugins/acp/REGISTRY.md)） |
+| **内置智能体 `freehand`** | `crates/finyard-freehand` | 纯 Rust 的极简编程智能体，在统一外部代理插件内作为末尾可选兜底运行，绝不自动抢占默认位；支持 ChatGPT 订阅、API Key 或本地模型，默认每条命令执行前都先征询确认（见 [crates/finyard-freehand/README.md](crates/finyard-freehand/README.md)） |
+| **对话界面插件** | `crates/finyard-chat` | 消费 `agent`、`host.worktree`、`host.needs`、`host.coord`（0 `provides`，严格满足人通道门禁）：主舞台干净对话流、未设默认代理显式引导、主对话流 `inline-all` 内联审批 4 类待处理卡与 6 工具多代理协作进展卡、工具调用折叠、空闲回收热同步与流式输出 |
+| **工作区树与代理管理插件** | `crates/finyard-workspaces` | 同进程双声明式视图（不新增第 9 个进程）：左侧 264px 紧凑折叠树（`仓库 → 工作区 → 会话` 5 态圆点、就地建工作区/开对话与两步脏工作区清理），以及左下角完整「代理管理」面板（本机 PATH 离线重扫、官方注册表按需刷新与校验安装、本地 `agents.json` 自定义编辑、置底 `freehand` 兜底与顶栏实时热同步） |
+| **待处理插件与协调工具桥** | `crates/finyard-needs` | 全局「待你拍板」总队列与操作记录查询（左上角红点实时同步）；`finyard-mcp` 是挂给外部代理的协调工具桥，严格锁定 `assign` / `report_result` / `report_progress` / `ask` / `escalate` / `request_approval` 6 个工具，结构性杜绝代理自批 |
+| **本地终端插件** | `crates/finyard-term` | 基于 `alacritty_terminal`、`fontique`、`swash` 与共享内存像素画布的同目录人机隔离终端：按工作区 `wt_id` 隔离多标签组、收起后台保活并释放显存、关闭前台命令弹确认框保护；严守 0 `provides` 且无 `agent`/`host.coord`/`host.needs` 权限，输出绝不自动发给代理 |
 | **SSH 插件** | `crates/finyard-ssh` | 独立主机管理与 `ssh.shell` 能力提供方（基于 `russh` + `keyring`），支持密码/私钥/ssh-agent 登录、跳板链、`known_hosts` 校验与 `~/.ssh/config` 导入 |
 
 ### 插件界面的开放范围
@@ -107,15 +108,15 @@ cargo test --workspace
 
 ## 路线图
 
-- [x] **底座与插件机制**：多分区窗口、主题热切换、独立进程插件、看门进程、插件管理与示例插件
+- [x] **底座与插件机制**：主题热切换、独立进程插件、看门进程、插件管理与示例插件
 - [x] **插件间能力协作与多代理对话**：`provides`/`uses` 单层依赖、调用与订阅转发、统一代理提供方与对话插件
 - [x] **本地终端与 SSH 插件**：共享内存像素画布、文件描述符转交、后代追踪、本地终端与远程 SSH 会话
-- [x] **统一事件记录与待处理中心**：跨会话权限审批、提问汇聚与操作记录查询
+- [x] **统一事件记录与待处理中心**：跨会话权限审批、提问汇聚与操作记录查询，三通道防自批隔离
 - [x] **多 Agent 适配与协调**：经 ACP 统一接入外部代理，跨代理交办、交回、上报与 git 工作区总览
-- [x] **声明式 JSON 插件界面与全内置插件统一**：23 种组件、Markdown 语法高亮、虚拟化对话流与共享内存画布全面开放
-- [x] **GPUI + GPUI Kit 纯 Rust 原生渲染架构**：零 WebView、零外部 GUI 解释器、零 GPL 依赖，三层彻底解耦
-- [x] **外部代理零一等公民与三源 ACP 平等接入**：移除硬编码内置外部代理与隐式默认，所有外部 ACP 代理通过本机 `PATH` 探测、官方 ACP 注册表与 `agents.json` 平等接入并支持热重载，内置 `freehand` 收口为末尾可选兜底
-- [ ] **数据库与更多开发插件**：基于 SSH 隧道的数据库查询与设置中心
+- [x] **声明式 JSON 插件界面与全内置插件统一**：25 种原语、Markdown 语法高亮、虚拟化对话流与共享内存画布全面开放
+- [x] **GPUI 0.3.0 + GPUI Kit 1.2.0 纯 Rust 原生渲染架构**：零 WebView、零外部 GUI 解释器、零 GPL 依赖，三层彻底解耦
+- [x] **固定两栏工作台与零一等公民代理管理**：固定左栏折叠树 + 无铬主舞台 + 主对话流 `inline-all` 内联审批 + 按工作区隔离多标签终端 + 完整「代理管理」面板与空闲回收热生效，内置 `freehand` 收口为末尾可选兜底
+- [ ] **数据库与更多开发插件**：基于 SSH 隧道的数据库查询与更多生态插件
 
 ---
 

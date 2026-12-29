@@ -610,7 +610,7 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     if want("decl") {
         for (view_arg, expected_key, check_slot) in [
             ("needs", "needs_queue", Some(3u64)),
-            ("agents", "agent_manager", None),
+            ("agents", "agent_manager", Some(5u64)),
             ("settings:general", "settings:general", None),
             ("settings:plugins", "settings:plugins", Some(6u64)),
             ("settings:example", "settings:example", Some(7u64)),
@@ -858,16 +858,167 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     }
     s.quit()?;
 
-    // 附加独立验证旧版 v1 layout.json 平滑迁移与主对话流 inline-all 内联审批
+    // 附加独立验证旧版 v1 layout.json 平滑迁移、主对话流 inline-all 内联审批与 W4 代理管理/空闲回收热生效
     if want("layout") {
         verify_v1_migration(&exe, tmp)?;
     }
     if want("decl") {
         verify_inline_needs(dist, &exe, tmp)?;
     }
+    if run_all || scope == "agents" || scope == "decl" {
+        verify_agent_manager_and_idle_policy(dist, &exe, tmp)?;
+    }
 
     let (front1_pid, front1_name) = cg::frontmost_app()?;
     println!("退出后前台应用：{front1_name}(pid={front1_pid})，全程零抢焦点");
+    Ok(())
+}
+
+/// W4 端到端验证「代理管理」面板热重载闭环与「设置 → 常规与回收」空闲回收热生效（0 抢焦点）。
+fn verify_agent_manager_and_idle_policy(dist: &Path, exe: &Path, tmp: &Path) -> R {
+    let Some(fake_bin) = find_fake_acp_bin(dist) else {
+        return Err("找不到 fake-acp 二进制（请先构建 finyard-fake-acp）".into());
+    };
+    let home = tmp.join("home-w4-agents");
+    let state_dir = tmp.join("fake-state-w4-agents");
+    std::fs::create_dir_all(&home).map_err(|e| format!("创建 w4-agents 临时目录失败：{e}"))?;
+    std::fs::create_dir_all(&state_dir).map_err(|e| format!("创建 fake-state 临时目录失败：{e}"))?;
+
+    let mut s = Session::start(exe, &home, DEFAULT_WINSIZE, Duration::from_secs(90))?;
+    s.quiet(true);
+    let _ = s.wait_ready()?;
+    let _ = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
+
+    // 1. 初始空态严格无默认代理
+    let st0 = query_wb_state(&mut s)?;
+    assert_wb_contains(&st0, "\"default_backend\":null", "w4-agents-init")?;
+
+    // 2. 切入「代理管理」（SLOT_AGENTS = 5）并触发纯离线本机 PATH 探测（绝不联网）
+    s.cmd("wb_view agents")?;
+    std::thread::sleep(Duration::from_millis(500));
+    let (aw, ah) = query_content(&mut s, 5)?;
+    if aw < 300 || ah < 300 {
+        return Err(format!("代理管理面板(槽位 5)渲染区域异常：{aw}×{ah}"));
+    }
+    s.cmd("invoke 5 ag-refresh-local []")?;
+    std::thread::sleep(Duration::from_millis(700));
+    let reg_cache = home.join("data").join("finyard.acp").join("registry-cache.json");
+    if reg_cache.exists() {
+        return Err("离线 refresh_catalog(false) 不应联网写入 registry-cache.json".into());
+    }
+    check_no_error_notices(&mut s, "w4-agents-refresh-local")?;
+
+    // 3. 新增自定义代理（指向 fake-acp）并设为默认 -> 校验顶栏 default_backend 实时联动 + agents.json 原子落盘
+    let args_str = format!("--fake-state {}", state_dir.display());
+    let submit_payload = format!(
+        r#"["w4-custom","W4 Custom ACP","{}","{}","","W4_DEMO_KEY=secret_value_not_exposed"]"#,
+        json_escape(&fake_bin.display().to_string()),
+        json_escape(&args_str),
+    );
+    s.cmd(&format!("invoke 5 ag-form-submit {submit_payload}"))?;
+    let agents_path = home.join("data").join("finyard.acp").join("agents.json");
+    let add_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < add_deadline {
+        if let Ok(raw) = std::fs::read_to_string(&agents_path)
+            && raw.contains("\"w4-custom\"")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let raw_after_add = std::fs::read_to_string(&agents_path).map_err(|e| format!("新增自定义代理后未生成 agents.json：{e}"))?;
+    if !raw_after_add.contains("\"w4-custom\"") || !raw_after_add.contains("\"W4_DEMO_KEY\"") {
+        return Err(format!("agents.json 缺少新增自定义代理条目：{raw_after_add}"));
+    }
+
+    s.cmd("invoke 5 ag-set-default [\"w4-custom\"]")?;
+    let def_deadline = Instant::now() + Duration::from_secs(10);
+    let mut synced_default = false;
+    while Instant::now() < def_deadline {
+        let st = query_wb_state(&mut s)?;
+        if st.contains("\"default_backend\":\"w4-custom\"") {
+            synced_default = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if !synced_default {
+        let st = query_wb_state(&mut s).unwrap_or_default();
+        return Err(format!("设为默认代理后顶栏未实时热同步为 w4-custom：{st}"));
+    }
+    let raw_after_def = std::fs::read_to_string(&agents_path).map_err(|e| format!("读 agents.json 失败：{e}"))?;
+    if !raw_after_def.contains("\"default_backend\": \"w4-custom\"") && !raw_after_def.contains("\"default_backend\":\"w4-custom\"") {
+        return Err(format!("agents.json 未落盘 default_backend=w4-custom：{raw_after_def}"));
+    }
+
+    // 4. 删除该自定义代理（过模态确认框）-> 自动清空默认并实时回到未设默认代理
+    s.cmd("invoke 5 ag-remove-custom [\"w4-custom\"]")?;
+    let cf_deadline = Instant::now() + Duration::from_secs(6);
+    let mut cf_key = None;
+    while Instant::now() < cf_deadline {
+        let lines = s.cmd("confirm 5")?;
+        if let Some(line) = lines.iter().find(|l| l.contains(" open "))
+            && let Some(rest) = line.split("key=").nth(1)
+        {
+            let k: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = k.parse::<i32>() {
+                cf_key = Some(n);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let cf_key = cf_key.ok_or("删除自定义代理未弹出模态确认框")?;
+    s.cmd(&format!("cfanswer {cf_key} 0"))?;
+
+    let clear_deadline = Instant::now() + Duration::from_secs(10);
+    let mut cleared_default = false;
+    while Instant::now() < clear_deadline {
+        let st = query_wb_state(&mut s)?;
+        if st.contains("\"default_backend\":null") {
+            cleared_default = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if !cleared_default {
+        let st = query_wb_state(&mut s).unwrap_or_default();
+        return Err(format!("删除当前默认自定义代理后顶栏未自动清空回 null：{st}"));
+    }
+    let raw_after_rm = std::fs::read_to_string(&agents_path).map_err(|e| format!("读 agents.json 失败：{e}"))?;
+    if raw_after_rm.contains("\"w4-custom\"") || raw_after_rm.contains("\"default_backend\"") {
+        return Err(format!("删除自定义代理后 agents.json 仍有残留：{raw_after_rm}"));
+    }
+
+    // 5. 设置 → 常规与回收：切换空闲回收档位为 30 分钟（1800s），核验通过 finyard.acp set_policy 热生效并持久化至 acp.json
+    s.cmd("wb_view settings:general")?;
+    if s.cmd("wb_idle 0").is_ok() {
+        return Err("空闲回收不应允许 0（永不停）档位".into());
+    }
+    s.cmd("wb_idle 1800")?;
+    let acp_json = home.join("data").join("finyard.acp").join("acp.json");
+    let idle_deadline = Instant::now() + Duration::from_secs(10);
+    let mut idle_persisted = false;
+    while Instant::now() < idle_deadline {
+        if let Ok(raw) = std::fs::read_to_string(&acp_json)
+            && (raw.contains("\"idle_stop_secs\":1800") || raw.contains("\"idle_stop_secs\": 1800"))
+        {
+            idle_persisted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if !idle_persisted {
+        let raw = std::fs::read_to_string(&acp_json).unwrap_or_default();
+        return Err(format!("切换空闲回收档位 30 分钟未热生效并写入 acp.json：{raw}"));
+    }
+    let st_idle = query_wb_state(&mut s)?;
+    assert_wb_contains(&st_idle, "\"idle_stop_secs\":1800", "w4-idle-policy")?;
+
+    check_no_error_notices(&mut s, "w4-agents")?;
+    let front = s.assert_no_focus_theft("w4-agents")?;
+    s.quit()?;
+    println!("[agents+idle] 代理管理全链路（离线探测→新增自定义→设默认实时热同步→确认删除自动清空）+ 空闲回收 30m 落盘 acp.json 全通，前台={front}");
     Ok(())
 }
 
@@ -887,6 +1038,32 @@ fn capture_window_png(win_id: i64, out_path: &Path) -> R {
     Ok(())
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_offline_registry_cache_for_capture(home: &Path) -> R {
+    let acp_dir = home.join("data").join("finyard.acp");
+    std::fs::create_dir_all(&acp_dir).map_err(|e| format!("创建 acp 目录失败：{e}"))?;
+    let plat = if cfg!(target_arch = "aarch64") { "darwin-aarch64" } else { "darwin-x86_64" };
+    let cache = format!(
+        r#"{{"fetched_at":1766979000,"url":"https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json","registry":{{"version":"1.0.0","agents":[{{"id":"codex-acp","name":"Codex ACP","version":"1.2.0","description":"OpenAI Codex 官方 ACP 适配器（带 SHA-256 校验）","distribution":{{"binary":{{"{plat}":{{"archive":"https://cdn.agentclientprotocol.com/packages/codex-acp-1.2.0.tar.gz","cmd":"./codex-acp","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}}}}}},{{"id":"goose","name":"Goose","version":"1.0.4","description":"开源编程代理 Goose 的官方 ACP 适配器","distribution":{{"binary":{{"{plat}":{{"archive":"https://cdn.agentclientprotocol.com/packages/goose-1.0.4.tar.gz","cmd":"./goose"}}}}}}}}]}}}}"#
+    );
+    std::fs::write(acp_dir.join("registry-cache.json"), cache).map_err(|e| format!("写入离线注册表缓存失败：{e}"))?;
+    Ok(())
+}
+
 fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
     let exe = dist.join("finyard");
     if !exe.is_file() {
@@ -899,7 +1076,17 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
     std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("创建截图输出目录失败：{e}"))?;
     write_workspaces_repos(&home, &[&repo])?;
-    write_fake_acp_config(&home, &fake_bin, &state_dir)?;
+    write_offline_registry_cache_for_capture(&home)?;
+    // 初始写入一条自定义代理（带环境变量键）但不设 default_backend，便于首张截图完整展现未设默认提示与四分组
+    let acp_dir = home.join("data").join("finyard.acp");
+    std::fs::create_dir_all(&acp_dir).map_err(|e| format!("创建 acp 数据目录失败：{e}"))?;
+    std::fs::create_dir_all(&state_dir).map_err(|e| format!("创建 fake-acp 状态目录失败：{e}"))?;
+    let init_agents = format!(
+        r#"{{"agents":[{{"id":"demo-acp","name":"Demo ACP","command":"{}","args":["--fake-state","{}"],"env":{{"DEMO_API_TOKEN":"hidden-secret"}}}}]}}"#,
+        json_escape(&fake_bin.display().to_string()),
+        json_escape(&state_dir.display().to_string()),
+    );
+    std::fs::write(acp_dir.join("agents.json"), init_agents).map_err(|e| format!("写入初始 agents.json 失败：{e}"))?;
 
     let mut s = Session::start(&exe, &home, DEFAULT_WINSIZE, Duration::from_secs(120))?;
     s.quiet(true);
@@ -912,54 +1099,69 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
     );
     std::thread::sleep(Duration::from_millis(600));
 
-    // 1. 浅色：新紧凑折叠树（无「选一行看详情」）+ 选中工作区后的干净主对话舞台
+    // 1. 浅色：「代理管理」完整面板（本机探测 / 官方注册表 / 本地自定义 / 置底 freehand，尚未设默认代理）
+    let prefix = std::env::var("FINYARD_CAPTURE_PREFIX")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "finyard-workbench".into());
     s.cmd("theme light")?;
-    s.cmd(&format!(
-        "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-demo-main\",\"cwd\":\"{}\",\"branch\":\"main\"}}",
-        repo.display(),
-        repo.display()
-    ))?;
     s.cmd("wb_term collapsed")?;
-    std::thread::sleep(Duration::from_millis(650));
+    s.cmd("wb_view agents")?;
+    // 等待登录 shell PATH 探测落定后刷新一次目录，确保状态栏显示「登录 PATH 已就绪」
+    std::thread::sleep(Duration::from_millis(1800));
+    s.cmd("invoke 5 ag-refresh-local []")?;
+    std::thread::sleep(Duration::from_millis(1200));
     s.cmd("redraw")?;
     std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-sidebar-chat.png"))?;
-    let _ = s.assert_no_focus_theft("cap-sidebar-chat")?;
+    capture_window_png(win_id, &out_dir.join(format!("{prefix}-agents-light.png")))?;
+    let _ = s.assert_no_focus_theft("cap-agents-light")?;
 
-    // 2. 浅色：主对话流内联权限审批卡 + 左上角待拍板红点计数
-    std::thread::sleep(Duration::from_millis(1000));
-    s.cmd("invoke 2 wb-new-conv")?;
-    std::thread::sleep(Duration::from_millis(700));
-    s.cmd("invoke 2 send [\"fake:permit\"]")?;
-    let deadline_need = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline_need {
+    // 2. 深色：「代理管理」面板 + 设为默认代理后顶栏即时热联动（代理: demo-acp）
+    s.cmd("invoke 5 ag-set-default [\"demo-acp\"]")?;
+    let def_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < def_deadline {
         let st = query_wb_state(&mut s)?;
-        let pending = extract_json_u64(&st, "pending_needs").unwrap_or(0);
-        if pending >= 1 {
+        if st.contains("\"default_backend\":\"demo-acp\"") {
             break;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(120));
     }
-    std::thread::sleep(Duration::from_millis(650));
+    s.cmd("theme dark")?;
+    std::thread::sleep(Duration::from_millis(700));
     s.cmd("redraw")?;
     std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-inline-needs.png"))?;
-    let _ = s.assert_no_focus_theft("cap-inline-needs")?;
+    capture_window_png(win_id, &out_dir.join(format!("{prefix}-agents-dark.png")))?;
+    let _ = s.assert_no_focus_theft("cap-agents-dark")?;
 
-    // 先把刚才的内联审批批准掉，再切深色拍终端多标签图
-    if let Some(req_id) = find_latest_need_req_id(&home) {
-        let _ = s.cmd(&format!("invoke 2 inline-need-answer [\"{req_id}\",0,\"\"]"));
-        std::thread::sleep(Duration::from_millis(400));
-    }
-
-    // 3. 深色：切到 feat/w3 工作区 + 打开 2 个同目录终端标签 + 底部抽屉终端运行 pwd 与分支信息 + 人机隔离提示
-    s.cmd("theme dark")?;
+    // 3. 终态完整工作台（浅色：左侧紧凑树 + 右侧主对话流 + 同目录底部终端抽屉）
+    s.cmd("theme light")?;
+    s.cmd("wb_view chat")?;
     s.cmd(&format!(
         "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-demo-w3\",\"cwd\":\"{}\",\"branch\":\"feat/w3\"}}",
         repo.display(),
         wt2.display()
     ))?;
-    s.cmd("wb_term bottom 0.40")?;
+    std::thread::sleep(Duration::from_millis(800));
+    s.cmd("invoke 2 wb-new-conv")?;
+    std::thread::sleep(Duration::from_millis(600));
+    s.cmd("invoke 2 send [\"请总结 finyard 固定工作台架构与多代理协同能力\"]")?;
+    // 等待 fake-acp 冷启动完成首轮回复（约 5–12s）
+    let convs_dir = home.join("data").join("finyard.acp").join("convs");
+    let reply_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < reply_deadline {
+        let done = std::fs::read_dir(&convs_dir).ok().into_iter().flatten().flatten().any(|e| {
+            std::fs::read_to_string(e.path())
+                .map(|raw| raw.contains("\"kind\":\"turn_end\""))
+                .unwrap_or(false)
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    s.cmd("wb_term bottom 0.36")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while s.canvas_samples().is_empty() {
         if Instant::now() >= deadline {
@@ -967,12 +1169,11 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    s.cmd("wb_term_tab new")?;
-    std::thread::sleep(Duration::from_millis(800));
-    let done_marker = tmp.join("cap-term-done");
+    std::thread::sleep(Duration::from_millis(700));
+    let done_marker = tmp.join("cap-wb-term-done");
     let _ = std::fs::remove_file(&done_marker);
     s.cmd(&format!(
-        "type pwd && git branch --show-current && echo 'finyard W3 按工作区隔离多标签终端' && touch '{}'",
+        "type pwd && git branch --show-current && echo 'finyard 固定工作台 · 人机隔离同目录终端' && touch '{}'",
         done_marker.display()
     ))?;
     s.cmd("key enter")?;
@@ -983,8 +1184,8 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
     std::thread::sleep(Duration::from_millis(450));
     s.cmd("redraw")?;
     std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-term-tabs.png"))?;
-    let _ = s.assert_no_focus_theft("cap-term-tabs")?;
+    capture_window_png(win_id, &out_dir.join(format!("{prefix}-final-workbench.png")))?;
+    let _ = s.assert_no_focus_theft("cap-final-workbench")?;
 
     s.quit()?;
     Ok(())

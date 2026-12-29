@@ -14,9 +14,9 @@ export FINYARD_TEST_DISPLAY="${FINYARD_TEST_DISPLAY:-virtual}"
 
 scope="${1:-all}"
 case "$scope" in
-    all|plugins|layout|theme|decl|canvas|memory) ;;
+    all|plugins|layout|theme|decl|canvas|memory|agents) ;;
     *)
-        echo "用法：scripts/accept.sh [all|plugins|layout|theme|decl|canvas|memory]"
+        echo "用法：scripts/accept.sh [all|plugins|layout|theme|decl|canvas|memory|agents]"
         exit 64
         ;;
 esac
