@@ -33,27 +33,35 @@ impl Base {
         let b = Self::bare(name);
         static ENV: Once = Once::new();
         ENV.call_once(|| {
-            let args = json!(["--fake-state", state(), "--fake-log", state().join("log")]).to_string();
             // SAFETY: 别的测试都在 `ONE` 外面等着，没有别的线程在读环境变量。
             unsafe {
-                std::env::set_var("FINYARD_ACP_AGY_BIN", bin("fake-acp"));
-                std::env::set_var("FINYARD_ACP_AGY_ARGS", &args);
                 // 不等本机登录 shell 的启动脚本；协调工具桥只许从摆好的那一套里找
                 std::env::set_var("SHELL", "");
                 std::env::remove_var("FINYARD_MCP_BIN");
             }
         });
         std::fs::create_dir_all(state()).unwrap();
-        // 通过 agents.json 注册第二个通用 ACP 模拟代理 `worker`，与内置 `agy`、`freehand` 一同验收跨代理交办与切换
+        // 在隔离数据目录的 agents.json 里显式配置两个模拟 ACP 代理（primary 为默认、worker 为协作方），
+        // 连同末尾兜底 freehand 一同验收跨代理交办、权限审批与切换（零硬编码一等公民）。
         let acp_data = b.dir().join("home/data").join(ACP);
         std::fs::create_dir_all(&acp_data).unwrap();
+        let fake_args = json!(["--fake-state", state(), "--fake-log", state().join("log")]);
         let agents_cfg = json!({
-            "agents": [{
-                "id": "worker",
-                "name": "Worker",
-                "command": bin("fake-acp"),
-                "args": ["--fake-state", state(), "--fake-log", state().join("log")]
-            }]
+            "default_backend": "primary",
+            "agents": [
+                {
+                    "id": "primary",
+                    "name": "Primary",
+                    "command": bin("fake-acp"),
+                    "args": fake_args
+                },
+                {
+                    "id": "worker",
+                    "name": "Worker",
+                    "command": bin("fake-acp"),
+                    "args": ["--fake-state", state(), "--fake-log", state().join("log")]
+                }
+            ]
         });
         std::fs::write(acp_data.join("agents.json"), agents_cfg.to_string()).unwrap();
         b
@@ -288,8 +296,8 @@ fn assign_goes_round() {
     say(&c, 1, &format!("fake:mcpcall assign {args}"));
     c.until("B 汇报了进展", |c| of(c, Kind::TaskProgress).len() == 1);
     // 索引晚一秒写
-    c.until("A 进了会话列表", |c| sum(c, |s| s["backend"] == "agy").is_some());
-    let a = sum(&c, |s| s["backend"] == "agy").unwrap()["conv"].as_str().unwrap().to_string();
+    c.until("A 进了会话列表", |c| sum(c, |s| s["backend"] == "primary").is_some());
+    let a = sum(&c, |s| s["backend"] == "primary").unwrap()["conv"].as_str().unwrap().to_string();
     c.until("A 那一轮完了", |c| turns(c, &a) == 1);
     let delivered = of(&c, Kind::TaskDelivered);
     let bee = delivered[0]["conv"].as_str().unwrap().to_string();
@@ -404,7 +412,13 @@ fn worktrees_backends_and_idle() {
     });
     // 选另一种代理
     c.cb(CHAT, "pick-open", json!([1]));
-    c.until("三种代理都在", |c| c.prop(CHAT, "picks").as_array().is_some_and(|p| p.len() == 3));
+    c.until("三种配置代理都在", |c| {
+        c.prop(CHAT, "picks").as_array().is_some_and(|p| {
+            ["primary", "worker", "freehand"]
+                .iter()
+                .all(|want| p.iter().any(|x| x["value"].as_str().is_some_and(|v| v.ends_with(&format!("/{want}")))))
+        })
+    });
     let worker = c
         .prop(CHAT, "picks")
         .as_array()

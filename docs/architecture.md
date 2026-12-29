@@ -28,7 +28,7 @@ finyard 由三层底座与插件生态组成：
 | `crates/finyard-shell` | 库 | 零 GUI 依赖的纯逻辑壳层（布局树、主题、关闭守护、通知队列、声明式状态机、共享内存画布状态机、控制协议解析与格式化） |
 | `crates/finyard-app` | 库 + `finyard` | 基于 GPUI + GPUI Kit 的桌面主程序：多分区壳层、23 种声明式组件与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 与零泄漏纹理释放）、虚拟屏零抢焦点启动支持及 `#[gpui_kit::test]` 自动化交互测试套件 |
 | `crates/finyard-plugins` | `manager` / `example` / `testkit` | 内置插件管理、示例插件以及集成测试辅助插件 |
-| `crates/finyard-acp` | 库 + `finyard-acp` | 统一的外部代理提供方插件（无界面，`provides = ["agent"]`）：内置 `agy`（经 ACP 接入，默认）与 `freehand`（纯 Rust 零外部进程），一个会话一个代理进程，按空闲时长回收与唤醒，并接 `host.coord` 收交办、报事实；包括 Claude Code、Codex 等在内的其他 ACP 外部代理均经 `agents.json` 或官方 ACP 注册表按需接入，不再作为独立内置插件随包分发 |
+| `crates/finyard-acp` | 库 + `finyard-acp` | 零一等公民的统一外部代理提供方插件（无界面，`provides = ["agent"]`）：通过本机 `PATH` 自动探测、官方 ACP 注册表与本地 `agents.json` 三源平等接入全部外部 ACP 代理并支持热重载，无隐式默认代理；纯 Rust `freehand` 仅作为末尾普通可选兜底（`builtin_fallback`），一个会话一个代理进程，按空闲时长回收与唤醒，并接 `host.coord` 收交办、报事实 |
 | `crates/finyard-freehand` | 库 | 极简编程智能体的核心：一个循环、一个 `bash` 工具、模型能改的上下文，直连模型的 API；由 `finyard-acp` 接成内置后端 `freehand` |
 | `crates/finyard-chat` | 库 + `finyard-chat` | 对话界面插件（`uses = ["agent", "host.worktree"]`），同时接多个提供方 |
 | `crates/finyard-workspaces` | 库 + `finyard-workspaces` | 工作区总览插件（`uses = ["agent", "host.worktree"]`）：按 5 态看全部会话，建、看、清理 git 工作区 |

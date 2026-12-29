@@ -260,7 +260,29 @@ impl Fleet {
             .collect()
     }
 
-    /// 新对话默认用哪个：最近动过的会话用的那一个；没有会话、那一个现在选不了，就用能选的第一个。
+    /// 指定提供方显式声明的默认代理：多后端提供方（v1.1/v1.2）严格只认 `InfoExt.default_backend`，
+    /// 未设置时返回 `None`（绝不盲猜 `backends.first()`）；单后端 / v1 提供方返回其本身。
+    pub fn provider_default(&self, prov: &str) -> Option<Agent> {
+        let p = self.get(prov).filter(|p| p.up())?;
+        if p.v1_1 && !p.ext.backends.is_empty() {
+            let def = p.ext.default_backend.as_ref()?;
+            if p.ext.backends.iter().any(|b| b == def) {
+                Some(Agent {
+                    prov: prov.into(),
+                    backend: Some(def.clone()),
+                })
+            } else {
+                None
+            }
+        } else {
+            Some(Agent {
+                prov: prov.into(),
+                backend: None,
+            })
+        }
+    }
+
+    /// 新对话默认用哪个：优先沿用最近动过会话的可用代理；否则仅读提供方显式声明的 `default_backend`（绝不盲猜首项）。
     pub fn default_agent(&self) -> Option<Agent> {
         let can = self.agents();
         let last = self
@@ -271,11 +293,15 @@ impl Fleet {
                 prov: k.into(),
                 backend: SummaryExt::from_summary(sm).backend,
             });
-        match last {
-            Some(a) if can.contains(&a) => Some(a),
-            Some(a) => can.iter().find(|x| x.prov == a.prov).or(can.first()).cloned(),
-            None => can.first().cloned(),
+        if let Some(a) = last {
+            if can.contains(&a) {
+                return Some(a);
+            }
+            if let Some(def) = self.provider_default(&a.prov) {
+                return Some(def);
+            }
         }
+        self.provs.keys().find_map(|k| self.provider_default(k))
     }
 
     /// 顶上那一行（P4 的五档）。`prov` 给了就说那一个（对话里），不给说全部（会话列表里）。空的是没事。
@@ -293,7 +319,7 @@ impl Fleet {
         // 列表里：出问题的先说；有一个能用时，人自己停掉的、拿走的不提
         let mut here = self.provs.values().filter(|p| p.state != "gone").collect::<Vec<_>>();
         if here.is_empty() {
-            return "没装能跑代理的插件（例如 Claude Code）".into();
+            return "没有在运行的代理提供方插件，请前往插件管理检查 finyard.acp".into();
         }
         here.sort_by_key(|p| match p.state.as_str() {
             "down" => 0,
@@ -641,7 +667,30 @@ mod tests {
     }
 
     #[test]
-    fn default_agent_follows_latest_session() {
+    fn default_agent_respects_explicit_default_and_never_guesses_first() {
+        // 仅有 ACP 且未设 default_backend：返回 None，绝不盲取首项或 freehand
+        let mut acp_only = Fleet::default();
+        assert_eq!(acp_only.peer(&peer("b.acp", "ACP", "up")), Some(Moved::Fresh));
+        acp_only.provs.get_mut("b.acp").unwrap().sub = Some(2);
+        acp_only
+            .event(
+                2,
+                "info",
+                &json!({"provider": "acp", "backends": ["pi-acp", "freehand"], "capabilities": {"resume": true}}),
+            )
+            .unwrap();
+        assert_eq!(acp_only.default_agent(), None, "未设 default_backend 时绝不盲猜首项");
+        // 显式设置 default_backend 后立即识别
+        acp_only
+            .event(
+                2,
+                "info",
+                &json!({"provider": "acp", "backends": ["pi-acp", "freehand"], "default_backend": "pi-acp", "capabilities": {"resume": true}}),
+            )
+            .unwrap();
+        assert_eq!(acp_only.default_agent().unwrap().key(), "b.acp/pi-acp");
+
+        // 多提供方场景：沿用最近会话；后端消失后只看显式 default_backend
         let mut f = two();
         assert_eq!(f.default_agent().unwrap().key(), "a.v1");
         f.event(1, "summaries", &json!({"list": [{"conv": "o", "rev": 1, "updated_ms": 5}]}));
@@ -651,10 +700,13 @@ mod tests {
             &json!({"list": [{"conv": "n", "rev": 1, "updated_ms": 9, "backend": "freehand"}]}),
         );
         assert_eq!(f.default_agent().unwrap().key(), "b.acp/freehand");
-        // 那个后端没了：同一个提供方的第一个
-        f.event(2, "info", &json!({"backends": ["agy"], "capabilities": {}}));
-        assert_eq!(f.default_agent().unwrap().key(), "b.acp/agy");
-        // 提供方停了：能选的第一个
+        // 那个后端没了，b.acp 显式 default_backend 为 "pi-acp" 时落到它
+        f.event(2, "info", &json!({"backends": ["pi-acp"], "default_backend": "pi-acp", "capabilities": {}}));
+        assert_eq!(f.default_agent().unwrap().key(), "b.acp/pi-acp");
+        // 若 b.acp 没有显式 default_backend，则不盲取其首项，而由其他有默认值的提供方承接
+        f.event(2, "info", &json!({"backends": ["pi-acp"], "capabilities": {}}));
+        assert_eq!(f.default_agent().unwrap().key(), "a.v1");
+        // 提供方停了：能选的显式默认
         f.peer(&peer("b.acp", "ACP", "off"));
         assert_eq!(f.default_agent().unwrap().key(), "a.v1");
     }
@@ -662,7 +714,7 @@ mod tests {
     #[test]
     fn banner_says_which_provider() {
         let mut f = Fleet::default();
-        assert!(f.banner(None).contains("没装"));
+        assert!(f.banner(None).contains("没有在运行的代理提供方插件"));
         f.peer(&peer("a.v1", "Claude Code", "down"));
         assert_eq!(
             (f.banner(None), f.banner(Some("a.v1"))),

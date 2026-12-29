@@ -28,7 +28,7 @@ fn v1_info() -> Value {
 }
 
 fn acp_info() -> Value {
-    json!({"provider": "acp", "backends": ["agy", "freehand"], "today_usd": 100.0, "models": [],
+    json!({"provider": "acp", "backends": ["agy", "freehand"], "default_backend": "agy", "today_usd": 100.0, "models": [],
         "capabilities": {"resume": true, "set_model": false, "budget_usd": false, "choices": false, "mcp_inject": true, "idle_stop_cfg": true}})
 }
 
@@ -306,6 +306,46 @@ fn first_words_wait_for_workspace() {
         r.until("话还回来", 3000, |r| r.prop(1, "offer")["text"] == "快");
         r.cb(1, "back", json!([]));
     }
+}
+
+/// 当 `finyard.acp` 未设置 `default_backend` 时：不盲猜首项，显示「尚未设置默认代理」引导，
+/// 用户在顶栏手动选择任一可用代理（含 `freehand`）后即可正常发起对话。
+#[test]
+fn no_default_backend_guides_and_allows_manual_pick() {
+    let tmp = Tmp::new("nodef");
+    repo(&tmp, "r");
+    let mut r = Rig::start(BIN, "finyard.chat", None);
+    r.open(1);
+    let info_no_def = json!({
+        "provider": "acp",
+        "backends": ["pi-acp", "freehand"],
+        "today_usd": 0.0,
+        "models": [],
+        "capabilities": {"resume": true, "set_model": false, "budget_usd": false, "choices": false, "mcp_inject": true, "idle_stop_cfg": true}
+    });
+    come_up(&mut r, ACP, "ACP", vec![], info_no_def);
+    r.cb(1, "new-conv", json!([]));
+    r.cb(1, "folder", json!([tmp.path("r")]));
+    let l = r.call("host.worktree", "list");
+    r.ok(&l, worktree(&l).unwrap());
+    r.drain(50);
+    assert!(r.str(1, "banner").contains("尚未设置默认代理"), "{}", r.str(1, "banner"));
+    assert_eq!(r.prop(1, "can-send"), json!(false));
+    let bar = r.prop(1, "bar").to_string();
+    assert!(bar.contains("未设置默认代理"), "{bar}");
+    // 手动在顶栏点选 freehand
+    r.cb(1, "pick-open", json!([1]));
+    r.drain(50);
+    r.cb(1, "pick", json!([format!("{ACP}/freehand")]));
+    let p = r.call(ACP, "set_policy");
+    r.ok(&p, json!({"idle_stop_secs": 900, "unload_secs": 300}));
+    r.drain(50);
+    assert_eq!(r.str(1, "banner"), "");
+    assert_eq!(r.prop(1, "can-send"), json!(true));
+    r.cb(1, "send", json!(["手动选用兜底"]));
+    let st = r.call(ACP, "start");
+    assert_eq!(st["args"]["backend"], "freehand");
+    r.ok(&st, json!({"conv": "n1", "qid": 1}));
 }
 
 /// 按 `capabilities` 显示：ACP 不能换模型、不按美元记、能调空闲时间；v1 提供方反过来。

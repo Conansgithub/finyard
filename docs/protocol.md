@@ -489,7 +489,7 @@ detached = "keep"   # 默认是 "reap"：收掉
 
 | 方法 | `args` | `ok` |
 |---|---|---|
-| `watch` | 提供方给 `{"backends":["agy",…]}`（能起的外部代理，和 `info` 里的一样，最多 32 个）；界面给 `{}` | `{}`。之后有变化发 `changed`（`data` 是 `{"rev":…}`）；提供方另外会收到 `deliver`，见下 |
+| `watch` | 提供方给 `{"backends":["pi-acp",…]}`（能起的外部代理，和 `info` 里的一样，最多 32 个；后端热重载后可重复调用同步）；界面给 `{}` | `{}`。之后有变化发 `changed`（`data` 是 `{"rev":…}`）；提供方另外会收到 `deliver`，见下 |
 | `tasks` | `{}` | `{"list":[交办…]}`，新的在前，最多 200 件；装不下的写在 `more` 里。一件：`task_id`、`title`、`from`、`to`、`agent`、`worktree`、`state`、`sent_ms`、`changed_ms`、`reply_by_ms`、`turns`、`max_turns` |
 | `records` | `{"since_ms":…,"until_ms":…,"task_id":…,"conv":…,"agent":…,"before":…,"max":…}`，都可以不写（`agent` 是提供方的 `id` 或者代理名，`max` 是 1 到 200，默认 50） | `{"list":[事件…],"next":…}`，新的在前。`next` 不空就拿它当 `before` 接着翻。不是当场回；同时在翻的多了回 `busy` |
 
@@ -511,7 +511,7 @@ detached = "keep"   # 默认是 "reap"：收掉
 提供方调过 `watch` 以后，核心把要交给代理的东西发给它。没调过的收不到，交给它的 60 秒以后进待处理：
 
 ```json
-{"t":"event","cap":"host.coord","name":"deliver","data":{"id":"t12:task","what":"task","conv":null,"backend":"agy","cwd":"/path/to/repo","worktree":"wt-…","ephemeral":true,"task_id":"t12","text":"…","coord_env":{…}}}
+{"t":"event","cap":"host.coord","name":"deliver","data":{"id":"t12:task","what":"task","conv":null,"backend":"pi-acp","cwd":"/path/to/repo","worktree":"wt-…","ephemeral":true,"task_id":"t12","text":"…","coord_env":{…}}}
 ```
 
 | 键 | 有没有 | 是什么 |
@@ -627,14 +627,14 @@ uses = ["agent"]       # 我要用的
 - 同一个提供方发给同一个使用方的 `reply`、`event`、`unsub` 按发出的先后到；订阅的 `reply` 一定在它第一条事件前面。这几种和你自己的 `set`、`list` 之间不保证先后。
 - 回 `hello` 之前不要发这几种：主程序丢掉，回 `warn` `early`。回完 `hello` 马上发的不算早：主程序等握手有了结论再转。
 
-## `agent` 能力（v1.1）
+## `agent` 能力（v1.2）
 
 跑外部代理的插件提供它（`provides = ["agent"]`），界面插件用它。类型在 `crates/finyard-plugin/src/agent.rs`。
-v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧能用，v1 的使用方不带新字段照旧能调。
+v1.1 / v1.2 只加可选字段和可选方法：v1 的提供方不认识新字段照旧能用，v1 的使用方不带新字段照旧能调。
 
 调用：
 
-| 方法 | `args` | `ok` | v1.1 加的（都可以不写） |
+| 方法 | `args` | `ok` | v1.1 / v1.2 加的（都可以不写） |
 |---|---|---|---|
 | `start` | `{"cwd":…,"text":…}` | `{"conv":…,"qid":…}` | `worktree`、`backend`、`idle_stop_secs`、`ephemeral`、`coord_env` |
 | `send` | `{"conv":…,"text":…}` | `{"queued":…,"qid":…}` | `coord_env` |
@@ -645,7 +645,11 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 | `rename` | `{"conv":…,"title":…}` | `{}` | |
 | `history` | `{"conv":…,"before":…,"max":…}` | 一页条目 | |
 | `list` | `{"before":…,"max":…}` | `{"list":[摘要…],"rev":…,"more":…}` | |
-| `set_policy`（新） | `{"conv":…,"idle_stop_secs":…,"unload_secs":…}` | `{"idle_stop_secs":…,"unload_secs":…}` | |
+| `set_policy`（v1.1） | `{"conv":…,"idle_stop_secs":…,"unload_secs":…}` | `{"idle_stop_secs":…,"unload_secs":…}` | |
+| `catalog`（v1.2） | `{}` | `{"default_backend":…,"path_ready":…,"registry_cached_at":…,"max_backends":32,"active_count":…,"items":[…]}` | 纯只读，绝不联网、不拉进程 |
+| `refresh_catalog`（v1.2） | `{"fetch_registry":false}` | `{"fetched_registry":…,"fetch_error":…,"catalog":{…}}` | 后台单飞重扫登录 `PATH`，按需刷新注册表并热重载 |
+| `install_backend`（v1.2） | `{"id":…,"allow_unverified":false}` | `{"id":…,"bin_path":…,"catalog":{…}}` | 后台经 SHA-256 校验安装官方注册表程序包并热重载 |
+| `configure_backend`（v1.2） | `{"op":"set_default"\|"set_enabled"\|"upsert_custom"\|"remove_custom",…}` | `{"op":…,"default_backend":…,"catalog":{…}}` | 校验后原子写盘 `agents.json` 并热重载，旧会话不中断 |
 
 订阅：`sessions`（事件 `info`、`summaries`）、`conv`（事件 `items`、`delta`），`args` 里的 `since` 是上次看到的修订号。
 
@@ -654,7 +658,7 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 | 字段 | 值 | 不写 |
 |---|---|---|
 | `worktree` | `host.worktree` 给的 `wt_id`。目录还是看 `cwd` | 不绑工作区 |
-| `backend` | 起哪个外部代理，取自 `info` 的 `backends`，例如 `"agy"`、`"freehand"` 或注册表里的代理 ID | 提供方的默认 |
+| `backend` | 起哪个外部代理，取自 `info` 的 `backends`，例如 `"pi-acp"`、`"freehand"` 或注册表/自定义代理 ID | 仅读取用户显式保存的 `default_backend`；未设置时返回 `no_default_backend`，绝不隐式拿列表首项或 `freehand` 顶替 |
 | `idle_stop_secs` | 这个会话空闲多久停进程，1 到 86400 | 提供方的默认，900（15 分钟） |
 | `ephemeral` | `true`：一次性交办，这一轮交回就停进程 | `false` |
 | `coord_env` | `{"token":…,"endpoint":…}`，协调通道 | 不挂协调工具 |
@@ -668,7 +672,8 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 | 字段 | 值 |
 |---|---|
 | `provider` | 提供方是哪一类，例如 `"acp"` |
-| `backends` | 能起的外部代理，例如 `["agy","freehand"]` |
+| `backends` | 能起的外部代理，例如 `["pi-acp","freehand"]`（内置兜底 `freehand` 永远在末尾） |
+| `default_backend` | 用户显式设置的默认代理名（v1.2 可选字段）；未设置时省略或为 `null` |
 | `capabilities` | `{"resume":…,"set_model":…,"budget_usd":…,"choices":…,"mcp_inject":…,"idle_stop_cfg":…}`，都是布尔值，没写的算假 |
 
 `info` 里没有 `capabilities` 的是 v1 提供方：按前四项真、后两项假算。界面照它把不支持的按钮变灰或藏起来。

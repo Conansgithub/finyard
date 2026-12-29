@@ -4,6 +4,6 @@ version = "0.1.0"
 protocol = 1
 provides = ["agent"]
 uses = ["host.coord", "host.worktree", "host.procs"]
-description = "在 finyard 里用内置 agy、freehand 及经 ACP 接入的其他外部编程代理。闲着的代理到点自动停，说话就唤醒。"
+description = "经 ACP 三源平等接入外部编程代理（本机 PATH 探测、官方 ACP 注册表、agents.json），内置 freehand 作为末尾可选兜底。闲着的代理到点自动停，说话就唤醒。"
 [process]
 exec = "bin/finyard-acp"

@@ -1,19 +1,23 @@
-# 接更多代理：`agents.json` 和官方 ACP 注册表
+# 接更多代理：三源平等接入、`agents.json` 与官方 ACP 注册表
 
-`finyard.acp` 内置 `agy`、`freehand` 两种代理（见 [README](README.md)）。包括 Claude Code（`claude-acp`）、Codex（`codex-acp`）、Pi、OpenCode 在内的其他 ACP 代理均不再随包内置，不用改代码，统一走两条路按需启用：
+`finyard.acp` 采用**零一等公民**架构：不在代码里把任何外部 CLI 写死为默认特权项；内置纯 Rust `freehand` 仅作为目录末尾的普通可选兜底（`builtin_fallback`），绝不抢占默认位（见 [README](README.md)）。
 
-- 在 `agents.json` 里写一条，指到本机的程序；
-- 用[官方 ACP 注册表](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json)里的（46 个以上），在 `agents.json` 里点名。
+所有外部 ACP 代理统一经三个平等来源接入：
 
-没有 `agents.json`、也没有注册表缓存时，和以前一模一样，也不联网。代码在 `crates/finyard-acp/src/registry.rs`。
+1. **本机登录 shell `PATH` 自动探测**：启动与刷新时扫描登录 `PATH`，命中即平等列出，不设任何隐式默认；
+2. **官方 ACP 注册表**（`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`）：按需刷新 24 小时缓存并经 SHA-256 校验安装到数据目录；
+3. **本地 `agents.json`**：声明自定义代理、覆盖参数与启停状态，并持久化用户显式设置的 `default_backend`。
+
+没有 `agents.json`、也没有注册表缓存时默认绝不联网。代码在 `crates/finyard-acp/src/{backend,registry,engine}.rs`。
 
 ## `agents.json`
 
-放在插件的数据目录里（默认是 `~/Library/Application Support/finyard/data/finyard.acp/agents.json`），环境变量 `FINYARD_ACP_AGENTS_FILE` 可以指到别处。插件起来时读一次，改完要重启插件。
+放在插件的数据目录里（默认是 `~/Library/Application Support/finyard/data/finyard.acp/agents.json`），环境变量 `FINYARD_ACP_AGENTS_FILE` 可以指到别处。除手工编辑外，也可直接调用 `agent` 能力的 4 个 v1.2 管理方法（`catalog` / `refresh_catalog` / `install_backend` / `configure_backend`）原子写盘并即时热重载，无需重启插件，运行中的会话不受中断。
 
 ```json
 {
-  "registry": { "refresh": true },
+  "default_backend": "pi-acp",
+  "registry": { "refresh": false },
   "agents": [
     { "id": "my-agent", "name": "我的代理", "command": "~/bin/my-agent", "args": ["acp"], "env": { "MY_API_KEY": "…" } },
     { "id": "codex-acp" },
@@ -24,7 +28,9 @@
 }
 ```
 
-`agents` 里一条管一个代理。`id` 是新的就是加一个，和内置的、注册表里的一样就是改它，没写的照原来的：
+顶层可选字段 `default_backend` 持久化用户显式选定的默认代理名（兼容旧版无此字段的 `agents.json`）；省略或为 `null` 时表示未设置默认代理，调用 `start` 且未传 `backend` 会返回 `no_default_backend`。
+
+`agents` 里一条管一个代理。`id` 是新的就是加一个，和已探测项、注册表项或兜底项 `freehand` 一样就是改它，没写的照原来的：
 
 | 字段 | 作用 |
 |---|---|
@@ -44,14 +50,21 @@
 - 密钥写在 `env` 里，不要写在 `args` 里：每次启动会把参数记进插件日志，环境变量的值不记。
 - 注册表里有和内置的同名的，用内置的。要换成别的程序，在这里给它写 `command`。
 - `freehand` 在插件里跑，没有命令行：`args`、`extra_args` 对它没用，`env` 只给它跑的命令用，API Key 写在它自己的 `api_keys.json` 里。写了 `command` 就换成那个程序，和别的代理一样照 ACP 起。
-- `agy`（以及 `agents.json` / 注册表启用的其他代理）仍认 `FINYARD_ACP_<名字>_BIN` / `FINYARD_ACP_<名字>_ARGS` 这几个环境变量（例如 `FINYARD_ACP_AGY_BIN`），它们比 `agents.json` 优先。停用了的不受它们影响。
-- 一条写得不对，那个代理照样列着，起的时候说明错在哪，不会悄悄换成原来的起法。整个文件读不懂时只剩内置的（写在 `agents.json` 里的停用也不算数），原因在插件日志里。
+- 任意外部代理均认 `FINYARD_ACP_<名字>_BIN` / `FINYARD_ACP_<名字>_ARGS` 这几个环境变量（`<名字>` 为大写且 `-` 转 `_`，例如 `FINYARD_ACP_PI_ACP_BIN`），它们比 `agents.json` 优先。停用了的不受它们影响。
+- 一条写得不对，那个代理照样列着，起的时候说明错在哪，不会悄悄换成原来的起法。整个文件读不懂时只剩内置兜底（写在 `agents.json` 里的停用也不算数），原因在插件日志里。
 
 ## 列出哪些
 
-先是内置的，再是 `agents.json` 里的，最后是注册表里装好的，一共最多 32 个（核心的 `watch` 只收这么多）。装不下的写进日志，点名就能排到前面。
+按「`agents.json` 显式声明 → 已安装与本机 `PATH` 探测到的外部代理（按名称字典序平等排列）→（若开启 `registry.all`）其余注册表项 → 末尾内置兜底 `freehand`」合并，一共最多 32 个（匹配核心 `host.coord/watch` 上限）。装不下的写进日志，点名就能排到前面。
 
-注册表里的默认不全列，因为列出来就等于准许用：别的代理也能把事交给它，而经 `npx`、`uvx` 起就是从网上现下现跑。
+注册表里的未安装 `npx`/`uvx` 项默认不全列，因为列出来就等于准许跨代理 `assign` 调用，而经 `npx`、`uvx` 起就是从网上现下现跑。
+
+## 运行期热重载管理方法（`agent` v1.2）
+
+- `catalog`：纯只读，绝不联网、绝不拉起外部进程；返回 `default_backend`、`path_ready`、`registry_cached_at`、`max_backends`、`active_count` 与完整 `items` 目录；
+- `refresh_catalog`：接收 `{"fetch_registry": bool}`（默认 `false`），后台单飞重扫登录 `PATH`，按需刷新官方注册表缓存，完成后热重载后端表、广播最新 `info` 并重新同步 `host.coord/watch`；
+- `install_backend`：接收 `{"id": "...", "allow_unverified": bool}`（默认 `false`），后台调用 `install_binary()` 经 SHA-256 校验安装官方注册表程序包并即时热重载；
+- `configure_backend`：支持 `op` 为 `set_default` / `set_enabled` / `upsert_custom` / `remove_custom`，校验后原子写回 `agents.json` 并热重载，停用或删除当前默认代理时自动清空 `default_backend`；运行中的旧会话不受中断。
 
 ## 注册表里的怎么起
 
@@ -69,7 +82,7 @@
 
 ## 装程序包
 
-`registry::install_binary` 是给代码调的，只在明确要装时用，现在还没有界面和命令行入口。手工装：照对话里给的地址下载，核对 `sha256`，解开到它说的文件夹。
+通过 `agent` 能力的 `install_backend` 方法（底层调用 `registry::install_binary`）在用户明确触发时安装，不会静默自动下载。
 
 它做的事：只从 `https://` 下载，核对 `sha256`（注册表没给的不装，除非调用方明确允许），在临时文件夹里解开、查完再整个改名过去。认 `.tar.gz`、`.tar.bz2`、`.zip` 和没打包的程序。
 包里有绝对路径、`..`、符号链接、硬链接、设备文件的整个不装。哪一步不成都不留下东西，原来装好的不动。

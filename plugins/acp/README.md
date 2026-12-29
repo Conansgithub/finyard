@@ -1,24 +1,23 @@
 # 外部代理插件（`finyard.acp`）
 
 一个插件接多种外部编程代理。代理经 ACP（Agent Client Protocol，标准输入输出上一行一条 JSON-RPC）对接，会话、排队、权限卡片、空闲回收都由插件统一管。
-插件没有界面，提供 [`agent` 能力 v1.1](../../docs/protocol.md)，代码在 `crates/finyard-acp`。
+插件没有界面，提供 [`agent` 能力 v1.2](../../docs/protocol.md)，代码在 `crates/finyard-acp`。
 
-## 支持的代理
+## 零一等公民与三源平等接入
 
-内置后端仅保留以下两项：
+`finyard.acp` 不在代码里把任何外部 CLI 写死为内置特权默认项。所有外部编程代理统一通过以下三个平等来源接入（总量受 `MAX_BACKENDS = 32` 守卫，匹配 `host.coord/watch` 上限）：
 
-| `backend` | 怎么起 | 要先装什么 |
-|---|---|---|
-| `agy`（默认） | `agy acp` | `agy`，并在终端里登录过 |
-| `freehand` | 不起进程，就在本插件里跑 | 什么都不用装。要有 ChatGPT 订阅、API Key 或者本机的模型，见[下面](#内置的-freehand) |
+1. **本机登录 shell `PATH` 自动探测**：启动与刷新时扫描登录 shell 的 `PATH`，对照已缓存官方注册表的可执行名与离线常见 ACP CLI 探测表（覆盖 `agy`、`claude-acp`、`codex-acp`、`gemini-cli`、`goose`、`opencode`、`pi-acp` 等），自动过滤 `node`/`python` 等解释器黑名单，按名称字典序平等列出；
+2. **官方 ACP 注册表**：支持按需刷新 24 小时缓存（`registry-cache.json`）与 SHA-256 校验安全安装（`install_backend`）；默认不静默联网，未安装且未点名的 `npx`/`uvx` 项不自动暴露给跨代理 `assign`；
+3. **本地 `agents.json`**：支持新增/修改/停用任意自定义 ACP 代理，并持久化用户显式选定的 `default_backend`。
 
-包括 Claude Code（`claude-acp`）、Codex（`codex-acp`）、Pi、OpenCode 在内的其他 ACP 代理均不再作为独立插件或内置后端随包分发；不用改代码，统一写进 `agents.json`，或者从官方 ACP 注册表里点名启用，见 [REGISTRY.md](REGISTRY.md)。
+内置纯 Rust 智能体 `freehand` 完整保留，作为列表末尾的普通可选兜底（`source = "builtin_fallback"`），**绝不自动占默认位**；未显式设置默认代理时，`start` 若未传入 `backend` 会返回 `no_default_backend` 明确错误与引导文案，绝不静默拿列表首项顶替。完整配置与管理方法见 [REGISTRY.md](REGISTRY.md)。
 
 - 可执行文件在登录 shell 的 `PATH` 里找。找不到、没登录时会话的 `state` 是 `broken`，原因和办法写在对话里。
 - 登录、模型、权限规则、代理自己挂的 MCP 服务都和终端里一样。插件不写 `~/.claude`、`~/.gemini` 等外部代理原生配置目录。
 - 作为通用宿主隔离护栏，从宿主继承来的 `FINYARD_*`、`ORCA_*`、`CLAUDECODE`、`CLAUDE_CODE_*` 环境变量不传给代理。
 
-环境变量可以改起法（`<名字>` 为大写的后端 ID，例如 `AGY`；`freehand` 没有可执行文件，前两个对它没用）：
+环境变量可以改起法（`<名字>` 为大写的后端 ID，连字符转下划线，例如 `PI_ACP`；`freehand` 没有可执行文件，前两个对它没用）：
 
 | 变量 | 作用 |
 |---|---|
@@ -92,7 +91,7 @@
 
 ## 再接一种
 
-- 会讲 ACP 的：不用改代码，见 [REGISTRY.md](REGISTRY.md)；要做成内置的，在 `src/backend.rs` 的 `builtin()` 里加一份模板。
+- 会讲 ACP 的：不用改代码，通过本机 `PATH` 自动探测、官方注册表或 `agents.json` / `configure_backend` 即可即时热重载接入，见 [REGISTRY.md](REGISTRY.md)。
 - 不讲 ACP 的（直连 API 之类）：实现 `src/driver.rs` 的 `Driver`，把模板的 `open` 指过去。引擎不用改，`src/freehand.rs` 就是这样接的。没有可执行文件的把 `inside` 写成 `true`。
 
 ## 测试
@@ -104,6 +103,6 @@ cargo test --release -p finyard-acp --test plugin -- --nocapture memory_budget  
 cargo test -p finyard-acp --test real -- --ignored --nocapture --test-threads 1  # 真代理，要联网、用本机的登录和额度
 ```
 
-插件自己的常驻内存（发行版，Apple 芯片）：空载约 2 MB；10 个空闲会话，代理都开着时约 5 MB，全回收后约 4 MB。代理进程的内存不算在里面：外部 ACP 代理（例如 `agy` 或经注册表接入的其他代理）连同子进程常达 200 MB 以上，所以闲着的要停。
+插件自己的常驻内存（发行版，Apple 芯片）：空载约 2 MB；10 个空闲会话，代理都开着时约 5 MB，全回收后约 4 MB。代理进程的内存不算在里面：外部 ACP 代理连同子进程常达 200 MB 以上，所以闲着的要停。
 
 `freehand` 没有代理进程，下面就是全部（同样是发行版）：10 个会话都开着约 4.5 MB；第一次走 https 要装上系统的根证书，之后约 8.4 MB，会话全停了约 8 MB。正在跑的命令另算。

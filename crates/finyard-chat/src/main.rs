@@ -895,8 +895,13 @@ impl Chat {
         match &v.mode {
             Mode::Conv(None) => {
                 let agent = self.agent_of(v);
-                if let Some(a) = agent.as_ref().filter(|_| self.fleet.agents().len() > 1) {
-                    add(CARD_AGENT, self.fleet.label(&a.prov, a.backend.as_deref()));
+                let available = self.fleet.agents();
+                if let Some(a) = agent.as_ref() {
+                    if available.len() > 1 {
+                        add(CARD_AGENT, self.fleet.label(&a.prov, a.backend.as_deref()));
+                    }
+                } else if !available.is_empty() {
+                    add(CARD_AGENT, "未设置默认代理 · 点此选择".into());
                 }
                 if let Some(w) = v.place.as_ref().and_then(Place::current) {
                     add(CARD_PLACE, format!("工作区 {}", wt_name(w)));
@@ -957,7 +962,10 @@ impl Chat {
             Mode::Conv(None) => self.agent_of(v).map(|a| a.prov),
             _ => None,
         };
-        let banner = self.fleet.banner(prov.as_deref());
+        let mut banner = self.fleet.banner(prov.as_deref());
+        if v.mode == Mode::Conv(None) && prov.is_none() && !self.fleet.agents().is_empty() {
+            banner = "尚未设置默认代理：请在上方点选已探测的 ACP 代理或内置 freehand，或前往「代理管理」设置默认代理".into();
+        }
         let can = prov.as_deref().is_some_and(|p| self.fleet.up(p));
         let caps = prov.as_deref().map(|p| self.fleet.caps(p)).unwrap_or_default();
         let (chips, picks) = (self.bar(v), self.picks(v));
@@ -992,7 +1000,9 @@ impl Chat {
                 Self::put_page(cx, v, view, page)
             }
             Mode::Conv(None) => {
-                let label = self.agent_of(v).map_or_else(String::new, |a| self.fleet.label(&a.prov, a.backend.as_deref()));
+                let label = self
+                    .agent_of(v)
+                    .map_or_else(|| "未设置默认代理".into(), |a| self.fleet.label(&a.prov, a.backend.as_deref()));
                 let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
                 p.title = "新对话".into();
                 p.meta = format!("{label} · {}", v.cwd);
