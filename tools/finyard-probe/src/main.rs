@@ -1,10 +1,11 @@
-//! finyard GPUI 虚拟屏端到端探针（不随主程序发行）。
+//! finyard GPUI 固定桌面工作台虚拟屏端到端探针（不随主程序发行）。
 //!
 //! 用法：
 //!   finyard-probe screen
 //!   finyard-probe accept <dist 目录> <临时目录> [all|plugins|layout|theme|decl|canvas|memory]
 //!   finyard-probe chat-latency <dist 目录> <临时目录>
 //!   finyard-probe preview-check <finyard 可执行文件> <临时目录>
+//!   finyard-probe capture <dist 目录> <临时目录> <截图输出目录>
 
 mod cg;
 mod session;
@@ -30,7 +31,7 @@ const BUILTIN_PROCS: &[&str] = &[
 
 const BUILTIN_THEMES: &[&str] = &["finyard.light", "finyard.dark"];
 
-const DECL_PLUGINS: &[&str] = &["finyard.manager", "finyard.workspaces", "finyard.needs", "finyard.chat", "finyard.example"];
+const DEFAULT_WINSIZE: &str = "1440x810";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,6 +44,13 @@ fn main() {
     if args.len() == 3 && args[0] == "preview-check" {
         run_and_exit(preview_check(&PathBuf::from(&args[1]), &PathBuf::from(&args[2])));
     }
+    if args.len() == 4 && args[0] == "capture" {
+        run_and_exit(capture_screenshots(
+            &PathBuf::from(&args[1]),
+            &PathBuf::from(&args[2]),
+            &PathBuf::from(&args[3]),
+        ));
+    }
     if (args.len() == 3 || args.len() == 4) && args[0] == "accept" {
         let dist = PathBuf::from(&args[1]);
         let tmp = PathBuf::from(&args[2]);
@@ -50,7 +58,7 @@ fn main() {
         run_and_exit(accept(&dist, &tmp, scope));
     }
     eprintln!(
-        "用法：\n  finyard-probe screen\n  finyard-probe accept <dist> <tmp> [all|plugins|layout|theme|decl|canvas|memory]\n  finyard-probe chat-latency <dist> <tmp>\n  finyard-probe preview-check <finyard_exe> <tmp>"
+        "用法：\n  finyard-probe screen\n  finyard-probe accept <dist> <tmp> [all|plugins|layout|theme|decl|canvas|memory]\n  finyard-probe chat-latency <dist> <tmp>\n  finyard-probe preview-check <finyard_exe> <tmp>\n  finyard-probe capture <dist> <tmp> <out_dir>"
     );
     std::process::exit(64);
 }
@@ -149,7 +157,7 @@ fn wait_builtin_plugins(s: &mut Session, timeout: Duration) -> Result<BTreeMap<S
 }
 
 #[derive(Clone, Debug)]
-struct PaneRect {
+struct SlotRect {
     w: f64,
 }
 
@@ -162,7 +170,7 @@ struct DividerInfo {
     lr: bool,
 }
 
-fn query_panes(s: &mut Session) -> Result<(Vec<PaneRect>, Vec<DividerInfo>), String> {
+fn query_panes(s: &mut Session) -> Result<(Vec<SlotRect>, Vec<DividerInfo>), String> {
     let lines = s.cmd("panes")?;
     let mut panes = Vec::new();
     let mut divs = Vec::new();
@@ -175,7 +183,7 @@ fn query_panes(s: &mut Session) -> Result<(Vec<PaneRect>, Vec<DividerInfo>), Str
                 if let Some((_, coords)) = tok.split_once(':') {
                     let nums: Vec<f64> = coords.split(',').filter_map(|v| v.parse().ok()).collect();
                     if nums.len() == 4 {
-                        panes.push(PaneRect { w: nums[2] });
+                        panes.push(SlotRect { w: nums[2] });
                     }
                 }
             }
@@ -200,12 +208,27 @@ fn query_panes(s: &mut Session) -> Result<(Vec<PaneRect>, Vec<DividerInfo>), Str
     Ok((panes, divs))
 }
 
-fn query_content(s: &mut Session, pane: u64) -> Result<(u32, u32), String> {
-    let lines = s.cmd(&format!("content {pane}"))?;
+fn query_wb_state(s: &mut Session) -> Result<String, String> {
+    let lines = s.cmd("wb_state")?;
+    lines
+        .into_iter()
+        .find_map(|l| l.strip_prefix("WB_STATE ").map(str::to_string))
+        .ok_or_else(|| "wb_state 未返回 WB_STATE 行".into())
+}
+
+fn assert_wb_contains(state_json: &str, needle: &str, label: &str) -> R {
+    if !state_json.contains(needle) {
+        return Err(format!("[{label}] wb_state 缺少期望片段 {needle:?}，实际：{state_json}"));
+    }
+    Ok(())
+}
+
+fn query_content(s: &mut Session, slot: u64) -> Result<(u32, u32), String> {
+    let lines = s.cmd(&format!("content {slot}"))?;
     let line = lines
         .iter()
         .find(|l| l.starts_with("CONTENT "))
-        .ok_or_else(|| format!("content {pane} 未返回 CONTENT 行：{lines:?}"))?;
+        .ok_or_else(|| format!("content {slot} 未返回 CONTENT 行：{lines:?}"))?;
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 4 {
         return Err(format!("CONTENT 格式异常：{line}"));
@@ -245,6 +268,42 @@ fn percentile_ms(samples_us: &mut [u64], pct: f64) -> f64 {
     samples_us[idx.min(samples_us.len() - 1)] as f64 / 1000.0
 }
 
+fn wait_window_id(pid: i32, timeout: Duration) -> Result<i64, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(id) = cg::window_id(pid)? {
+            return Ok(id);
+        }
+        if Instant::now() >= deadline {
+            return Err("窗口服务器中未检测到 finyard 真实窗口".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 独立验证旧版 v1 `layout.json` 平滑迁移：零配置损坏提示、零崩溃、直接进入固定工作台。
+fn verify_v1_migration(exe: &Path, tmp: &Path) -> R {
+    let home = tmp.join("home-v1-mig");
+    std::fs::create_dir_all(&home).map_err(|e| format!("创建 v1 迁移临时目录失败：{e}"))?;
+    let v1 = r#"{"version":1,"id":"old01234","next_pane":2,"window":{"w":1360.0,"h":768.0},"tree":{"pane":0},"panes":{"0":{"plugin":"finyard.manager"}},"focused":0}"#;
+    std::fs::write(home.join("layout.json"), v1).map_err(|e| format!("写入 v1 layout.json 失败：{e}"))?;
+
+    let mut s = Session::start(exe, &home, DEFAULT_WINSIZE, Duration::from_secs(60))?;
+    s.quiet(true);
+    let _ = s.wait_ready()?;
+    let st = query_wb_state(&mut s)?;
+    assert_wb_contains(&st, "\"main_view\":\"workspace_chat\"", "v1-migration")?;
+    assert_wb_contains(&st, "\"legacy_pane_chrome\":false", "v1-migration")?;
+    let notices = s.cmd("notices")?;
+    if !notices.is_empty() {
+        return Err(format!("旧版 v1 layout.json 迁移出现意外通知：{notices:?}"));
+    }
+    let front = s.assert_no_focus_theft("v1-migration")?;
+    s.quit()?;
+    println!("[layout:v1-mig] 旧版 v1 layout.json 平滑迁入固定工作台（0 损坏提示），前台={front}");
+    Ok(())
+}
+
 fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     let exe = dist.join("finyard");
     if !exe.is_file() {
@@ -256,19 +315,12 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     let (front0_pid, front0_name) = cg::frontmost_app()?;
     println!("启动前前台应用：{front0_name}(pid={front0_pid})");
 
-    let mut s = Session::start(&exe, &home, "1280x820", Duration::from_secs(120))?;
+    let mut s = Session::start(&exe, &home, DEFAULT_WINSIZE, Duration::from_secs(120))?;
     s.quiet(true);
     let (w0, h0) = s.wait_ready()?;
     println!("窗口就绪：{w0:.0}×{h0:.0}，前台={}", s.assert_no_focus_theft("ready")?);
 
-    // 校验真实系统窗口存在
-    let win_deadline = Instant::now() + Duration::from_secs(5);
-    while !cg::has_window(s.pid())? {
-        if Instant::now() >= win_deadline {
-            return Err("窗口服务器中未检测到 finyard 真实窗口".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let _win_id = wait_window_id(s.pid(), Duration::from_secs(5))?;
 
     let run_all = scope == "all";
     let want = |name: &str| run_all || scope == name;
@@ -281,46 +333,57 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         s.assert_no_focus_theft("plugins")?
     );
 
-    // 2. 二元切分、分隔线拖动、窗口缩放与关闭还原
+    // 2. 固定工作台外壳骨架校验、侧边栏调宽/折叠、窗口缩放与旧自由分屏拒绝
     if want("layout") {
-        s.cmd("split 0 lr")?;
-        let (panes2, divs1) = query_panes(&mut s)?;
-        if panes2.len() != 2 || divs1.len() != 1 || !divs1[0].lr {
-            return Err(format!("split 0 lr 结果异常：panes={panes2:?} divs={divs1:?}"));
+        let st0 = query_wb_state(&mut s)?;
+        assert_wb_contains(&st0, "\"main_view\":\"workspace_chat\"", "initial")?;
+        assert_wb_contains(&st0, "\"terminal_dock\":\"collapsed\"", "initial")?;
+        assert_wb_contains(&st0, "\"legacy_pane_chrome\":false", "initial")?;
+        assert_wb_contains(&st0, "\"default_backend\":null", "initial")?;
+        assert_wb_contains(&st0, "\"visible_slots\":[1,2]", "initial")?;
+        if st0.contains("\"open_slots\":[1,2,3,6") || st0.contains(",6") || st0.contains(",7") {
+            return Err(format!("首屏不应默认打开插件管理(6)或示例(7)：{st0}"));
         }
-        let w_before = panes2[0].w;
-        let d = &divs1[0];
+
+        // 旧式自由分屏命令必须被固定工作台拒绝
+        if s.cmd("split 0 lr").is_ok() {
+            return Err("固定工作台模式未拒绝旧式 split 命令".into());
+        }
+
+        // 拖动侧边栏分隔线与折叠/展开侧边栏
+        let (panes0, divs0) = query_panes(&mut s)?;
+        if panes0.len() != 2 || divs0.len() != 1 || !divs0[0].lr {
+            return Err(format!("首屏槽位/分隔线异常：panes={panes0:?} divs={divs0:?}"));
+        }
+        let sb_before = panes0[0].w;
+        let d = &divs0[0];
         let x1 = d.x + d.w / 2.0;
         let y1 = d.y + d.h / 2.0;
-        s.cmd(&format!("drag {:.1} {:.1} {:.1} {:.1}", x1, y1, x1 + 80.0, y1))?;
-        let (panes_after_drag, _) = query_panes(&mut s)?;
-        if panes_after_drag[0].w <= w_before + 20.0 {
-            return Err(format!("分隔线拖动未生效：before={w_before:.1}, after={:.1}", panes_after_drag[0].w));
+        s.cmd(&format!("drag {:.1} {:.1} {:.1} {:.1}", x1, y1, x1 + 60.0, y1))?;
+        let (panes_drag, _) = query_panes(&mut s)?;
+        if panes_drag[0].w <= sb_before + 20.0 {
+            return Err(format!("侧边栏拖动未生效：before={sb_before:.1}, after={:.1}", panes_drag[0].w));
         }
-        s.cmd("split 1 tb")?;
-        let (panes3, divs2) = query_panes(&mut s)?;
-        if panes3.len() != 3 || divs2.len() != 2 {
-            return Err(format!("split 1 tb 结果异常：panes={panes3:?} divs={divs2:?}"));
-        }
-        s.cmd("resize 1120 740")?;
+
+        s.cmd("wb_sidebar toggle")?;
+        let st_collapsed = query_wb_state(&mut s)?;
+        assert_wb_contains(&st_collapsed, "\"sidebar_collapsed\":true", "sidebar-collapse")?;
+        s.cmd("wb_sidebar show")?;
+        s.cmd("wb_sidebar 264")?;
+
+        s.cmd("resize 1280 740")?;
         let wins = s.cmd("winsize")?;
-        if !wins.iter().any(|l| l == "WINSIZE 1120 740") {
+        if !wins.iter().any(|l| l == "WINSIZE 1280 740") {
             return Err(format!("resize 未同步生效：{wins:?}"));
         }
-        let (cw, ch) = query_content(&mut s, 0)?;
+        let (cw, ch) = query_content(&mut s, 2)?;
         if cw == 0 || ch == 0 {
-            return Err(format!("缩放后分区内容尺寸无效：{cw}×{ch}"));
+            return Err(format!("缩放后主舞台内容尺寸无效：{cw}×{ch}"));
         }
-        s.cmd("resize 1280 820")?;
-        s.cmd("close 2")?;
-        s.cmd("close 1")?;
-        let (panes1, divs0) = query_panes(&mut s)?;
-        if panes1.len() != 1 || !divs0.is_empty() {
-            return Err(format!("关闭分区后未还原单分区：panes={panes1:?} divs={divs0:?}"));
-        }
+        s.cmd("resize 1440 810")?;
         println!(
-            "[layout] 分屏(1→2→3) + 拖动({w_before:.0}→{:.0}) + 缩放(1120×740) + 还原(1) 全通，前台={}",
-            panes_after_drag[0].w,
+            "[layout] 首屏即 WorkspaceChat（零旧调试栏）+ 侧栏拖动({sb_before:.0}→{:.0}) + 折叠/展开 + 缩放(1280×740→1440×810) 全通，前台={}",
+            panes_drag[0].w,
             s.assert_no_focus_theft("layout")?
         );
     }
@@ -338,31 +401,42 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         println!("[theme] 浅色 ↔ 深色实时切换全通，前台={}", s.assert_no_focus_theft("theme")?);
     }
 
-    // 4. 5 个声明式界面插件切换与零错误渲染
+    // 4. 全部 4 个主视图与 3 个设置子页切换 + 声明式插件零错误渲染
     if want("decl") {
-        for plugin in DECL_PLUGINS {
-            s.cmd(&format!("pick 0 {plugin}"))?;
-            std::thread::sleep(Duration::from_millis(220));
-            let (cw, ch) = query_content(&mut s, 0)?;
-            if cw < 200 || ch < 200 {
-                return Err(format!("声明式插件 {plugin} 渲染区域异常：{cw}×{ch}"));
+        for (view_arg, expected_key, check_slot) in [
+            ("needs", "needs_queue", Some(3u64)),
+            ("agents", "agent_manager", None),
+            ("settings:general", "settings:general", None),
+            ("settings:plugins", "settings:plugins", Some(6u64)),
+            ("settings:example", "settings:example", Some(7u64)),
+            ("chat", "workspace_chat", Some(2u64)),
+        ] {
+            s.cmd(&format!("wb_view {view_arg}"))?;
+            std::thread::sleep(Duration::from_millis(240));
+            let st = query_wb_state(&mut s)?;
+            assert_wb_contains(&st, &format!("\"main_view\":\"{expected_key}\""), view_arg)?;
+            if let Some(slot) = check_slot {
+                let (cw, ch) = query_content(&mut s, slot)?;
+                if cw < 200 || ch < 200 {
+                    return Err(format!("视图 {view_arg} 槽位 {slot} 渲染区域异常：{cw}×{ch}"));
+                }
             }
-            check_no_error_notices(&mut s, plugin)?;
+            check_no_error_notices(&mut s, view_arg)?;
+            if view_arg == "settings:example" {
+                s.cmd("invoke 7 greet [\"finyard\"]")?;
+                std::thread::sleep(Duration::from_millis(120));
+                check_no_error_notices(&mut s, "finyard.example:greet")?;
+            }
         }
-        // 在 example 插件执行一次真实声明式事件回调
-        s.cmd("invoke 0 greet [\"finyard\"]")?;
-        std::thread::sleep(Duration::from_millis(120));
-        check_no_error_notices(&mut s, "finyard.example:greet")?;
         println!(
-            "[decl] 5 个声明式插件（{}）切换与回调零报错，前台={}",
-            DECL_PLUGINS.join("/"),
+            "[decl] 4 主视图 + 3 设置子页（chat/needs/agents/general/plugins/example）切换与回调零报错，前台={}",
             s.assert_no_focus_theft("decl")?
         );
     }
 
-    // 5. finyard.term 真实命令执行 + 高频刷屏纹理零泄漏 + 延迟统计 + finyard.ssh 加载
+    // 5. 终端底抽屉展开 + 高频刷屏纹理零泄漏 + 切右分屏 + 收起不杀进程
     if want("canvas") {
-        s.cmd("pick 0 finyard.term")?;
+        s.cmd("wb_term bottom 0.36")?;
         let first_deadline = Instant::now() + Duration::from_secs(10);
         while s.canvas_samples().is_empty() {
             if Instant::now() >= first_deadline {
@@ -370,7 +444,6 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // 等 shell 提示符就绪后执行高频刷屏命令（彩色 + 中文输出）
         std::thread::sleep(Duration::from_millis(450));
         let before_count = s.canvas_samples().len();
         s.cmd("type for i in $(seq 1 160); do printf '\\033[32m#%03d\\033[0m GPUI终端画布验收\\n' \"$i\"; done; echo __FINYARD_ACCEPT_DONE__")?;
@@ -416,32 +489,37 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         let p95 = percentile_ms(&mut lat, 0.95);
         let max_ms = *lat.last().unwrap_or(&0) as f64 / 1000.0;
         println!(
-            "[canvas:term] 高频刷屏帧={new_frames}（累计 created={} dropped={} live={} reallocs={} size={}）延迟 p50={p50:.2}ms p95={p95:.2}ms max={max_ms:.2}ms",
+            "[canvas:term] 底抽屉高频刷屏帧={new_frames}（累计 created={} dropped={} live={} reallocs={} size={}）延迟 p50={p50:.2}ms p95={p95:.2}ms max={max_ms:.2}ms",
             last.created, last.dropped, last.live, last.reallocs, last.size
         );
 
-        // 加载 finyard.ssh 并验证正常渲染（若弹出首次 ~/.ssh/config 导入确认框则干净取消）
-        s.cmd("split 0 lr")?;
-        s.cmd("pick 1 finyard.ssh")?;
-        std::thread::sleep(Duration::from_millis(500));
-        let cf_lines = s.cmd("confirm 1")?;
-        if let Some(open_line) = cf_lines.iter().find(|l| l.starts_with("CONFIRM 1 open "))
-            && let Some(key_s) = open_line.split("key=").nth(1).and_then(|v| v.split_whitespace().next())
-            && let Ok(key) = key_s.parse::<i32>()
-        {
-            s.cmd(&format!("cfanswer {key} 1"))?;
-            std::thread::sleep(Duration::from_millis(150));
+        // 切到右侧分屏终端并校验几何变化、0 闪退
+        let (bw, bh) = query_content(&mut s, 4)?;
+        s.cmd("wb_term right 0.40")?;
+        std::thread::sleep(Duration::from_millis(250));
+        let (rw, rh) = query_content(&mut s, 4)?;
+        if rw >= bw || rh <= bh {
+            return Err(format!("终端底抽屉→右分屏尺寸未正确变化：bottom={bw}×{bh} right={rw}×{rh}"));
         }
-        let st_after_ssh = parse_status(&s.cmd("status")?);
-        if st_after_ssh.get("finyard.ssh").map(|(st, _)| st.as_str()) != Some("running") {
-            return Err(format!("finyard.ssh 未保持 running：{:?}", st_after_ssh.get("finyard.ssh")));
+
+        // 收起终端：隐藏但不杀死 SLOT_TERM 进程
+        s.cmd("wb_term collapsed")?;
+        std::thread::sleep(Duration::from_millis(180));
+        let st_term_off = query_wb_state(&mut s)?;
+        assert_wb_contains(&st_term_off, "\"terminal_dock\":\"collapsed\"", "term-collapse")?;
+        if !st_term_off.contains(",4") && !st_term_off.contains("[4") {
+            return Err(format!("收起终端后 SLOT_TERM(4) 应继续保活在 open_slots 中：{st_term_off}"));
         }
-        check_no_error_notices(&mut s, "finyard.ssh")?;
-        s.cmd("close 1")?;
-        // 切回 manager，避免关闭终端时触发进程守护弹窗阻塞退出测试
-        s.cmd("pick 0 finyard.manager")?;
-        std::thread::sleep(Duration::from_millis(150));
-        println!("[canvas:ssh] finyard.ssh 正常加载且 0 报错，前台={}", s.assert_no_focus_theft("canvas")?);
+
+        let st_after = parse_status(&s.cmd("status")?);
+        if st_after.get("finyard.ssh").map(|(st, _)| st.as_str()) != Some("running") {
+            return Err(format!("finyard.ssh 未保持 running：{:?}", st_after.get("finyard.ssh")));
+        }
+        check_no_error_notices(&mut s, "canvas")?;
+        println!(
+            "[canvas:dock] 终端底抽屉({bw}×{bh})→右分屏({rw}×{rh})→收起保活全通，前台={}",
+            s.assert_no_focus_theft("canvas")?
+        );
     }
 
     // 6. 稳态内存门禁与退出回收
@@ -467,8 +545,92 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         println!("提示：stderr 额外输出 {} 行（首行：{}）", stderr_extra.len(), stderr_extra[0]);
     }
     s.quit()?;
+
+    // 附加独立验证旧版 v1 layout.json 平滑迁移
+    if want("layout") {
+        verify_v1_migration(&exe, tmp)?;
+    }
+
     let (front1_pid, front1_name) = cg::frontmost_app()?;
     println!("退出后前台应用：{front1_name}(pid={front1_pid})，全程零抢焦点");
+    Ok(())
+}
+
+fn capture_window_png(win_id: i64, out_path: &Path) -> R {
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &win_id.to_string(), &out_path.to_string_lossy()])
+        .status()
+        .map_err(|e| format!("调用 screencapture 失败：{e}"))?;
+    if !status.success() {
+        return Err(format!("screencapture 退出码非 0：{status}"));
+    }
+    let meta = std::fs::metadata(out_path).map_err(|e| format!("截图文件不存在：{} ({e})", out_path.display()))?;
+    if meta.len() < 4096 {
+        return Err(format!("截图文件体积过小：{} bytes ({})", meta.len(), out_path.display()));
+    }
+    println!("[capture] 已保存 {}（{} bytes）", out_path.display(), meta.len());
+    Ok(())
+}
+
+fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
+    let exe = dist.join("finyard");
+    if !exe.is_file() {
+        return Err(format!("找不到主程序：{}", exe.display()));
+    }
+    let home = tmp.join("home-capture");
+    std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("创建截图输出目录失败：{e}"))?;
+
+    let mut s = Session::start(&exe, &home, DEFAULT_WINSIZE, Duration::from_secs(120))?;
+    s.quiet(true);
+    let (w, h) = s.wait_ready()?;
+    let win_id = wait_window_id(s.pid(), Duration::from_secs(5))?;
+    let _ = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
+    println!(
+        "[capture] 窗口就绪 {w:.0}×{h:.0}，win_id={win_id}，前台={}",
+        s.assert_no_focus_theft("cap-ready")?
+    );
+
+    // 1. 浅色默认工作台首屏
+    s.cmd("theme light")?;
+    s.cmd("wb_view chat")?;
+    s.cmd("wb_term collapsed")?;
+    std::thread::sleep(Duration::from_millis(600));
+    s.cmd("redraw")?;
+    std::thread::sleep(Duration::from_millis(250));
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-light.png"))?;
+    let _ = s.assert_no_focus_theft("cap-light")?;
+
+    // 2. 深色 + 底部终端展开
+    s.cmd("theme dark")?;
+    s.cmd("wb_term bottom 0.38")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while s.canvas_samples().is_empty() {
+        if Instant::now() >= deadline {
+            return Err("截图模式等待终端首帧超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    s.cmd("type echo 'finyard W2 固定工作台终端（仅服务人）' && uname -sm")?;
+    s.cmd("key enter")?;
+    std::thread::sleep(Duration::from_millis(650));
+    s.cmd("redraw")?;
+    std::thread::sleep(Duration::from_millis(250));
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-dark-term.png"))?;
+    let _ = s.assert_no_focus_theft("cap-dark-term")?;
+
+    // 3. 设置 → 插件管理页
+    s.cmd("theme light")?;
+    s.cmd("wb_term collapsed")?;
+    s.cmd("wb_view settings:plugins")?;
+    std::thread::sleep(Duration::from_millis(700));
+    s.cmd("redraw")?;
+    std::thread::sleep(Duration::from_millis(250));
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-settings-plugins.png"))?;
+    let _ = s.assert_no_focus_theft("cap-settings-plugins")?;
+
+    s.quit()?;
     Ok(())
 }
 
@@ -480,15 +642,14 @@ fn chat_latency(dist: &Path, tmp: &Path) -> R {
     let home = tmp.join("home-chat-latency");
     std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
 
-    let mut s = Session::start(&exe, &home, "1280x820", Duration::from_secs(90))?;
+    let mut s = Session::start(&exe, &home, DEFAULT_WINSIZE, Duration::from_secs(90))?;
     s.quiet(true);
     let _ = s.wait_ready()?;
     let _ = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
-    s.cmd("pick 0 finyard.chat")?;
+    s.cmd("wb_view chat")?;
     std::thread::sleep(Duration::from_millis(300));
     check_no_error_notices(&mut s, "finyard.chat")?;
 
-    // 在 finyard.chat 激活状态下测量 20 轮交互/重绘往返延迟
     let mut rtt_us = Vec::with_capacity(20);
     for i in 0..20 {
         let t0 = Instant::now();
@@ -520,17 +681,11 @@ fn preview_check(exe: &Path, tmp: &Path) -> R {
     std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
 
     let (front0_pid, front0_name) = cg::frontmost_app()?;
-    let mut s = Session::start(exe, &home, "1280x820", Duration::from_secs(60))?;
+    let mut s = Session::start(exe, &home, DEFAULT_WINSIZE, Duration::from_secs(60))?;
     s.quiet(true);
     let (w, h) = s.wait_ready()?;
 
-    let win_deadline = Instant::now() + Duration::from_secs(5);
-    while !cg::has_window(s.pid())? {
-        if Instant::now() >= win_deadline {
-            return Err("预览包启动后未在窗口服务器中检测到真窗口".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let _win_id = wait_window_id(s.pid(), Duration::from_secs(5))?;
 
     let status = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
     let mem_bytes = query_metric_u64(&mut s, "mem", "MEM ")?;

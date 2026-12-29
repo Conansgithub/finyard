@@ -7,7 +7,7 @@
 //! 4. `feed` 增量追加、`fold` 展开/收起、`reply` Markdown + `syntect` 高亮、解析缓存（零每帧重解析）与文本选区/跨段复制；
 //! 5. 500 条富文本消息虚拟化懒解析性能与深/浅 55 令牌主题实时联动。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,10 +20,10 @@ use finyard_app::{CanvasSummary, FinyardApp, ShellOptions};
 use finyard_core::host::{self, CanvasHook, Request};
 use finyard_core::plugins::{Action, Event};
 use finyard_core::proto::{HostMsg, ListOp, PluginMsg};
-use finyard_shell::layout::{Node, Saved};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
+use finyard_shell::workbench::{SLOT_CHAT, SLOT_SIDEBAR, WorkbenchSaved};
 use gpui_kit::base::Root;
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
@@ -132,14 +132,11 @@ impl CoreSession for MockSession {
     }
 }
 
-fn default_saved() -> Saved {
-    Saved {
+fn default_saved() -> WorkbenchSaved {
+    WorkbenchSaved {
         window: (1200.0, 820.0),
-        tree: Node::Leaf(0),
-        focused: 0,
-        panes: BTreeMap::new(),
-        id: "decl-test-layout".into(),
-        next_pane: 1,
+        sidebar_collapsed: true,
+        ..WorkbenchSaved::default()
     }
 }
 
@@ -201,7 +198,8 @@ fn mount_decl_page(
 ) {
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.panes.insert(0, plugin_id.into());
+            this.engine.panes.insert(SLOT_CHAT, plugin_id.into());
+            this.engine.focused = SLOT_CHAT;
             let mut decl = finyard_shell::decl_state::DeclViewState::new();
             let eff = decl.apply_tree(tree).expect("声明式树应合法");
             assert!(eff.problems.is_empty(), "声明式树不应有解析问题: {:?}", eff.problems);
@@ -209,7 +207,7 @@ fn mount_decl_page(
                 decl.apply_feed("lines", &ListOp::Reset { reset: rows }).expect("feed reset 应成功");
             }
             this.engine.open.insert(
-                0,
+                SLOT_CHAT,
                 DeclOpenView {
                     view,
                     id: plugin_id.into(),
@@ -398,32 +396,32 @@ fn all_23_declarative_primitives_and_canvas_placeholder_render_and_interact(cx: 
     // 断言全部关键原语节点与第 24 种 canvas 安全占位都渲染到了 GPUI 树中
     cx.update_window(window.into(), |_, window, _| {
         for id in [
-            decl_element_id(0, "page", "root"),
-            decl_element_id(0, "header", "hdr"),
-            decl_element_id(0, "toolbar", "tb"),
-            decl_element_id(0, "divider", "div1"),
-            decl_element_id(0, "banner", "bn"),
-            decl_element_id(0, "split", "sp-main"),
-            decl_element_id(0, "list", "nav"),
-            decl_element_id(0, "group", "g-run"),
-            decl_element_id(0, "row", "r-switch"),
-            decl_element_id(0, "row-switch", "r-switch"),
-            decl_element_id(0, "row-btn", "r-btn"),
-            decl_element_id(0, "choice", "ch-2"),
-            decl_element_id(0, "card", "card-1"),
-            decl_element_id(0, "kv", "kv-1"),
-            decl_element_id(0, "section", "sec-1"),
-            decl_element_id(0, "log", "log-1"),
-            decl_element_id(0, "bars", "load-bars"),
-            decl_element_id(0, "input", "q"),
-            decl_element_id(0, "button", "btn-primary"),
-            decl_element_id(0, "canvas", "term-screen"),
-            decl_element_id(0, "feed", "lines"),
-            decl_element_id(0, "user", "fu-1"),
-            decl_element_id(0, "reply", "fr-1"),
-            decl_element_id(0, "fold", "f-act"),
-            decl_element_id(0, "fold", "f-local"),
-            decl_element_id(0, "list-more", "nav"),
+            decl_element_id(SLOT_CHAT, "page", "root"),
+            decl_element_id(SLOT_CHAT, "header", "hdr"),
+            decl_element_id(SLOT_CHAT, "toolbar", "tb"),
+            decl_element_id(SLOT_CHAT, "divider", "div1"),
+            decl_element_id(SLOT_CHAT, "banner", "bn"),
+            decl_element_id(SLOT_CHAT, "split", "sp-main"),
+            decl_element_id(SLOT_CHAT, "list", "nav"),
+            decl_element_id(SLOT_CHAT, "group", "g-run"),
+            decl_element_id(SLOT_CHAT, "row", "r-switch"),
+            decl_element_id(SLOT_CHAT, "row-switch", "r-switch"),
+            decl_element_id(SLOT_CHAT, "row-btn", "r-btn"),
+            decl_element_id(SLOT_CHAT, "choice", "ch-2"),
+            decl_element_id(SLOT_CHAT, "card", "card-1"),
+            decl_element_id(SLOT_CHAT, "kv", "kv-1"),
+            decl_element_id(SLOT_CHAT, "section", "sec-1"),
+            decl_element_id(SLOT_CHAT, "log", "log-1"),
+            decl_element_id(SLOT_CHAT, "bars", "load-bars"),
+            decl_element_id(SLOT_CHAT, "input", "q"),
+            decl_element_id(SLOT_CHAT, "button", "btn-primary"),
+            decl_element_id(SLOT_CHAT, "canvas", "term-screen"),
+            decl_element_id(SLOT_CHAT, "feed", "lines"),
+            decl_element_id(SLOT_CHAT, "user", "fu-1"),
+            decl_element_id(SLOT_CHAT, "reply", "fr-1"),
+            decl_element_id(SLOT_CHAT, "fold", "f-act"),
+            decl_element_id(SLOT_CHAT, "fold", "f-local"),
+            decl_element_id(SLOT_CHAT, "list-more", "nav"),
         ] {
             assert!(window.try_find(id.clone()).is_some(), "应渲染声明式元素 {id}");
         }
@@ -434,14 +432,14 @@ fn all_23_declarative_primitives_and_canvas_placeholder_render_and_interact(cx: 
 
     // 逐一真实点击交互：主按钮、文本点击、行点击、开关切换、行按钮、选项、加载更多、带动作折叠块
     for click_id in [
-        decl_element_id(0, "button", "btn-primary"),
-        decl_element_id(0, "text", "t-link"),
-        decl_element_id(0, "row", "r-switch"),
-        decl_element_id(0, "row-switch", "r-switch"),
-        decl_element_id(0, "row-btn", "r-btn"),
-        decl_element_id(0, "choice", "ch-2"),
-        decl_element_id(0, "list-more", "nav"),
-        decl_element_id(0, "fold-toggle", "f-act"),
+        decl_element_id(SLOT_CHAT, "button", "btn-primary"),
+        decl_element_id(SLOT_CHAT, "text", "t-link"),
+        decl_element_id(SLOT_CHAT, "row", "r-switch"),
+        decl_element_id(SLOT_CHAT, "row-switch", "r-switch"),
+        decl_element_id(SLOT_CHAT, "row-btn", "r-btn"),
+        decl_element_id(SLOT_CHAT, "choice", "ch-2"),
+        decl_element_id(SLOT_CHAT, "list-more", "nav"),
+        decl_element_id(SLOT_CHAT, "fold-toggle", "f-act"),
     ] {
         cx.update_window(window.into(), |_, window, cx| {
             window.click(click_id.clone(), cx);
@@ -466,10 +464,10 @@ fn all_23_declarative_primitives_and_canvas_placeholder_render_and_interact(cx: 
     }
 
     // 验证无 `act` 的本地折叠块点击展开
-    let fold_body_id = decl_element_id(0, "fold-body", "f-local");
+    let fold_body_id = decl_element_id(SLOT_CHAT, "fold-body", "f-local");
     cx.update_window(window.into(), |_, window, cx| {
         assert!(window.try_find(fold_body_id.clone()).is_none());
-        let toggle_id = decl_element_id(0, "fold-toggle", "f-local");
+        let toggle_id = decl_element_id(SLOT_CHAT, "fold-toggle", "f-local");
         window.click(toggle_id, cx);
         window.render_frame(cx);
         assert!(window.try_find(fold_body_id.clone()).is_some());
@@ -478,7 +476,7 @@ fn all_23_declarative_primitives_and_canvas_placeholder_render_and_interact(cx: 
 
     // 验证 `text` 原地编辑：点击「改名」进入编辑态 -> 输入新标题 -> 点击「保存」回传 `["rename", 42, "新标题"]`
     cx.update_window(window.into(), |_, window, cx| {
-        let edit_btn = decl_element_id(0, "text-edit", "t-title");
+        let edit_btn = decl_element_id(SLOT_CHAT, "text-edit", "t-title");
         window.click(edit_btn, cx);
         window.render_frame(cx);
 
@@ -491,7 +489,7 @@ fn all_23_declarative_primitives_and_canvas_placeholder_render_and_interact(cx: 
         edit_state.update(cx, |st, cx| st.set_value("新标题", window, cx));
         window.render_frame(cx);
 
-        let save_btn = decl_element_id(0, "text-edit-save", "t-title");
+        let save_btn = decl_element_id(SLOT_CHAT, "text-edit-save", "t-title");
         window.click(save_btn, cx);
         window.render_frame(cx);
     })
@@ -639,14 +637,14 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
     })
     .unwrap();
     assert_eq!(
-        cx.read(|cx| app.read(cx).engine.open[&0].decl.draft("say").unwrap().text.clone()),
+        cx.read(|cx| app.read(cx).engine.open[&SLOT_CHAT].decl.draft("say").unwrap().text.clone()),
         "半截未发草稿"
     );
 
     // 切到不含 `say` 输入框的页面（离树）
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.get_mut(&0).unwrap().decl.apply_tree(&page_without_input).unwrap();
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.apply_tree(&page_without_input).unwrap();
             this.sync_decl_views(&[], window, cx);
             cx.notify();
         });
@@ -658,7 +656,7 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
     // 切回含 `say` 的页面：离树草稿应完整恢复到新创建的 TextareaState
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.get_mut(&0).unwrap().decl.apply_tree(&page_with_input).unwrap();
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.apply_tree(&page_with_input).unwrap();
             this.sync_decl_views(&[], window, cx);
             cx.notify();
         });
@@ -686,7 +684,7 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
     });
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.get_mut(&0).unwrap().decl.apply_tree(&page_offer_while_busy).unwrap();
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.apply_tree(&page_offer_while_busy).unwrap();
             this.sync_decl_views(&[], window, cx);
             cx.notify();
         });
@@ -703,7 +701,7 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
             st.update(cx, |s, cx| s.set_value("", window, cx));
         }
         app.update(cx, |this, _| {
-            this.engine.open.get_mut(&0).unwrap().decl.set_draft_text("say", String::new());
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.set_draft_text("say", String::new());
         });
         window.render_frame(cx);
     })
@@ -725,7 +723,7 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
     });
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.get_mut(&0).unwrap().decl.apply_tree(&page_with_offer).unwrap();
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.apply_tree(&page_with_offer).unwrap();
             this.sync_decl_views(&[], window, cx);
             cx.notify();
         });
@@ -754,7 +752,7 @@ fn off_tree_draft_persistence_and_plugin_offer_arbitration(cx: &mut TestAppConte
     });
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.get_mut(&0).unwrap().decl.apply_tree(&page_cleared).unwrap();
+            this.engine.open.get_mut(&SLOT_CHAT).unwrap().decl.apply_tree(&page_cleared).unwrap();
             this.sync_decl_views(&[], window, cx);
             cx.notify();
         });
@@ -836,7 +834,7 @@ fn feed_incremental_append_markdown_syntect_cache_and_selection_copy(cx: &mut Te
             let extra = format!("{md_reply}\n追加一行流式结论。");
             this.engine
                 .open
-                .get_mut(&0)
+                .get_mut(&SLOT_CHAT)
                 .unwrap()
                 .decl
                 .apply_feed(
@@ -868,7 +866,7 @@ fn feed_incremental_append_markdown_syntect_cache_and_selection_copy(cx: &mut Te
         app.update(cx, |this, cx| {
             this.engine
                 .open
-                .get_mut(&0)
+                .get_mut(&SLOT_CHAT)
                 .unwrap()
                 .decl
                 .apply_feed(
@@ -884,16 +882,20 @@ fn feed_incremental_append_markdown_syntect_cache_and_selection_copy(cx: &mut Te
         window.render_frame(cx);
     })
     .unwrap();
-    assert_eq!(cx.read(|cx| app.read(cx).engine.open[&0].decl.feed.as_ref().unwrap().rows.len()), 4);
+    assert_eq!(cx.read(|cx| app.read(cx).engine.open[&SLOT_CHAT].decl.feed.as_ref().unwrap().rows.len()), 4);
 
     // 验证跨消息段鼠标拖选与 ⌘C 复制到剪贴板（从视口内 r1 回复区跨段拖选到相邻 u2 用户气泡并按 ⌘C）
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
-    let (start, end) = vcx.update(|window, _| {
-        let r1_snap = window.try_find(decl_element_id(0, "reply", "r1")).expect("应找到 r1 回复块");
-        let u2_snap = window.try_find(decl_element_id(0, "user", "u2")).expect("应找到 u2 气泡");
+    let (start, end) = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let r1_snap = window.try_find(decl_element_id(SLOT_CHAT, "reply", "r1")).expect("应找到 r1 回复块");
+        let u2_snap = window.try_find(decl_element_id(SLOT_CHAT, "user", "u2")).expect("应找到 u2 气泡");
         (
             point(r1_snap.bounds().origin.x + px(14.0), r1_snap.bounds().origin.y + px(40.0)),
-            point(u2_snap.bounds().origin.x + px(160.0), u2_snap.bounds().origin.y + px(38.0)),
+            point(
+                u2_snap.bounds().origin.x + px(160.0),
+                u2_snap.bounds().origin.y + u2_snap.bounds().size.height + px(12.0),
+            ),
         )
     });
     vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
@@ -1100,7 +1102,7 @@ fn single_line_input_ime_guard_and_canvas_metadata_display(cx: &mut TestAppConte
     // 确认画布占位节点渲染安全且无崩溃
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(decl_element_id(0, "canvas", "ssh-main")).is_some());
+        assert!(window.try_find(decl_element_id(SLOT_CHAT, "canvas", "ssh-main")).is_some());
     })
     .unwrap();
 }
@@ -1111,10 +1113,10 @@ fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentranc
 
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.reg.recs.insert("manager".into(), plugin_record("finyard.manager", "插件管理"));
-            this.engine.panes.insert(0, "finyard.manager".into());
-            this.run_shell_command(ShellCommand::Split { pane: 0, lr: true }, window, cx).unwrap();
-            assert_eq!(this.engine.focused, 0);
+            this.engine.reg.recs.insert("ws".into(), plugin_record("finyard.workspaces", "工作区"));
+            this.run_shell_command(ShellCommand::SetSidebarCollapsed(false), window, cx).unwrap();
+            this.run_shell_command(ShellCommand::Focus(SLOT_SIDEBAR), window, cx).unwrap();
+            assert_eq!(this.engine.focused, SLOT_SIDEBAR);
         });
         window.render_frame(cx);
     })
@@ -1137,18 +1139,18 @@ fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentranc
 
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.panes.insert(1, "finyard.chat".into());
+            this.engine.panes.insert(SLOT_CHAT, "finyard.chat".into());
             let mut decl = finyard_shell::decl_state::DeclViewState::new();
             let eff = decl.apply_tree(&chat_tree).unwrap();
             assert!(eff.problems.is_empty());
             decl.apply_feed("lines", &ListOp::Reset { reset: vec![] }).unwrap();
             this.engine.open.insert(
-                1,
+                SLOT_CHAT,
                 DeclOpenView {
                     view: 70,
                     id: "finyard.chat".into(),
                     generation: 1,
-                    size: (600, 740),
+                    size: (900, 740),
                     decl,
                     boards: Default::default(),
                     bytes: Default::default(),
@@ -1171,7 +1173,7 @@ fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentranc
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     let input_center = vcx.update(|window, cx| {
         window.render_frame(cx);
-        let snap = window.try_find(decl_element_id(1, "input", "say")).expect("应渲染 1 号分区的多行输入框");
+        let snap = window.try_find(decl_element_id(SLOT_CHAT, "input", "say")).expect("应渲染主舞台的多行输入框");
         let b = snap.bounds();
         point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5)
     });
@@ -1182,12 +1184,12 @@ fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentranc
 
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert_eq!(app.read(cx).engine.focused, 1, "点击非焦点分区的输入框后焦点应切至 1 号分区");
+        assert_eq!(app.read(cx).engine.focused, SLOT_CHAT, "点击非焦点主舞台输入框后焦点应切至 SLOT_CHAT");
         let ctrl = app.read(cx).decl_host.view(70).unwrap().input_slot("say").unwrap().control().clone();
         if let InputControl::Multi(st) = ctrl {
             st.update(cx, |s, cx| {
                 s.focus(window, cx);
-                s.replace_text_in_range(None, "双分屏提交验证", window, cx);
+                s.replace_text_in_range(None, "双区域提交验证", window, cx);
             });
         }
         window.dispatch_action(
@@ -1202,7 +1204,7 @@ fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentranc
 
     let cbs = session.sent_callbacks();
     assert!(
-        cbs.iter().any(|(v, n, a)| *v == 70 && n == "send" && a == &vec![json!("双分屏提交验证")]),
+        cbs.iter().any(|(v, n, a)| *v == 70 && n == "send" && a == &vec![json!("双区域提交验证")]),
         "切焦点后提交应正常发送 send: {cbs:?}"
     );
 }

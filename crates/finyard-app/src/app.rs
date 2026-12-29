@@ -1,4 +1,4 @@
-//! GPUI 主应用视图（[`FinyardApp`]）与 [`ShellSink`] 完整实现。
+//! GPUI 固定桌面工作台主应用视图（[`FinyardApp`]）与 [`ShellSink`] 完整实现。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,26 +13,33 @@ use finyard_shell::canvas;
 use finyard_shell::closing::Target;
 use finyard_shell::confirm::{ConfirmSpec, PickPanel};
 use finyard_shell::control::ControlCommand;
-use finyard_shell::layout::{Node, Saved, Saver};
+use finyard_shell::layout::{Node, Rect, Saver};
 use finyard_shell::notice::{NoticeChange, NoticeItem};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{CanvasFrameCommit, ShellCommand, ShellEngine, ShellSink};
 use finyard_shell::theme::Theme;
+use finyard_shell::workbench::{
+    IDLE_STOP_PRESETS_SECS, MainView, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_TOP_HEIGHT, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS,
+    SLOT_SIDEBAR, SLOT_TERM, SettingsTab, TERM_HEADER_HEIGHT, TerminalDock, WORKBENCH_DIVIDER_SIZE, WORKBENCH_TOP_BAR_HEIGHT, WorkbenchSaved,
+};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ClipboardItem, Context, CursorStyle, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Task, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    px,
 };
 
 use crate::control;
 use crate::decl::{self, DeclEventHandler, DeclHost, DeclUiEvent};
-use crate::pane::{self, PaneAction, PaneRenderCtx};
+use crate::pane::{self, SlotAction, SlotRenderCtx};
 use crate::theme::{self, ThemePalette};
 use crate::widgets;
 
-/// 顶部工作区栏高度（逻辑像素）。
-pub const TOP_BAR_HEIGHT: f32 = 38.0;
+/// 顶部精简上下文栏高度（逻辑像素，对齐 `finyard_shell::workbench::WORKBENCH_TOP_BAR_HEIGHT`）。
+pub const TOP_BAR_HEIGHT: f32 = WORKBENCH_TOP_BAR_HEIGHT;
 
 /// 画布帧元数据摘要（记录最近一次渲染提交的物理像素尺寸、段号、帧序号与条带数）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,6 +65,19 @@ pub struct ShellOptions {
     pub control_rx: Option<mpsc::Receiver<ControlMessage>>,
     /// 退出前执行额外清理钩子（例如刷新日志）。
     pub on_quit: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Clone)]
+struct SlotCallbacks {
+    on_action: pane::SlotActionHandler,
+    on_decl_event: DeclEventHandler,
+    on_confirm: widgets::ConfirmHandler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragTarget {
+    Sidebar,
+    Terminal { lr: bool },
 }
 
 struct PickerRequest {
@@ -202,7 +222,7 @@ impl ShellSink for PendingSink {
     }
 }
 
-/// finyard GPUI 主窗口根视图：直接驱动 `finyard_shell::ShellEngine<S>`。
+/// finyard GPUI 固定桌面工作台主窗口根视图：直接驱动 `finyard_shell::ShellEngine<S>`。
 pub struct FinyardApp<S: CoreSession + 'static> {
     pub engine: ShellEngine<S>,
     pub palette: ThemePalette,
@@ -215,7 +235,7 @@ pub struct FinyardApp<S: CoreSession + 'static> {
     window_shown: bool,
     persist_layout: bool,
     saver: Option<Saver>,
-    dragging_divider: Option<(usize, bool)>,
+    dragging: Option<DragTarget>,
     pump_task: Option<Task<()>>,
     close_task: Option<Task<()>>,
     resize_task: Option<Task<()>>,
@@ -231,19 +251,27 @@ pub struct FinyardApp<S: CoreSession + 'static> {
 }
 
 impl<S: CoreSession + 'static> FinyardApp<S> {
-    /// 构造主视图并接入 `ShellEngine<S>`、主题令牌、窗口关闭拦截、尺寸监听与画布唤醒通道。
-    pub fn new(root: PathBuf, theme: Theme, saved: Saved, session: Option<S>, options: ShellOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// 构造固定工作台主视图并接入 `ShellEngine<S>`、55 项主题令牌、窗口关闭拦截、尺寸监听与画布唤醒通道。
+    pub fn new(
+        root: PathBuf,
+        theme: Theme,
+        saved: WorkbenchSaved,
+        session: Option<S>,
+        options: ShellOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let vp = window.viewport_size();
-        let ws_w = f32::from(vp.width).max(320.0);
-        let ws_h = (f32::from(vp.height) - TOP_BAR_HEIGHT).max(200.0);
+        let win_w = f32::from(vp.width).max(320.0);
+        let win_h = f32::from(vp.height).max(240.0);
         let mut init_saved = saved;
-        init_saved.window = (ws_w, ws_h);
+        init_saved.window = (win_w, win_h);
 
         let palette = ThemePalette::from_theme(&theme);
         theme::sync_gpui_kit_theme(&palette, cx);
 
         let saver = options.persist_layout.then(Saver::start);
-        let engine = ShellEngine::new(root, theme, init_saved);
+        let engine = ShellEngine::new_workbench(root, theme, init_saved);
         decl::canvas::bind_canvas_keys(cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -260,7 +288,7 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             window_shown: true,
             persist_layout: options.persist_layout,
             saver,
-            dragging_divider: None,
+            dragging: None,
             pump_task: None,
             close_task: None,
             resize_task: None,
@@ -279,14 +307,14 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             let vp = window.viewport_size();
             let w = f32::from(vp.width).max(320.0);
-            let h = (f32::from(vp.height) - TOP_BAR_HEIGHT).max(200.0);
+            let h = f32::from(vp.height).max(240.0);
             if (this.engine.window.0 - w).abs() > 0.5 || (this.engine.window.1 - h).abs() > 0.5 {
                 let _ = this.run_shell_command(ShellCommand::ResizeWindow { w, h }, window, cx);
             }
         });
         app._bounds_sub = Some(bounds_sub);
 
-        // 绑定窗口关闭拦截 -> `ClosingManager` 退出事务
+        // 绑定窗口关闭拦截 -> `ClosingManager` 退出事务（含已折叠但仍在运行命令的终端保护）
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_close
@@ -300,17 +328,14 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                 .unwrap_or(true)
         });
 
-        // 启动期注册共享内存画布唤醒通道（供单元 4 零延迟推帧）
         if options.enable_canvas_wake {
             app.install_canvas_wake_hook(window, cx);
         }
 
-        // 启动外部探针控制协议消费任务（`FINYARD_CONTROL=1`）
         if let Some(rx) = options.control_rx {
             app.install_control_loop(rx, window, cx);
         }
 
-        // 接入核心会话并拉起 `PUMP_EVERY` / `PUMP_BUSY` 驱动循环
         if let Some(s) = session {
             let mut sink = app.new_sink(cx);
             app.engine.attach_session(s, &mut sink);
@@ -346,7 +371,6 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         let has_theme_plugin = self.engine.session.is_some() && self.engine.reg.rec(theme_id).is_some();
         if has_theme_plugin {
             self.run_shell_command(ShellCommand::SetTheme(theme_id.to_string()), window, cx)?;
-            // 同步更新本地即时预览，避免等待异步回传时产生闪烁
             if theme_id == "finyard.dark" || theme_id == "finyard.light" {
                 let target = theme::builtin_theme(theme_id == "finyard.dark");
                 self.apply_theme_local(target, cx);
@@ -378,7 +402,6 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
 
     /// 立即结算一轮共享内存画布帧（由 `canvas::set_wake_hook` 直接触发）。
     pub fn pump_canvas_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 必须先清除 `WOKEN` 标志再抽空完成队列，防止并发新帧错过下一次唤醒。
         canvas::clear_woken();
         let mut sink = self.new_sink(cx);
         self.engine.pump_canvas(&mut sink);
@@ -427,7 +450,7 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         true
     }
 
-    /// 立即落盘布局、显式释放所有 GPU 画布纹理、优雅关闭全部插件进程并退出应用。
+    /// 立即落盘工作台 `layout.json` v2、显式释放所有 GPU 画布纹理、优雅关闭全部插件进程并退出应用。
     pub fn shutdown_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.shutdown_done {
             return;
@@ -459,7 +482,7 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
 
     fn save_layout_now(&self) {
         if let Some(saver) = &self.saver
-            && let Ok(bytes) = serde_json::to_vec(&self.engine.saved().to_json())
+            && let Ok(bytes) = serde_json::to_vec(&self.engine.saved_workbench().to_json())
         {
             saver.save(self.engine.root.join("layout.json"), bytes);
         }
@@ -554,7 +577,7 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             self.sync_decl_views(&refocus_batch, window, cx);
         }
 
-        // 若当前聚焦分区正处于确认框拦截态，立即将画布焦点让回根容器，防止画布抢吞 Esc / Enter。
+        // 若当前聚焦槽位正处于确认框拦截态，立即将画布焦点让回根容器，防止画布抢吞 Esc / Enter。
         if let Some(open) = self.engine.open.get(&self.engine.focused)
             && self.engine.pane_confirm(self.engine.focused).is_some()
             && self.decl_host.has_focused_canvas(Some(open.view), window, cx)
@@ -714,43 +737,15 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         self.picker_tasks.push(task);
     }
 
-    fn handle_pane_action(&mut self, action: PaneAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_slot_action(&mut self, action: SlotAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            PaneAction::Focus(pane) => {
-                let _ = self.run_shell_command(ShellCommand::Focus(pane), window, cx);
+            SlotAction::Focus(slot) => {
+                let _ = self.run_shell_command(ShellCommand::Focus(slot), window, cx);
             }
-            PaneAction::TogglePicker(pane) => {
-                if !self.engine.picking.remove(&pane) {
-                    self.engine.picking.insert(pane);
-                }
-                cx.notify();
+            SlotAction::EnableFromSlot { slot, plugin_id } => {
+                let _ = self.run_shell_command(ShellCommand::EnableFromPane { pane: slot, plugin_id }, window, cx);
             }
-            PaneAction::PickPlugin { pane, plugin_id } => {
-                let cmd = if self.engine.panes.contains_key(&pane) {
-                    ShellCommand::RequestClose(Target::Swap(pane, plugin_id))
-                } else {
-                    ShellCommand::PickPlugin { pane, plugin_id }
-                };
-                let _ = self.run_shell_command(cmd, window, cx);
-            }
-            PaneAction::ClearPane(pane) => {
-                self.engine.picking.remove(&pane);
-                self.engine.panes.remove(&pane);
-                cx.notify();
-                if self.persist_layout {
-                    self.save_layout_now();
-                }
-            }
-            PaneAction::Split { pane, lr } => {
-                let _ = self.run_shell_command(ShellCommand::Split { pane, lr }, window, cx);
-            }
-            PaneAction::Close(pane) => {
-                let _ = self.run_shell_command(ShellCommand::RequestClose(Target::Pane(pane)), window, cx);
-            }
-            PaneAction::EnableFromPane { pane, plugin_id } => {
-                let _ = self.run_shell_command(ShellCommand::EnableFromPane { pane, plugin_id }, window, cx);
-            }
-            PaneAction::PluginAction { action, plugin_id } => {
+            SlotAction::PluginAction { action, plugin_id } => {
                 let _ = self.run_shell_command(ShellCommand::PluginAction { action, plugin_id }, window, cx);
             }
         }
@@ -805,7 +800,6 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                 {
                     cache.cancel_inline_edit();
                 }
-                // `Take` 动作会清空草稿并递增 `loads`，立即单向同步输入框，防止残留旧文。
                 self.sync_decl_views(&[], window, cx);
                 for (name, args) in emitted {
                     let _ = self.run_shell_command(ShellCommand::DeclEvent { view, name, args }, window, cx);
@@ -1017,25 +1011,283 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         }
     }
 
+    fn render_slot(&self, slot_id: u64, rect: Rect, bg: Hsla, cbs: &SlotCallbacks, window: &mut Window, cx: &mut App) -> AnyElement {
+        let visual = self.engine.pane_visual(slot_id, &rect);
+        let plugin_id = self.engine.panes.get(&slot_id).map(String::as_str);
+        let open_view = self.engine.open.get(&slot_id);
+        let decl_cache = open_view.and_then(|o| self.decl_host.view(o.view));
+        let confirm = self.engine.pane_confirm(slot_id);
+        pane::render_slot_body(
+            SlotRenderCtx {
+                slot_id,
+                plugin_id,
+                visual: visual.as_ref(),
+                open_view,
+                decl_cache,
+                confirm,
+                canvas_meta: &self.canvas_meta,
+                palette: &self.palette,
+                bg,
+                on_action: cbs.on_action.clone(),
+                on_decl_event: cbs.on_decl_event.clone(),
+                on_confirm: cbs.on_confirm.clone(),
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn render_sidebar(&self, sb_rect: Rect, sb_slot_rect: Rect, cbs: &SlotCallbacks, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let wb = &self.engine.workbench;
+        let needs_count = wb.sidebar.pending_needs_count;
+        let in_needs = wb.main_view == MainView::NeedsQueue;
+        let in_chat = wb.main_view == MainView::WorkspaceChat;
+        let in_agents = wb.main_view == MainView::AgentManager;
+        let in_settings = matches!(wb.main_view, MainView::Settings(_));
+
+        let needs_btn = div()
+            .id("wb-nav-needs")
+            .test_support()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(p.radius_ctl)
+            .bg(if in_needs { p.card } else { p.well })
+            .border(p.line_width)
+            .border_color(if in_needs { p.call } else { p.border })
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::NeedsQueue), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(if needs_count > 0 { p.alert } else { p.text_3 }))
+                    .child(
+                        div()
+                            .text_size(p.font_size)
+                            .font_weight(if in_needs { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(p.text)
+                            .child("待你拍板"),
+                    ),
+            )
+            .when(needs_count > 0, |d| {
+                d.child(
+                    div()
+                        .id("wb-needs-badge")
+                        .test_support()
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(p.alert)
+                        .text_size(p.font_small)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.on_alert)
+                        .child(needs_count.to_string()),
+                )
+            });
+
+        let top_area = div()
+            .h(px(SIDEBAR_TOP_HEIGHT))
+            .w_full()
+            .px(px(10.0))
+            .border_b(p.line_width)
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(needs_btn);
+
+        let nav_chat_bar = (!in_chat).then(|| {
+            div()
+                .id("wb-nav-chat")
+                .test_support()
+                .mx(px(8.0))
+                .mt(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(p.radius_ctl)
+                .bg(p.well)
+                .border(p.line_width)
+                .border_color(p.border)
+                .text_size(p.font_small)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.call)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::WorkspaceChat), window, cx);
+                    }),
+                )
+                .child("← 返回工作区对话")
+        });
+
+        let slot_body = self.render_slot(SLOT_SIDEBAR, sb_slot_rect, p.sheet, cbs, window, cx);
+
+        let middle_area = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when_some(nav_chat_bar, |d, bar| d.child(bar))
+            .child(div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden().child(slot_body));
+
+        let agents_btn = div()
+            .id("wb-nav-agents")
+            .test_support()
+            .flex_1()
+            .h(px(32.0))
+            .px(px(8.0))
+            .rounded(p.radius_ctl)
+            .bg(if in_agents { p.card } else { p.sheet })
+            .border(p.line_width)
+            .border_color(if in_agents { p.call } else { p.border })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::AgentManager), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(p.font_small)
+                    .font_weight(if in_agents { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if in_agents { p.call } else { p.text })
+                    .child("代理管理"),
+            );
+
+        let settings_btn = div()
+            .id("wb-nav-settings")
+            .test_support()
+            .flex_1()
+            .h(px(32.0))
+            .px(px(8.0))
+            .rounded(p.radius_ctl)
+            .bg(if in_settings { p.card } else { p.sheet })
+            .border(p.line_width)
+            .border_color(if in_settings { p.call } else { p.border })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::General)), window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(p.font_small)
+                    .font_weight(if in_settings { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if in_settings { p.call } else { p.text })
+                    .child("设置"),
+            );
+
+        let footer_area = div()
+            .h(px(SIDEBAR_FOOTER_HEIGHT))
+            .w_full()
+            .px(px(10.0))
+            .border_t(p.line_width)
+            .border_color(p.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(agents_btn)
+            .child(settings_btn);
+
+        div()
+            .id("wb-sidebar")
+            .test_support()
+            .w(px(sb_rect.w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.sheet)
+            .border_r(p.line_width)
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(top_area)
+            .child(middle_area)
+            .child(footer_area)
+            .into_any_element()
+    }
+
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let pane_count = self.engine.tree.leaves().len();
-        let plugin_count = self.engine.reg.recs.len();
-        let focused = self.engine.focused;
-        let is_dark = self.palette.dark;
-
+        let wb = &self.engine.workbench;
+        let is_dark = p.dark;
         let next_theme_id = if is_dark { "finyard.light" } else { "finyard.dark" };
         let theme_btn_label = if is_dark { "切浅色" } else { "切深色" };
+        let sidebar_btn_label = if wb.sidebar.collapsed { "展开侧栏" } else { "收起侧栏" };
 
-        let split_lr_handler = cx.listener(move |this, _, window, cx| {
+        let ctx_label = match wb.main_view {
+            MainView::WorkspaceChat => wb.context.display_title().unwrap_or_else(|| "工作区对话".to_string()),
+            other => other.title().to_string(),
+        };
+        let is_mono_ctx = wb.main_view == MainView::WorkspaceChat && wb.context.display_title().is_some();
+
+        let default_agent = wb.default_backend.clone();
+        let has_default = default_agent.is_some();
+        let agent_label = match default_agent {
+            Some(name) => format!("代理: {name}"),
+            None => "未设默认代理".to_string(),
+        };
+
+        let term_mode = wb.terminal_dock.mode_key();
+        let last_bottom = wb.last_bottom_ratio;
+        let last_right = wb.last_right_ratio;
+
+        let seg_btn = |id: &'static str, label: &'static str, active: bool, dock: TerminalDock, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .test_support()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(p.radius_ctl)
+                .bg(if active { p.ink } else { p.sheet })
+                .text_size(p.font_small)
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(if active { p.on_ink } else { p.text_2 })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        let _ = this.run_shell_command(ShellCommand::SetTerminalDock(dock), window, cx);
+                    }),
+                )
+                .child(label)
+        };
+
+        let sidebar_toggle_handler = cx.listener(|this, _, window, cx| {
             window.focus(&this.focus_handle, cx);
-            let f = this.engine.focused;
-            let _ = this.run_shell_command(ShellCommand::Split { pane: f, lr: true }, window, cx);
-        });
-        let split_tb_handler = cx.listener(move |this, _, window, cx| {
-            window.focus(&this.focus_handle, cx);
-            let f = this.engine.focused;
-            let _ = this.run_shell_command(ShellCommand::Split { pane: f, lr: false }, window, cx);
+            let _ = this.run_shell_command(ShellCommand::ToggleSidebar, window, cx);
         });
         let theme_handler = cx.listener(move |this, _, window, cx| {
             window.focus(&this.focus_handle, cx);
@@ -1044,13 +1296,14 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
 
         div()
             .id("top-bar")
+            .test_support()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
-            .h(px(TOP_BAR_HEIGHT))
+            .h(px(WORKBENCH_TOP_BAR_HEIGHT))
             .w_full()
             .px(px(12.0))
             .bg(p.desk)
@@ -1060,32 +1313,33 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
+            .flex_shrink_0()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
                     .child(
-                        div()
-                            .text_size(p.font_strong)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child("finyard"),
+                        Button::new("wb-sidebar-toggle")
+                            .label(sidebar_btn_label)
+                            .xsmall()
+                            .outline()
+                            .on_click(sidebar_toggle_handler),
                     )
                     .child(
                         div()
-                            .id("top-status")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(p.radius_ctl)
-                            .bg(p.sheet)
-                            .border(p.line_width)
-                            .border_color(p.border)
-                            .text_size(p.font_small)
-                            .text_color(p.text_2)
-                            .child(format!("分区 {pane_count} · 焦点 #{focused} · 插件 {plugin_count}")),
+                            .id("wb-context-title")
+                            .test_support()
+                            .text_size(p.font_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .when(is_mono_ctx, |d| d.font_family(p.font_mono.clone()))
+                            .truncate()
+                            .child(ctx_label),
                     ),
             )
             .child(
@@ -1093,14 +1347,599 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(Button::new("top-split-lr").label("左右分屏").xsmall().outline().on_click(split_lr_handler))
-                    .child(Button::new("top-split-tb").label("上下分屏").xsmall().outline().on_click(split_tb_handler))
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("wb-default-agent")
+                            .test_support()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(p.radius_ctl)
+                            .bg(p.sheet)
+                            .border(p.line_width)
+                            .border_color(if has_default { p.border } else { p.border_strong })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::AgentManager), window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if has_default { p.call } else { p.border_strong }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.font_small)
+                                    .text_color(if has_default { p.text } else { p.text_2 })
+                                    .when(has_default, |d| d.font_family(p.font_mono.clone()))
+                                    .child(agent_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("wb-term-switch")
+                            .test_support()
+                            .p(px(2.0))
+                            .rounded(p.radius_ctl)
+                            .bg(p.sheet)
+                            .border(p.line_width)
+                            .border_color(p.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(seg_btn("wb-term-collapsed", "收起", term_mode == "collapsed", TerminalDock::Collapsed, cx))
+                            .child(seg_btn(
+                                "wb-term-bottom",
+                                "底终端",
+                                term_mode == "bottom",
+                                TerminalDock::BottomDrawer { ratio: last_bottom },
+                                cx,
+                            ))
+                            .child(seg_btn(
+                                "wb-term-right",
+                                "右终端",
+                                term_mode == "right",
+                                TerminalDock::RightSplit { ratio: last_right },
+                                cx,
+                            )),
+                    )
                     .child(Button::new("theme-toggle").label(theme_btn_label).xsmall().outline().on_click(theme_handler)),
             )
     }
 
-    /// 供测试或探针查询当前树结构。
+    fn render_agent_manager_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let summary = &self.engine.agents_summary;
+        let default_name = self.engine.workbench.default_backend.as_deref();
+        let acp_state = self.engine.reg.state("finyard.acp");
+        let acp_badge = match acp_state {
+            "running" => ("运行中", p.call),
+            "starting" => ("启动中", p.border_strong),
+            "error" => ("异常", p.alert),
+            "" => ("未接入核心", p.text_3),
+            other => (other, p.text_2),
+        };
+        let custom_desc = if summary.custom_agents.is_empty() {
+            "暂无自定义条目（可通过 agents.json 或 W4 面板添加）".to_string()
+        } else {
+            summary.custom_agents.join("、")
+        };
+        let freehand_desc = if summary.freehand_disabled {
+            "已在 agents.json 中停用"
+        } else {
+            "已就绪（末尾普通可选兜底，绝不抢占默认位）"
+        };
+
+        div()
+            .id("wb-agent-manager-page")
+            .test_support()
+            .size_full()
+            .p(px(24.0))
+            .bg(p.sheet_focus)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(p.font_title)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("代理管理"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.font_size)
+                                    .text_color(p.text_2)
+                                    .child("所有外部编程代理统一通过 ACP 协议三源平等接入，零内置外部一等公民。"),
+                            ),
+                    )
+                    .child(
+                        Button::new("wb-agents-goto-plugins")
+                            .label("前往设置查看插件状态")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::Plugins)), window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(16.0))
+                    .rounded(p.radius_card)
+                    .bg(p.card)
+                    .border(p.line_width)
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(p.font_strong)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("当前代理底座状态（W1 契约摘要）"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(p.radius_ctl)
+                                    .bg(p.well)
+                                    .text_size(p.font_small)
+                                    .text_color(acp_badge.1)
+                                    .child(format!("finyard.acp · {}", acp_badge.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .py(px(6.0))
+                            .border_t(p.line_width)
+                            .border_color(p.border)
+                            .child(div().text_size(p.font_size).text_color(p.text_2).child("当前默认代理"))
+                            .child(
+                                div()
+                                    .text_size(p.font_size)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if default_name.is_some() { p.call } else { p.text_2 })
+                                    .child(default_name.unwrap_or("未设默认代理（严格显式选择，不猜首项）").to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .py(px(6.0))
+                            .border_t(p.line_width)
+                            .border_color(p.border)
+                            .child(div().text_size(p.font_size).text_color(p.text_2).child("本地 agents.json 自定义代理"))
+                            .child(div().text_size(p.font_small).font_family(p.font_mono.clone()).text_color(p.text).child(custom_desc)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .py(px(6.0))
+                            .border_t(p.line_width)
+                            .border_color(p.border)
+                            .child(div().text_size(p.font_size).text_color(p.text_2).child("内置兜底 freehand"))
+                            .child(div().text_size(p.font_small).text_color(p.text_2).child(freehand_desc)),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(16.0))
+                    .rounded(p.radius_card)
+                    .bg(p.well)
+                    .border(p.line_width)
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(p.font_size)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("代理管理完整面板将在 W4 接入"),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.font_size)
+                            .line_height(p.line_size)
+                            .text_color(p.text_2)
+                            .child("底层 agent v1.2 协议（catalog / refresh_catalog / install_backend / configure_backend）已就绪；W4 将在此面板接入本机 PATH 一键重扫、官方 ACP 注册表校验安装与自定义代理热重载编辑。"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let current_theme_id = self.engine.theme.id.as_str();
+        let current_idle = self.engine.workbench.idle_stop_secs;
+
+        // 收集内置浅/深主题及已启用的用户主题插件
+        let mut themes: Vec<(String, String, String)> = vec![
+            ("finyard.light".into(), "内置浅色".into(), "暖纸浅色 55 项令牌".into()),
+            ("finyard.dark".into(), "内置深色".into(), "深炭高对比 55 项令牌".into()),
+        ];
+        for rec in self.engine.reg.recs.values() {
+            if rec["kind"].as_str() == Some("theme") && rec["state"].as_str() == Some("enabled") {
+                let id = rec["id"].as_str().unwrap_or("");
+                if !id.is_empty() && id != "finyard.light" && id != "finyard.dark" {
+                    let name = rec["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                    themes.push((id.to_string(), name.to_string(), "已启用用户主题".into()));
+                }
+            }
+        }
+
+        let mut theme_row = div().flex().flex_row().flex_wrap().gap(px(10.0));
+        for (tid, title, desc) in themes {
+            let active = tid == current_theme_id;
+            let tid_click = tid.clone();
+            theme_row = theme_row.child(
+                div()
+                    .id(SharedString::from(format!("settings-theme-{tid}")))
+                    .test_support()
+                    .w(px(210.0))
+                    .p(px(12.0))
+                    .rounded(p.radius_card)
+                    .bg(if active { p.card } else { p.sheet })
+                    .border(if active { p.edge_width } else { p.line_width })
+                    .border_color(if active { p.call } else { p.border })
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let _ = this.switch_theme(&tid_click, window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(p.font_size).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                            .when(active, |d| d.child(div().text_size(p.font_small).text_color(p.call).child("当前"))),
+                    )
+                    .child(div().text_size(p.font_small).text_color(p.text_2).child(desc))
+                    .child(div().text_size(p.font_small).font_family(p.font_mono.clone()).text_color(p.text_3).child(tid)),
+            );
+        }
+
+        let mut idle_row = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for secs in IDLE_STOP_PRESETS_SECS {
+            let mins = secs / 60;
+            let active = secs == current_idle;
+            let label = if secs == 900 {
+                format!("{mins} 分钟（默认）")
+            } else {
+                format!("{mins} 分钟")
+            };
+            idle_row = idle_row.child(
+                div()
+                    .id(SharedString::from(format!("settings-idle-{mins}m")))
+                    .test_support()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded(p.radius_ctl)
+                    .bg(if active { p.ink } else { p.sheet })
+                    .border(p.line_width)
+                    .border_color(if active { p.ink } else { p.border })
+                    .text_size(p.font_size)
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(if active { p.on_ink } else { p.text })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let _ = this.run_shell_command(ShellCommand::SetIdleStopSecs(secs), window, cx);
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        div()
+            .id("wb-settings-general")
+            .test_support()
+            .size_full()
+            .p(px(24.0))
+            .bg(p.sheet_focus)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .rounded(p.radius_card)
+                    .bg(p.card)
+                    .border(p.line_width)
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(p.font_strong)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("外观主题"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.font_small)
+                                    .text_color(p.text_2)
+                                    .child("即时切换内置浅/深双主题或已启用的用户主题，全部 55 项令牌同步刷新。"),
+                            ),
+                    )
+                    .child(theme_row),
+            )
+            .child(
+                div()
+                    .p(px(16.0))
+                    .rounded(p.radius_card)
+                    .bg(p.card)
+                    .border(p.line_width)
+                    .border_color(p.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(p.font_strong)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("全局会话空闲回收策略"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(p.font_small)
+                                    .text_color(p.text_2)
+                                    .child("代理会话空闲超过所选时长后自动停止后台进程释放内存；为防止进程泄漏，不设「永不停」档。"),
+                            ),
+                    )
+                    .child(idle_row),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_page(&self, tab: SettingsTab, stage_rect: Rect, cbs: &SlotCallbacks, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        const TAB_BAR_H: f32 = 44.0;
+
+        let tab_btn = |id: &'static str, target: SettingsTab, cx: &mut Context<Self>| {
+            let active = tab == target;
+            div()
+                .id(id)
+                .test_support()
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(p.radius_ctl)
+                .bg(if active { p.ink } else { p.sheet })
+                .border(p.line_width)
+                .border_color(if active { p.ink } else { p.border })
+                .text_size(p.font_small)
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(if active { p.on_ink } else { p.text_2 })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::Settings(target)), window, cx);
+                    }),
+                )
+                .child(target.title())
+        };
+
+        let tab_bar = div()
+            .id("wb-settings-tabs")
+            .h(px(TAB_BAR_H))
+            .w_full()
+            .px(px(16.0))
+            .bg(p.sheet)
+            .border_b(p.line_width)
+            .border_color(p.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(tab_btn("settings-tab-general", SettingsTab::General, cx))
+            .child(tab_btn("settings-tab-plugins", SettingsTab::Plugins, cx))
+            .child(tab_btn("settings-tab-example", SettingsTab::Example, cx));
+
+        let slot_rect = Rect {
+            x: stage_rect.x,
+            y: stage_rect.y + TAB_BAR_H,
+            w: stage_rect.w,
+            h: (stage_rect.h - TAB_BAR_H).max(80.0),
+        };
+
+        let body = match tab {
+            SettingsTab::General => self.render_settings_general(cx),
+            SettingsTab::Plugins => self.render_slot(SLOT_SETTINGS_PLUGINS, slot_rect, p.sheet_focus, cbs, window, cx),
+            SettingsTab::Example => self.render_slot(SLOT_SETTINGS_EXAMPLE, slot_rect, p.sheet_focus, cbs, window, cx),
+        };
+
+        div()
+            .id("wb-settings-page")
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_bar)
+            .child(div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden().child(body))
+            .into_any_element()
+    }
+
+    fn render_terminal_dock(&self, term_rect: Rect, term_content_rect: Rect, cbs: &SlotCallbacks, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let wb = &self.engine.workbench;
+        let is_bottom = matches!(wb.terminal_dock, TerminalDock::BottomDrawer { .. });
+        let flip_dock = if is_bottom {
+            TerminalDock::RightSplit { ratio: wb.last_right_ratio }
+        } else {
+            TerminalDock::BottomDrawer { ratio: wb.last_bottom_ratio }
+        };
+        let flip_label = if is_bottom { "切右分屏" } else { "切底抽屉" };
+        let cwd_label = wb.context.cwd.clone();
+
+        let header = div()
+            .id("wb-term-header")
+            .test_support()
+            .h(px(TERM_HEADER_HEIGHT))
+            .w_full()
+            .px(px(10.0))
+            .bg(p.well)
+            .border_b(p.line_width)
+            .border_color(p.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(div().text_size(p.font_small).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("终端"))
+                    .when_some(cwd_label, |d, cwd| {
+                        d.child(
+                            div()
+                                .text_size(p.font_small)
+                                .font_family(p.font_mono.clone())
+                                .text_color(p.text_3)
+                                .truncate()
+                                .child(cwd),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("wb-term-guard")
+                    .test_support()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(p.radius_ctl)
+                    .bg(p.card)
+                    .border(p.line_width)
+                    .border_color(p.border_strong)
+                    .text_size(p.font_small)
+                    .text_color(p.text_2)
+                    .truncate()
+                    .child("仅供你本人操作，输出不会自动发给代理"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("wb-term-flip")
+                            .label(flip_label)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let _ = this.run_shell_command(ShellCommand::SetTerminalDock(flip_dock), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("wb-term-close")
+                            .label("收起")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let _ = this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::Collapsed), window, cx);
+                            })),
+                    ),
+            );
+
+        let body = self.render_slot(SLOT_TERM, term_content_rect, p.sheet, cbs, window, cx);
+
+        let mut dock = div()
+            .id("wb-term-dock")
+            .test_support()
+            .bg(p.sheet)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .flex_shrink_0();
+
+        dock = if is_bottom {
+            dock.w_full().h(px(term_rect.h)).border_t(p.line_width).border_color(p.border)
+        } else {
+            dock.h_full().w(px(term_rect.w)).border_l(p.line_width).border_color(p.border)
+        };
+
+        dock.child(header)
+            .child(div().flex_1().min_h_0().w_full().flex().flex_col().overflow_hidden().child(body))
+            .into_any_element()
+    }
+
+    /// 供测试或探针查询当前树结构（兼容旧辅助方法）。
     pub fn tree(&self) -> &Node {
         &self.engine.tree
     }
@@ -1108,20 +1947,18 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
 
 impl<S: CoreSession + 'static> Render for FinyardApp<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 兜底同步：若测试或外部路径直接修改了 `engine.open` 而未经过 `flush_sink`，确保渲染前视图槽位就绪。
         let needs_sync = self.engine.open.values().any(|open| self.decl_host.view(open.view).is_none());
         if needs_sync {
             self.sync_decl_views(&[], window, cx);
         }
 
         let p = self.palette.clone();
-        let (panes, dividers) = self.engine.arrange();
-        let choices = self.engine.reg.choices();
+        let lay = self.engine.arrange_workbench();
 
         let weak_action = cx.weak_entity();
-        let on_pane_action: pane::PaneActionHandler = Rc::new(move |act, window, cx| {
+        let on_slot_action: pane::SlotActionHandler = Rc::new(move |act, window, cx| {
             let _ = weak_action.update(cx, |this, cx| {
-                this.handle_pane_action(act, window, cx);
+                this.handle_slot_action(act, window, cx);
             });
         });
 
@@ -1141,68 +1978,52 @@ impl<S: CoreSession + 'static> Render for FinyardApp<S> {
             });
         });
 
+        let cbs = SlotCallbacks {
+            on_action: on_slot_action,
+            on_decl_event,
+            on_confirm: on_confirm.clone(),
+        };
+
+        // 1. 主舞台内容（无铬直出）
+        let main_view = self.engine.workbench.main_view;
+        let stage_body = match main_view {
+            MainView::WorkspaceChat => self.render_slot(SLOT_CHAT, lay.stage_rect, p.sheet_focus, &cbs, window, cx),
+            MainView::NeedsQueue => self.render_slot(SLOT_NEEDS, lay.stage_rect, p.sheet_focus, &cbs, window, cx),
+            MainView::AgentManager => self.render_agent_manager_page(cx),
+            MainView::Settings(tab) => self.render_settings_page(tab, lay.stage_rect, &cbs, window, cx),
+        };
+
+        let stage_el = div()
+            .id("wb-stage")
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(p.sheet_focus)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(stage_body);
+
+        // 2. 右侧主舞台 + 可展开终端区组合
+        let is_right_term = matches!(self.engine.workbench.terminal_dock, TerminalDock::RightSplit { .. });
         let mut workspace = div()
             .id("workspace-canvas")
-            .relative()
+            .test_support()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
-            .bg(p.desk)
-            .overflow_hidden()
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if let Some((index, lr)) = this.dragging_divider {
-                    let pos = if lr {
-                        f32::from(ev.position.x)
-                    } else {
-                        (f32::from(ev.position.y) - TOP_BAR_HEIGHT).max(0.0)
-                    };
-                    let _ = this.run_shell_command(ShellCommand::Drag { index, pos }, window, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, window, cx| {
-                    if this.dragging_divider.take().is_some() {
-                        let _ = this.run_shell_command(ShellCommand::DragDone, window, cx);
-                    }
-                }),
-            );
+            .bg(p.sheet_focus)
+            .flex()
+            .overflow_hidden();
+        workspace = if is_right_term { workspace.flex_row() } else { workspace.flex_col() };
+        workspace = workspace.child(stage_el);
 
-        for (pane_id, rect) in &panes {
-            let visual = self.engine.pane_visual(*pane_id, rect);
-            let plugin_id = self.engine.panes.get(pane_id).map(String::as_str);
-            let open_view = self.engine.open.get(pane_id);
-            let decl_cache = open_view.and_then(|o| self.decl_host.view(o.view));
-            let confirm = self.engine.pane_confirm(*pane_id);
-            let pane_el = pane::render_pane(
-                PaneRenderCtx {
-                    pane_id: *pane_id,
-                    rect: *rect,
-                    focused: self.engine.focused == *pane_id,
-                    picking: self.engine.picking.contains(pane_id),
-                    plugin_id,
-                    visual: visual.as_ref(),
-                    open_view,
-                    decl_cache,
-                    confirm,
-                    choices: &choices,
-                    canvas_meta: &self.canvas_meta,
-                    palette: &p,
-                    on_action: on_pane_action.clone(),
-                    on_decl_event: on_decl_event.clone(),
-                    on_confirm: on_confirm.clone(),
-                },
-                window,
-                cx,
-            );
-            workspace = workspace.child(pane_el);
-        }
-
-        for (idx, d) in dividers.iter().enumerate() {
-            let lr = d.lr;
-            let active_drag = self.dragging_divider.is_some_and(|(i, _)| i == idx);
-            let cursor = if lr { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown };
-            let handle_bar = if lr {
+        if let (Some(term_rect), Some(term_content_rect), Some(term_div)) = (lay.term_rect, lay.term_content_rect, lay.term_divider) {
+            let lr = term_div.lr;
+            let active_drag = matches!(self.dragging, Some(DragTarget::Terminal { .. }));
+            let handle = if lr {
                 div()
                     .w(px(2.0))
                     .h(px(32.0))
@@ -1215,31 +2036,48 @@ impl<S: CoreSession + 'static> Render for FinyardApp<S> {
                     .rounded_full()
                     .bg(if active_drag { p.call } else { p.border_strong })
             };
-            workspace = workspace.child(
-                div()
-                    .id(SharedString::from(format!("divider-{idx}")))
-                    .absolute()
-                    .left(px(d.rect.x))
-                    .top(px(d.rect.y))
-                    .w(px(d.rect.w.max(4.0)))
-                    .h(px(d.rect.h.max(4.0)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(cursor)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            window.focus(&this.focus_handle, cx);
-                            this.dragging_divider = Some((idx, lr));
-                            cx.notify();
-                        }),
-                    )
-                    .child(handle_bar),
-            );
+            let mut div_el = div()
+                .id("wb-term-divider")
+                .test_support()
+                .bg(p.desk)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor(if lr { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle, cx);
+                        this.dragging = Some(DragTarget::Terminal { lr });
+                        cx.notify();
+                    }),
+                )
+                .child(handle);
+            div_el = if lr {
+                div_el.w(px(WORKBENCH_DIVIDER_SIZE)).h_full()
+            } else {
+                div_el.h(px(WORKBENCH_DIVIDER_SIZE)).w_full()
+            };
+
+            let term_el = self.render_terminal_dock(term_rect, term_content_rect, &cbs, window, cx);
+            workspace = workspace.child(div_el).child(term_el);
         }
 
+        // 3. 右侧整体（精简顶栏 + 主舞台/终端组合区）
+        let right_col = div()
+            .id("wb-right")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_top_bar(cx))
+            .child(workspace);
+
+        // 4. 根容器（左侧固定边栏 + 边栏分隔条 + 右侧主工作区）
         let mut root = div()
             .id("finyard-root")
             .track_focus(&self.focus_handle)
@@ -1249,15 +2087,61 @@ impl<S: CoreSession + 'static> Render for FinyardApp<S> {
             .font_family(p.font_family.clone())
             .text_size(p.font_size)
             .flex()
-            .flex_col()
+            .flex_row()
             .relative()
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| match this.dragging {
+                Some(DragTarget::Sidebar) => {
+                    let _ = this.run_shell_command(ShellCommand::ResizeSidebar(f32::from(ev.position.x)), window, cx);
+                }
+                Some(DragTarget::Terminal { lr }) => {
+                    let pos = if lr { f32::from(ev.position.x) } else { f32::from(ev.position.y) };
+                    let _ = this.run_shell_command(ShellCommand::DragTerminalDivider(pos), window, cx);
+                }
+                None => {}
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    if this.dragging.take().is_some() {
+                        let _ = this.run_shell_command(ShellCommand::DragDone, window, cx);
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.handle_key_name(&ev.keystroke.key, window, cx) {
                     cx.stop_propagation();
                 }
-            }))
-            .child(self.render_top_bar(cx))
-            .child(workspace);
+            }));
+
+        if let (Some(sb_rect), Some(sb_slot_rect)) = (lay.sidebar_rect, lay.sidebar_slot_rect) {
+            let active_sb = matches!(self.dragging, Some(DragTarget::Sidebar));
+            let sidebar_el = self.render_sidebar(sb_rect, sb_slot_rect, &cbs, window, cx);
+            let sb_divider = div()
+                .id("wb-sidebar-divider")
+                .test_support()
+                .w(px(WORKBENCH_DIVIDER_SIZE))
+                .h_full()
+                .flex_shrink_0()
+                .bg(p.desk)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus_handle, cx);
+                        this.dragging = Some(DragTarget::Sidebar);
+                        cx.notify();
+                    }),
+                )
+                .child(div().w(px(2.0)).h(px(32.0)).rounded_full().bg(if active_sb { p.call } else { p.border_strong }));
+            root = root.child(sidebar_el).child(sb_divider);
+        }
+
+        root = root.child(right_col);
 
         if let Some(toast_stack) = widgets::render_notices(&self.notices, &p, on_notice_close) {
             root = root.child(toast_stack);

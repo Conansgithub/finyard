@@ -73,12 +73,16 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(exe: &Path, home: &Path, winsize: &str, limit: Duration) -> Result<Session, String> {
+    pub fn start(exe: &Path, home: &Path, default_winsize: &str, limit: Duration) -> Result<Session, String> {
         let display = crate::cg::test_display();
+        let winsize = std::env::var("FINYARD_PROBE_WINSIZE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_winsize.to_string());
         let mut child = Command::new(exe)
             .env("FINYARD_HOME", home)
             .env("FINYARD_TEST_DISPLAY", &display)
-            .env("FINYARD_PROBE_WINSIZE", winsize)
+            .env("FINYARD_PROBE_WINSIZE", &winsize)
             .env("FINYARD_CONTROL", "1")
             .env("FINYARD_CANVAS_TRACE", "1")
             .stdin(Stdio::piped())

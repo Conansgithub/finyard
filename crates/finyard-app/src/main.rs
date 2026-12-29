@@ -11,8 +11,8 @@ use finyard_app::{FinyardApp, ShellOptions, control, macos, virtual_display};
 use finyard_core::log::log;
 use finyard_core::plugins::{self, Plugins};
 use finyard_core::{home, lock};
-use finyard_shell::layout::{self, default_layout};
 use finyard_shell::session::LocalSession;
+use finyard_shell::workbench;
 use gpui_kit::{AppContext, Entity, TaskExt};
 
 /// 内置插件目录：主程序旁边的 `plugins/`；装成 .app 后在 `Contents/Resources/plugins/`。
@@ -79,7 +79,6 @@ fn run(root: PathBuf, no_builtin: bool) -> Result<(), Box<dyn std::error::Error>
     let exe_dir = std::env::current_exe()?.canonicalize()?.parent().map(PathBuf::from).unwrap_or_default();
 
     let control_on = std::env::var("FINYARD_CONTROL").is_ok_and(|v| v == "1");
-    let builtin_used = builtin.clone();
     let (plugs, events) = Plugins::start(plugins::Config {
         root: root.clone(),
         watcher: exe_dir.join("finyard-watcher"),
@@ -90,7 +89,10 @@ fn run(root: PathBuf, no_builtin: bool) -> Result<(), Box<dyn std::error::Error>
     })?;
 
     let theme = plugs.theme().clone();
-    let loaded = layout::load_layout_with_status(&root, default_layout(builtin_used.as_deref()));
+    let loaded = workbench::load_workbench_with_status(&root);
+    if loaded.migrated_from_v1 {
+        log("检测到旧版 v1 layout.json，已静默平滑迁入固定工作台配置");
+    }
     let persist_layout = !loaded.stuck;
     let init_notice = loaded.notice;
     let saved = loaded.saved;

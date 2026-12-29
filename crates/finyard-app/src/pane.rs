@@ -1,11 +1,11 @@
-//! 分区渲染：标题栏、插件选择器、12 态插件状态卡片与完整声明式视图宿主。
+//! 无铬槽位宿主渲染：运行态全幅直出声明式视图，异常/加载态居中渲染克制的状态恢复卡，
+//! 并保留槽位级确认弹窗与焦点切换通知。
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use finyard_core::plugins::Action;
 use finyard_shell::confirm::ConfirmSpec;
-use finyard_shell::layout::Rect;
 use finyard_shell::sink::DeclOpenView;
 use finyard_shell::wire::{PaneStatus, PaneVisual};
 use gpui_kit::component::Sizable;
@@ -18,36 +18,28 @@ use crate::decl::{self, DeclEventHandler, DeclRenderCtx, ViewDeclCache};
 use crate::theme::ThemePalette;
 use crate::widgets::{ConfirmHandler, render_confirm_modal};
 
-/// 分区交互事件统一回流到 `FinyardApp`。
+/// 槽位交互事件统一回流到 `FinyardApp`。
 #[derive(Clone, Debug)]
-pub enum PaneAction {
+pub enum SlotAction {
     Focus(u64),
-    TogglePicker(u64),
-    PickPlugin { pane: u64, plugin_id: String },
-    ClearPane(u64),
-    Split { pane: u64, lr: bool },
-    Close(u64),
-    EnableFromPane { pane: u64, plugin_id: String },
+    EnableFromSlot { slot: u64, plugin_id: String },
     PluginAction { action: Action, plugin_id: String },
 }
 
-pub type PaneActionHandler = Rc<dyn Fn(PaneAction, &mut Window, &mut App)>;
+pub type SlotActionHandler = Rc<dyn Fn(SlotAction, &mut Window, &mut App)>;
 
-/// 渲染单个分区所需的只读快照视图参数。
-pub struct PaneRenderCtx<'a> {
-    pub pane_id: u64,
-    pub rect: Rect,
-    pub focused: bool,
-    pub picking: bool,
+/// 渲染单个无铬逻辑槽位所需的只读上下文。
+pub struct SlotRenderCtx<'a> {
+    pub slot_id: u64,
     pub plugin_id: Option<&'a str>,
     pub visual: Option<&'a PaneVisual>,
     pub open_view: Option<&'a DeclOpenView>,
     pub decl_cache: Option<&'a ViewDeclCache>,
     pub confirm: Option<&'a ConfirmSpec>,
-    pub choices: &'a [(String, String)],
     pub canvas_meta: &'a HashMap<(u64, String), CanvasSummary>,
     pub palette: &'a ThemePalette,
-    pub on_action: PaneActionHandler,
+    pub bg: Hsla,
+    pub on_action: SlotActionHandler,
     pub on_decl_event: DeclEventHandler,
     pub on_confirm: ConfirmHandler,
 }
@@ -74,315 +66,99 @@ fn status_label(mark: PaneStatus) -> &'static str {
     }
 }
 
-/// 渲染完整分区容器（含精确布局定位、标题栏、主体内容与分区级确认框）。
-pub fn render_pane(ctx: PaneRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let id = ctx.pane_id;
+/// 无铬槽位宿主渲染：
+/// - 运行态（`ui_code == 1`）彻底不渲染旧版 32px 窗格标题栏与「重启/停用/左右/上下/×/插件切换器」；
+/// - 非运行态（加载中 / 未就绪 / 无响应 / 崩溃 / 已停用 / 太窄）在槽位居中展示克制的 [`render_status_card`]；
+/// - 存在确认框时叠加槽位级 [`render_confirm_modal`]。
+pub fn render_slot_body(ctx: SlotRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let id = ctx.slot_id;
     let p = ctx.palette;
-    let sheet_bg = if ctx.focused { p.sheet_focus } else { p.sheet };
-    let border_col = if ctx.focused { p.call } else { p.border };
-    let border_w = if ctx.focused { p.edge_width } else { p.line_width };
-
-    let title_text = ctx
-        .visual
-        .map(|v| v.title.clone())
-        .or_else(|| ctx.plugin_id.map(str::to_string))
-        .unwrap_or_else(|| format!("空分区 #{id}"));
-
     let on_focus = ctx.on_action.clone();
-    let on_toggle_picker = ctx.on_action.clone();
-    let on_split_lr = ctx.on_action.clone();
-    let on_split_tb = ctx.on_action.clone();
-    let on_close = ctx.on_action.clone();
 
-    let running_pid = ctx.visual.filter(|v| v.ui_code == 1 && !ctx.picking).and(ctx.plugin_id).map(str::to_string);
-
-    let mut right_controls = div().flex().flex_row().items_center().gap(px(4.0));
-    if let Some(pid) = running_pid {
-        let on_restart = ctx.on_action.clone();
-        let on_disable = ctx.on_action.clone();
-        let pid_r = pid.clone();
-        let pid_d = pid;
-        right_controls = right_controls
-            .child(
-                Button::new(SharedString::from(format!("pane-{id}-restart")))
-                    .label("重启")
-                    .xsmall()
-                    .ghost()
-                    .on_click(move |_, window, cx| {
-                        on_restart(
-                            PaneAction::PluginAction {
-                                action: Action::Restart,
-                                plugin_id: pid_r.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }),
-            )
-            .child(
-                Button::new(SharedString::from(format!("pane-{id}-disable")))
-                    .label("停用")
-                    .xsmall()
-                    .ghost()
-                    .on_click(move |_, window, cx| {
-                        on_disable(
-                            PaneAction::PluginAction {
-                                action: Action::Disable,
-                                plugin_id: pid_d.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }),
-            );
-    }
-    right_controls = right_controls
-        .child(
-            Button::new(SharedString::from(format!("pane-{id}-split-lr")))
-                .label("左右")
-                .xsmall()
-                .ghost()
-                .on_click(move |_, window, cx| {
-                    on_split_lr(PaneAction::Split { pane: id, lr: true }, window, cx);
-                }),
-        )
-        .child(
-            Button::new(SharedString::from(format!("pane-{id}-split-tb")))
-                .label("上下")
-                .xsmall()
-                .ghost()
-                .on_click(move |_, window, cx| {
-                    on_split_tb(PaneAction::Split { pane: id, lr: false }, window, cx);
-                }),
-        )
-        .child(
-            Button::new(SharedString::from(format!("pane-{id}-close")))
-                .label("×")
-                .xsmall()
-                .ghost()
-                .on_click(move |_, window, cx| {
-                    on_close(PaneAction::Close(id), window, cx);
-                }),
-        );
-
-    let mut header = div()
-        .id(SharedString::from(format!("pane-{id}-header")))
-        .h(p.title_bar_height)
-        .w_full()
-        .px(px(8.0))
-        .bg(if ctx.focused { p.card } else { p.well })
-        .border_b(p.line_width)
-        .border_color(p.border)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded_full()
-                        .bg(ctx.visual.map(|v| status_color(v.mark, p)).unwrap_or(p.text_3)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("pane-{id}-picker")))
-                        .label(title_text)
-                        .xsmall()
-                        .ghost()
-                        .on_click(move |_, window, cx| {
-                            on_toggle_picker(PaneAction::TogglePicker(id), window, cx);
-                        }),
-                )
-                .when_some(ctx.visual, |d, v| {
-                    d.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(p.radius_ctl)
-                            .bg(p.well)
-                            .text_size(p.font_small)
-                            .text_color(status_color(v.mark, p))
-                            .child(status_label(v.mark)),
-                    )
-                }),
-        )
-        .child(right_controls);
-
-    if ctx.focused {
-        header = header.border_b(p.line_width).border_color(p.border_strong);
-    }
-
-    let body = if ctx.picking || ctx.plugin_id.is_none() {
-        render_picker_panel(&ctx)
-    } else if let Some(visual) = ctx.visual {
+    let body = if let Some(visual) = ctx.visual {
         if visual.ui_code == 1 {
             render_running_decl(&ctx, visual, window, cx)
         } else {
             render_status_card(&ctx, visual)
         }
     } else {
-        render_picker_panel(&ctx)
+        render_loading_card(&ctx)
     };
 
     let mut container = div()
-        .id(SharedString::from(format!("pane-{id}")))
-        .absolute()
-        .left(px(ctx.rect.x))
-        .top(px(ctx.rect.y))
-        .w(px(ctx.rect.w.max(1.0)))
-        .h(px(ctx.rect.h.max(1.0)))
-        .bg(sheet_bg)
-        .border(border_w)
-        .border_color(border_col)
-        .rounded(p.radius_card)
-        .overflow_hidden()
+        .id(SharedString::from(format!("slot-{id}")))
+        .relative()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .bg(ctx.bg)
         .flex()
         .flex_col()
+        .overflow_hidden()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_focus(PaneAction::Focus(id), window, cx);
+            on_focus(SlotAction::Focus(id), window, cx);
         })
-        .child(header)
-        .child(div().relative().flex_1().min_h_0().w_full().overflow_hidden().child(body));
+        .child(body);
 
     if let Some(cf) = ctx.confirm {
-        container = container.child(render_confirm_modal(cf, &format!("pane-{id}-confirm"), p, ctx.on_confirm.clone()));
+        container = container.child(render_confirm_modal(cf, &format!("slot-{id}-confirm"), p, ctx.on_confirm.clone()));
     }
 
     container.into_any_element()
 }
 
-fn render_picker_panel(ctx: &PaneRenderCtx<'_>) -> AnyElement {
+fn render_loading_card(ctx: &SlotRenderCtx<'_>) -> AnyElement {
     let p = ctx.palette;
-    let id = ctx.pane_id;
-
-    let mut list = div().flex().flex_col().gap(px(6.0)).w_full();
-    if ctx.choices.is_empty() {
-        list = list.child(
+    let id = ctx.slot_id;
+    let pid = ctx.plugin_id.unwrap_or("");
+    div()
+        .id(SharedString::from(format!("slot-{id}-loading")))
+        .size_full()
+        .p(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
             div()
-                .p(px(12.0))
+                .w(px(320.0))
+                .max_w_full()
+                .p(px(14.0))
                 .rounded(p.radius_card)
-                .bg(p.well)
-                .text_size(p.font_size)
-                .text_color(p.text_2)
-                .child("暂无可放入分区的界面插件，可点击右上角切换或启用内置插件。"),
-        );
-    } else {
-        for (pid, name) in ctx.choices {
-            let active = ctx.plugin_id == Some(pid.as_str());
-            let action_cb = ctx.on_action.clone();
-            let pid_owned = pid.clone();
-            let label = if name.is_empty() { pid.clone() } else { name.clone() };
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("pane-{id}-choice-{pid}")))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(p.radius_ctl)
-                    .bg(if active { p.well } else { p.card })
-                    .border(p.line_width)
-                    .border_color(if active { p.call } else { p.border })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        action_cb(
-                            PaneAction::PickPlugin {
-                                pane: id,
-                                plugin_id: pid_owned.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_size(p.font_size).font_weight(FontWeight::MEDIUM).text_color(p.text).child(label))
-                            .child(
-                                div()
-                                    .text_size(p.font_small)
-                                    .font_family(p.font_mono.clone())
-                                    .text_color(p.text_3)
-                                    .child(pid.clone()),
-                            ),
-                    )
-                    .when(active, |d| d.child(div().text_size(p.font_small).text_color(p.call).child("当前"))),
-            );
-        }
-    }
-
-    let mut header_row = div().flex().flex_row().items_center().justify_between().child(
-        div()
-            .text_size(p.font_strong)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text)
-            .child("选择放入此分区的插件"),
-    );
-
-    if ctx.plugin_id.is_some() {
-        let cancel_cb = ctx.on_action.clone();
-        let clear_cb = ctx.on_action.clone();
-        header_row = header_row.child(
-            div()
+                .bg(p.card)
+                .border(p.line_width)
+                .border_color(p.border)
                 .flex()
-                .flex_row()
+                .flex_col()
                 .gap(px(6.0))
                 .child(
-                    Button::new(SharedString::from(format!("pane-{id}-clear")))
-                        .label("清空")
-                        .xsmall()
-                        .outline()
-                        .on_click(move |_, window, cx| {
-                            clear_cb(PaneAction::ClearPane(id), window, cx);
-                        }),
+                    div()
+                        .text_size(p.font_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child("正在加载视图…"),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("pane-{id}-picker-cancel")))
-                        .label("返回")
-                        .xsmall()
-                        .ghost()
-                        .on_click(move |_, window, cx| {
-                            cancel_cb(PaneAction::TogglePicker(id), window, cx);
-                        }),
-                ),
-        );
-    }
-
-    div()
-        .id(SharedString::from(format!("pane-{id}-picker-panel")))
-        .size_full()
-        .p(px(14.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(header_row)
-        .child(list)
+                .when(!pid.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(p.font_small)
+                            .font_family(p.font_mono.clone())
+                            .text_color(p.text_3)
+                            .child(pid.to_string()),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
-/// 12 态插件状态卡片（涵盖 `ui_code` 2..=9：界面错误、分区过窄、启动中、无响应、已停用、异常、不可用/无界面、待启用/清单错/重名）。
-fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElement {
+/// 克制的状态恢复卡（涵盖加载中 / 未就绪 / 无响应 / 崩溃 / 已停用 / 太窄）。
+pub fn render_status_card(ctx: &SlotRenderCtx<'_>, visual: &PaneVisual) -> AnyElement {
     let p = ctx.palette;
-    let id = ctx.pane_id;
+    let id = ctx.slot_id;
     let pid = ctx.plugin_id.unwrap_or("");
     let accent = if visual.bad { p.alert } else { status_color(visual.mark, p) };
     let head = if visual.head.is_empty() {
         match visual.ui_code {
-            3 => "分区太小".to_string(),
+            3 => "当前区域过窄".to_string(),
             _ => status_label(visual.mark).to_string(),
         }
     } else {
@@ -395,18 +171,18 @@ fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElemen
         let pid_owned = pid.to_string();
         let primary_label = visual.primary.clone();
         let is_enable = primary_label == "启用";
-        let mut btn = Button::new(SharedString::from(format!("pane-{id}-primary-action")))
+        let mut btn = Button::new(SharedString::from(format!("slot-{id}-primary-action")))
             .label(primary_label)
             .small();
         btn = if visual.bad { btn.danger() } else { btn.primary() };
         btn = btn.on_click(move |_, window, cx| {
             let act = if is_enable {
-                PaneAction::EnableFromPane {
-                    pane: id,
+                SlotAction::EnableFromSlot {
+                    slot: id,
                     plugin_id: pid_owned.clone(),
                 }
             } else {
-                PaneAction::PluginAction {
+                SlotAction::PluginAction {
                     action: Action::Restart,
                     plugin_id: pid_owned.clone(),
                 }
@@ -420,32 +196,19 @@ fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElemen
         let cb = ctx.on_action.clone();
         let pid_owned = pid.to_string();
         actions = actions.child(
-            Button::new(SharedString::from(format!("pane-{id}-disable-action")))
+            Button::new(SharedString::from(format!("slot-{id}-disable-action")))
                 .label("停用")
                 .small()
                 .outline()
                 .on_click(move |_, window, cx| {
                     cb(
-                        PaneAction::PluginAction {
+                        SlotAction::PluginAction {
                             action: Action::Disable,
                             plugin_id: pid_owned.clone(),
                         },
                         window,
                         cx,
                     );
-                }),
-        );
-    }
-
-    if matches!(visual.ui_code, 8 | 9) {
-        let cb = ctx.on_action.clone();
-        actions = actions.child(
-            Button::new(SharedString::from(format!("pane-{id}-swap-action")))
-                .label("换一个插件")
-                .small()
-                .outline()
-                .on_click(move |_, window, cx| {
-                    cb(PaneAction::TogglePicker(id), window, cx);
                 }),
         );
     }
@@ -458,7 +221,7 @@ fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElemen
         .justify_center()
         .child(
             div()
-                .id(SharedString::from(format!("pane-{id}-state-card")))
+                .id(SharedString::from(format!("slot-{id}-state-card")))
                 .w(px(360.0))
                 .max_w_full()
                 .p(px(16.0))
@@ -492,9 +255,8 @@ fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElemen
                                 .rounded(p.radius_ctl)
                                 .bg(p.well)
                                 .text_size(p.font_small)
-                                .font_family(p.font_mono.clone())
-                                .text_color(p.text_3)
-                                .child(format!("state #{}", visual.ui_code)),
+                                .text_color(status_color(visual.mark, p))
+                                .child(status_label(visual.mark)),
                         ),
                 )
                 .when(!visual.note.is_empty(), |d| {
@@ -522,13 +284,13 @@ fn render_status_card(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual) -> AnyElemen
         .into_any_element()
 }
 
-/// 运行态声明式视图渲染：直接委托 `crate::decl` 完整渲染全部 23 种非画布原语与第 24 种 `canvas` 占位。
-fn render_running_decl(ctx: &PaneRenderCtx<'_>, visual: &PaneVisual, window: &mut Window, cx: &mut App) -> AnyElement {
+/// 运行态声明式视图无铬直出渲染。
+fn render_running_decl(ctx: &SlotRenderCtx<'_>, visual: &PaneVisual, window: &mut Window, cx: &mut App) -> AnyElement {
     let (Some(open), Some(cache)) = (ctx.open_view, ctx.decl_cache) else {
         return render_status_card(ctx, visual);
     };
     let dctx = DeclRenderCtx {
-        pane_id: ctx.pane_id,
+        pane_id: ctx.slot_id,
         open,
         cache,
         palette: ctx.palette,

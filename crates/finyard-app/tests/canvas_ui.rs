@@ -10,7 +10,7 @@
 //! 6. 画布离树、切走插件/关闭视图与退出路径下旧 `RenderImage` 100% 释放；
 //! 7. 唤醒链路 `clear_woken` 与控制协议 `Type`/`Key` 直通画布转发。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,10 +26,10 @@ use finyard_core::proto::{HostMsg, PluginMsg};
 use finyard_shell::canvas::{BoardState, Meter, PixelStrip};
 use finyard_shell::control::ControlCommand;
 use finyard_shell::decl_state::{DeclViewState, PenState};
-use finyard_shell::layout::{Node, Saved};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{CanvasFrameCommit, DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
+use finyard_shell::workbench::{SLOT_CHAT, SLOT_TERM, TerminalDock, WorkbenchSaved};
 use gpui_kit::base::Root;
 use gpui_kit::component::input::Enter;
 use gpui_kit::test::TestWindowExt;
@@ -150,14 +150,12 @@ impl CoreSession for MockSession {
     }
 }
 
-fn default_saved() -> Saved {
-    Saved {
+fn default_saved() -> WorkbenchSaved {
+    WorkbenchSaved {
         window: (1200.0, 800.0),
-        tree: Node::Leaf(0),
-        focused: 0,
-        panes: BTreeMap::new(),
-        id: "canvas-test-layout".into(),
-        next_pane: 1,
+        sidebar_collapsed: true,
+        terminal_dock: TerminalDock::BottomDrawer { ratio: 0.65 },
+        ..WorkbenchSaved::default()
     }
 }
 
@@ -297,7 +295,7 @@ fn term_tree() -> Value {
 #[gpui_kit::test]
 fn shm_strip_merge_bgra_swizzle_and_200_frame_zero_leak(cx: &mut TestAppContext) {
     let (window, app, _session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1000.0), px(700.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 10, &term_tree());
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 10, &term_tree());
 
     // 首帧：160x64（4 行，每行 16px），第 0 行纯红偏青 RGBA(255,10,20,255)，第 1 行偏蓝 RGBA(30,40,250,255)
     let w = 160u32;
@@ -392,7 +390,7 @@ fn shm_strip_merge_bgra_swizzle_and_200_frame_zero_leak(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn canvas_dynamic_layout_resize_reports_geom_and_deduplicates(cx: &mut TestAppContext) {
     let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1200.0), px(800.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 20, &term_tree());
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 20, &term_tree());
 
     // 连续多帧静止渲染，几何只应上报 1 次（去重防抖且无重入）
     cx.update_window(window.into(), |_, window, cx| {
@@ -405,13 +403,14 @@ fn canvas_dynamic_layout_resize_reports_geom_and_deduplicates(cx: &mut TestAppCo
     assert_eq!(geoms_initial.len(), 1, "首次布局应立即上报 1 次 CanvasGeom，不应重复发送: {geoms_initial:?}");
     let (v, ref name, w1, h1, scale1) = geoms_initial[0];
     assert_eq!((v, name.as_str()), (20, "screen"));
-    assert!(w1 > 800 && h1 > 500, "首次画布物理尺寸应合理: {w1}x{h1} @ {scale1}");
+    assert!(w1 > 800 && h1 > 300, "首次画布物理尺寸应合理: {w1}x{h1} @ {scale1}");
     let _ = session.take_sent();
 
-    // 左右分屏使 0 号分区宽度减半 -> 独立帧完成布局与 defer 上报后，刷新合并队列应发出新的更窄 CanvasGeom
+    // 从底抽屉切到右分屏使终端画布变窄变高 -> 独立帧完成布局与 defer 上报后，刷新合并队列应发出新的 CanvasGeom
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.run_shell_command(ShellCommand::Split { pane: 0, lr: true }, window, cx).unwrap();
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::RightSplit { ratio: 0.40 }), window, cx)
+                .unwrap();
         });
         window.render_frame(cx);
     })
@@ -424,11 +423,11 @@ fn canvas_dynamic_layout_resize_reports_geom_and_deduplicates(cx: &mut TestAppCo
     })
     .unwrap();
 
-    let geoms_after_split = session.sent_geoms();
-    assert_eq!(geoms_after_split.len(), 1, "分屏变窄后刷新合并队列应发送新几何: {geoms_after_split:?}");
-    let (_, _, w2, h2, _) = geoms_after_split[0];
-    assert!(w2 < w1, "左右分屏后画布宽度应显著缩小: {w2} < {w1}");
-    assert!((h2 as i32 - h1 as i32).abs() <= 4, "左右分屏后画布高度应基本不变: {h2} vs {h1}");
+    let geoms_after_switch = session.sent_geoms();
+    assert_eq!(geoms_after_switch.len(), 1, "切到右分屏后刷新合并队列应发送新几何: {geoms_after_switch:?}");
+    let (_, _, w2, h2, _) = geoms_after_switch[0];
+    assert!(w2 < w1, "从底抽屉切右分屏后画布宽度应显著缩小: {w2} < {w1}");
+    assert!(h2 > h1, "从底抽屉切右分屏后画布高度应显著增大: {h2} > {h1}");
 }
 
 #[gpui_kit::test]
@@ -455,7 +454,13 @@ fn canvas_focus_keys_ctrl_combos_and_isolation_from_input_and_confirm(cx: &mut T
             { "type": "canvas", "key": "screen", "focus": true }
         ]
     });
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 30, &mixed_tree);
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::Focus(SLOT_TERM), window, cx).unwrap();
+        });
+    })
+    .unwrap();
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 30, &mixed_tree);
 
     // 验证自动聚焦并发送 focus:[true, "screen"]
     let focus_events: Vec<_> = session.sent_callbacks().into_iter().filter(|(_, name, _)| name == "focus").collect();
@@ -629,7 +634,7 @@ fn canvas_focus_keys_ctrl_combos_and_isolation_from_input_and_confirm(cx: &mut T
     })
     .unwrap();
 
-    assert!(cx.read(|cx| app.read(cx).engine.pane_confirm(0).is_some()), "确认框应已打开");
+    assert!(cx.read(|cx| app.read(cx).engine.pane_confirm(SLOT_TERM).is_some()), "确认框应已打开");
     let _ = session.take_sent();
 
     // 确认框打开状态下按 Escape -> 应回答确认框（cancel=0），绝不发 key:escape 给画布
@@ -640,7 +645,7 @@ fn canvas_focus_keys_ctrl_combos_and_isolation_from_input_and_confirm(cx: &mut T
     })
     .unwrap();
 
-    assert!(cx.read(|cx| app.read(cx).engine.pane_confirm(0).is_none()), "Esc 应干净关闭确认框");
+    assert!(cx.read(|cx| app.read(cx).engine.pane_confirm(SLOT_TERM).is_none()), "Esc 应干净关闭确认框");
     let sent_after_esc = session.take_sent();
     assert!(
         sent_after_esc
@@ -669,7 +674,13 @@ fn canvas_focus_keys_ctrl_combos_and_isolation_from_input_and_confirm(cx: &mut T
 #[gpui_kit::test]
 fn canvas_chinese_ime_composition_and_commit_with_cursor_bounds(cx: &mut TestAppContext) {
     let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1000.0), px(700.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 40, &term_tree());
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::Focus(SLOT_TERM), window, cx).unwrap();
+        });
+    })
+    .unwrap();
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 40, &term_tree());
     let _ = session.take_sent();
 
     // 推送一帧含终端光标坐标（PenState）的提交
@@ -750,13 +761,22 @@ fn canvas_chinese_ime_composition_and_commit_with_cursor_bounds(cx: &mut TestApp
 #[gpui_kit::test]
 fn canvas_mouse_click_drag_motion_and_wheel_coordinate_mapping(cx: &mut TestAppContext) {
     let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1000.0), px(700.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 50, &term_tree());
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::Focus(SLOT_TERM), window, cx).unwrap();
+        });
+    })
+    .unwrap();
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 50, &term_tree());
     let _ = session.take_sent();
 
     let canvas_bounds = cx
         .update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.try_find(decl_element_id(0, "canvas", "screen")).expect("应能定位到画布容器").bounds()
+            window
+                .try_find(decl_element_id(SLOT_TERM, "canvas", "screen"))
+                .expect("应能定位到画布容器")
+                .bounds()
         })
         .unwrap();
 
@@ -899,7 +919,7 @@ fn canvas_mouse_click_drag_motion_and_wheel_coordinate_mapping(cx: &mut TestAppC
 #[gpui_kit::test]
 fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppContext) {
     let (window, app, _session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1000.0), px(700.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 60, &term_tree());
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 60, &term_tree());
 
     // 推 5 帧 -> live_images == 1
     cx.update_window(window.into(), |_, window, cx| {
@@ -931,7 +951,7 @@ fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppCon
     // 场景 1：插件把画布节点从树里移除 -> 立即释放旧 RenderImage，live_images 归 0
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            let open = this.engine.open.get_mut(&0).unwrap();
+            let open = this.engine.open.get_mut(&SLOT_TERM).unwrap();
             open.decl
                 .apply_tree(&json!({
                     "type": "page",
@@ -947,7 +967,7 @@ fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppCon
     assert_eq!(cx.read(|cx| app.read(cx).canvas_metrics().live_images()), 0, "画布离树后必须释放纹理");
 
     // 场景 2：切走插件/关闭视图 -> DeclHost::gc 释放该视图全部画布纹理
-    mount_canvas_view(&app, window, cx, 0, "finyard.ssh", 61, &term_tree());
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.ssh", 61, &term_tree());
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.decl_host
@@ -974,7 +994,7 @@ fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppCon
 
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.open.remove(&0);
+            this.engine.open.remove(&SLOT_TERM);
             this.sync_decl_views(&[], window, cx);
         });
         window.render_frame(cx);
@@ -985,7 +1005,7 @@ fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppCon
     assert_eq!(m.images_created, m.images_dropped);
 
     // 场景 3：应用退出路径 `release_all_canvases` 全量清空
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 62, &term_tree());
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 62, &term_tree());
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.decl_host
@@ -1016,7 +1036,13 @@ fn canvas_texture_release_on_plugin_swap_remove_and_shutdown(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn control_type_and_key_forward_directly_to_focused_canvas(cx: &mut TestAppContext) {
     let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(900.0), px(640.0)));
-    mount_canvas_view(&app, window, cx, 0, "finyard.term", 70, &term_tree());
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::Focus(SLOT_TERM), window, cx).unwrap();
+        });
+    })
+    .unwrap();
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 70, &term_tree());
     let _ = session.take_sent();
 
     cx.update_window(window.into(), |_, window, cx| {
@@ -1043,35 +1069,37 @@ fn control_type_and_key_forward_directly_to_focused_canvas(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: &mut TestAppContext) {
-    // 复现真实闪退现场：双分屏中 0 号分区（插件管理）持焦点，1 号分区（终端）持共享内存画布；
-    // 左键点击非焦点分区的画布时，ShellCommand::Focus 触发 flush_sink -> sync_decl_views，
+    // 复现真实闪退现场：固定工作台中主舞台 SLOT_CHAT 持焦点，右侧分屏终端 SLOT_TERM 持共享内存画布；
+    // 左键/右键点击非焦点终端画布时，ShellCommand::Focus 触发 flush_sink -> sync_decl_views，
     // 绝不能对正在处理事件的 CanvasSurface 发生 GPUI double_lease_panic。
     let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1200.0), px(780.0)));
 
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.reg.recs.insert("manager".into(), plugin_record("finyard.manager", "插件管理"));
-            this.engine.reg.gens.insert("finyard.manager".into(), 0);
-            this.engine.panes.insert(0, "finyard.manager".into());
-            this.run_shell_command(ShellCommand::Split { pane: 0, lr: true }, window, cx).unwrap();
-            assert_eq!(this.engine.focused, 0, "分屏后焦点应仍在左侧 0 号分区");
+            this.engine.reg.recs.insert("chat".into(), plugin_record("finyard.chat", "对话"));
+            this.engine.reg.gens.insert("finyard.chat".into(), 0);
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::RightSplit { ratio: 0.45 }), window, cx)
+                .unwrap();
+            this.run_shell_command(ShellCommand::Focus(SLOT_CHAT), window, cx).unwrap();
+            assert_eq!(this.engine.focused, SLOT_CHAT, "点击前焦点应保持在主舞台 SLOT_CHAT");
         });
         window.render_frame(cx);
     })
     .unwrap();
 
-    // 在右侧非焦点 1 号分区挂载终端画布视图，保持焦点在 0 号分区
-    mount_canvas_view(&app, window, cx, 1, "finyard.term", 80, &term_tree());
+    // 在右侧非焦点终端槽位 SLOT_TERM 挂载终端画布视图，保持焦点在 SLOT_CHAT
+    mount_canvas_view(&app, window, cx, SLOT_TERM, "finyard.term", 80, &term_tree());
     cx.read(|cx| {
-        assert_eq!(app.read(cx).engine.focused, 0, "点击前焦点应保持在 0 号分区");
+        assert_eq!(app.read(cx).engine.focused, SLOT_CHAT, "点击前焦点应保持在 SLOT_CHAT");
     });
     let _ = session.take_sent();
 
-    // 真实派发左键按下/抬起、右键按下/抬起、滚轮、组合键与 IME 文本到非焦点分区的画布元素
     let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
     let canvas_center = vcx.update(|window, cx| {
         window.render_frame(cx);
-        let snap = window.try_find(decl_element_id(1, "canvas", "screen")).expect("应渲染右侧 1 号分区的画布");
+        let snap = window
+            .try_find(decl_element_id(SLOT_TERM, "canvas", "screen"))
+            .expect("应渲染右侧终端槽位的画布");
         let b = snap.bounds();
         point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5)
     });
@@ -1082,7 +1110,7 @@ fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: 
 
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert_eq!(app.read(cx).engine.focused, 1, "左键点击右侧画布后焦点应切换至 1 号分区");
+        assert_eq!(app.read(cx).engine.focused, SLOT_TERM, "左键点击右侧画布后焦点应切换至 SLOT_TERM");
         assert!(
             app.read(cx)
                 .decl_host
@@ -1110,10 +1138,10 @@ fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: 
         "切入画布后应通知插件 focus:[true, screen]: {cbs:?}"
     );
 
-    // 切回 0 号分区后，验证中键/右键点击与键盘/滚轮同样不会触发重入崩溃
+    // 切回主舞台 SLOT_CHAT 后，验证右键点击与键盘同样不会触发重入崩溃
     vcx.update(|window, cx| {
         app.update(cx, |this, cx| {
-            this.run_shell_command(ShellCommand::Focus(0), window, cx).unwrap();
+            this.run_shell_command(ShellCommand::Focus(SLOT_CHAT), window, cx).unwrap();
         });
         window.render_frame(cx);
     });
@@ -1127,7 +1155,7 @@ fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: 
 
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert_eq!(app.read(cx).engine.focused, 1, "右键点击右侧画布同样应平滑切换焦点至 1 号分区");
+        assert_eq!(app.read(cx).engine.focused, SLOT_TERM, "右键点击右侧画布同样应平滑切换焦点至 SLOT_TERM");
     });
 
     let cbs2 = session.sent_callbacks();

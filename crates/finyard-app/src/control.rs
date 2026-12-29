@@ -7,10 +7,14 @@ use std::io::Write;
 use std::sync::mpsc;
 
 use finyard_shell::closing::Target;
-use finyard_shell::control::{self, ControlCommand, format_fds, format_mem, format_notice_lines, format_panes, format_status_lines, format_threads};
+use finyard_shell::control::{
+    self, ControlCommand, SidebarAction, format_fds, format_mem, format_notice_lines, format_panes, format_status_lines, format_threads,
+};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::ShellCommand;
+use finyard_shell::workbench::SLOT_TERM;
 use gpui_kit::{Context, Window};
+use serde_json::json;
 
 use crate::app::FinyardApp;
 
@@ -58,6 +62,17 @@ pub fn spawn_stdin_channel() -> mpsc::Receiver<(ControlCommand, mpsc::Sender<Res
     rx
 }
 
+/// 查找可接收 `Type`/`Key` 直通输入的活跃画布（优先焦点槽位，其次展开态终端槽位）。
+fn active_canvas_target<S: CoreSession + 'static>(app: &FinyardApp<S>) -> Option<(u64, String)> {
+    let pick = |slot: u64| {
+        app.engine
+            .open
+            .get(&slot)
+            .and_then(|open| open.decl.canvases().into_iter().find(|(_, _, here)| *here).map(|(k, _, _)| (open.view, k)))
+    };
+    pick(app.engine.focused).or_else(|| app.engine.workbench.terminal_dock.is_open().then(|| pick(SLOT_TERM)).flatten())
+}
+
 /// 在 GPUI 窗口上下文中执行一条控制协议命令并返回结构化响应正文。
 pub fn dispatch<S: CoreSession + 'static>(
     app: &mut FinyardApp<S>,
@@ -86,10 +101,8 @@ pub fn dispatch<S: CoreSession + 'static>(
         }
         ControlCommand::Key(key) => {
             if !app.handle_key_name(&key, window, cx)
-                && let Some(open) = app.engine.open.get(&app.engine.focused)
-                && let Some((canvas_key, _, true)) = open.decl.canvases().into_iter().find(|(_, _, here)| *here)
+                && let Some((view, canvas_key)) = active_canvas_target(app)
             {
-                let view = open.view;
                 let normalized = match key.to_ascii_lowercase().as_str() {
                     "return" => "enter".to_string(),
                     "esc" => "escape".to_string(),
@@ -115,10 +128,7 @@ pub fn dispatch<S: CoreSession + 'static>(
             Ok(String::new())
         }
         ControlCommand::Type(text) => {
-            if let Some(open) = app.engine.open.get(&app.engine.focused)
-                && let Some((canvas_key, _, true)) = open.decl.canvases().into_iter().find(|(_, _, here)| *here)
-            {
-                let view = open.view;
+            if let Some((view, canvas_key)) = active_canvas_target(app) {
                 app.run_shell_command(
                     ShellCommand::DeclEvent {
                         view,
@@ -138,7 +148,7 @@ pub fn dispatch<S: CoreSession + 'static>(
             Ok(String::new())
         }
         ControlCommand::Close { pane } => {
-            app.run_shell_command(ShellCommand::RequestClose(Target::Pane(pane)), window, cx)?;
+            app.run_shell_command(ShellCommand::Close { pane }, window, cx)?;
             Ok(String::new())
         }
         ControlCommand::Theme(None) => Ok(format!("THEME {}", app.engine.theme.id)),
@@ -152,12 +162,56 @@ pub fn dispatch<S: CoreSession + 'static>(
             Ok(format!("THEME {}", app.engine.theme.id))
         }
         ControlCommand::Pick { pane, plugin_id } => {
-            app.run_shell_command(ShellCommand::RequestClose(Target::Swap(pane, plugin_id)), window, cx)?;
+            app.run_shell_command(ShellCommand::PickPlugin { pane, plugin_id }, window, cx)?;
             Ok(String::new())
         }
         ControlCommand::PluginAction { action, plugin_id } => {
             app.run_shell_command(ShellCommand::PluginAction { action, plugin_id }, window, cx)?;
             Ok(String::new())
+        }
+        ControlCommand::WbState => {
+            let wb = &app.engine.workbench;
+            let lay = app.engine.arrange_workbench();
+            let visible_slots: Vec<u64> = lay.visible_slots.iter().map(|(id, _)| *id).collect();
+            let mut open_slots: Vec<u64> = app.engine.open.keys().copied().collect();
+            open_slots.sort_unstable();
+            let payload = json!({
+                "main_view": wb.main_view.key(),
+                "terminal_dock": wb.terminal_dock.mode_key(),
+                "terminal_ratio": wb.terminal_dock.ratio(),
+                "sidebar_width": wb.sidebar.width,
+                "sidebar_collapsed": wb.sidebar.collapsed,
+                "pending_needs": wb.sidebar.pending_needs_count,
+                "default_backend": wb.default_backend,
+                "idle_stop_secs": wb.idle_stop_secs,
+                "visible_slots": visible_slots,
+                "open_slots": open_slots,
+                "legacy_pane_chrome": false,
+            });
+            Ok(format!("WB_STATE {payload}"))
+        }
+        ControlCommand::WbView(view) => {
+            app.run_shell_command(ShellCommand::SwitchMainView(view), window, cx)?;
+            Ok(format!("WB_VIEW {}", view.key()))
+        }
+        ControlCommand::WbTerm(dock) => {
+            app.run_shell_command(ShellCommand::SetTerminalDock(dock), window, cx)?;
+            Ok(format!("WB_TERM {}", app.engine.workbench.terminal_dock.mode_key()))
+        }
+        ControlCommand::WbSidebar(action) => {
+            match action {
+                SidebarAction::Toggle => app.run_shell_command(ShellCommand::ToggleSidebar, window, cx)?,
+                SidebarAction::Show => app.run_shell_command(ShellCommand::SetSidebarCollapsed(false), window, cx)?,
+                SidebarAction::Hide => app.run_shell_command(ShellCommand::SetSidebarCollapsed(true), window, cx)?,
+                SidebarAction::Width(w) => {
+                    app.run_shell_command(ShellCommand::ResizeSidebar(w), window, cx)?;
+                    app.run_shell_command(ShellCommand::DragDone, window, cx)?;
+                }
+            }
+            Ok(format!(
+                "WB_SIDEBAR width={:.0} collapsed={}",
+                app.engine.workbench.sidebar.width, app.engine.workbench.sidebar.collapsed
+            ))
         }
         ControlCommand::Status => {
             let lines = format_status_lines(&app.engine.reg.recs);
@@ -204,7 +258,7 @@ pub fn dispatch<S: CoreSession + 'static>(
             Ok(format!("CONTENT {pane} {w} {h}"))
         }
         ControlCommand::Resize { w, h } => {
-            window.resize(gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h + crate::app::TOP_BAR_HEIGHT)));
+            window.resize(gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
             app.run_shell_command(ShellCommand::ResizeWindow { w, h }, window, cx)?;
             Ok(String::new())
         }

@@ -1,10 +1,11 @@
-//! `finyard-app` GPUI + GPUI Kit 离屏交互测试套件（`#[gpui_kit::test]`）。
+//! `finyard-app` GPUI + GPUI Kit 固定桌面工作台离屏交互测试套件（`#[gpui_kit::test]`）。
 //!
-//! 覆盖：55 项主题令牌与明暗切换、二元切分增删与分隔线比例调整、确认框与 Esc 取消、
-//! 三槽 Toast 通知与手动关闭、12 态插件状态卡片与动作按钮、声明式/画布骨架视图切换、
-//! 外部控制探针协议命令与虚拟屏定位逻辑。
+//! 覆盖：55 项主题令牌与明暗切换、固定工作台首屏零旧调试栏、侧边栏折叠与调宽、
+//! 4 主视图与 3 设置子页切换、终端底抽屉/右分屏/收起保活与人机边界提示、旧版 v1 `layout.json` 静默迁移、
+//! 红点动态显隐与显式默认代理语义、确认框与 Esc 取消（含折叠终端关闭守护）、
+//! 三槽 Toast 通知、12 态克制状态恢复卡、无铬声明式/画布宿主、控制协议与虚拟屏定位。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,12 @@ use finyard_core::plugins::{Action, Event};
 use finyard_core::proto::{HostMsg, Level, ListOp, PluginMsg};
 use finyard_shell::closing::Target;
 use finyard_shell::control::parse_command;
-use finyard_shell::layout::{Node, Saved};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
+use finyard_shell::workbench::{
+    self, MainView, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SLOT_TERM, SettingsTab, TerminalDock, WorkbenchSaved,
+};
 use gpui_kit::base::Root;
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
 use gpui_kit::test::TestWindowExt;
@@ -108,21 +111,17 @@ impl CoreSession for MockSession {
     }
 }
 
-fn default_saved() -> Saved {
-    Saved {
-        window: (1000.0, 680.0),
-        tree: Node::Leaf(0),
-        focused: 0,
-        panes: BTreeMap::new(),
-        id: "test-layout".into(),
-        next_pane: 1,
+fn default_saved() -> WorkbenchSaved {
+    WorkbenchSaved {
+        window: (1440.0, 810.0),
+        ..WorkbenchSaved::default()
     }
 }
 
 fn mount_app(
     cx: &mut TestAppContext,
     win_size: Size<Pixels>,
-    saved: Saved,
+    saved: WorkbenchSaved,
     session: Option<MockSession>,
 ) -> (WindowHandle<Root>, Entity<FinyardApp<MockSession>>) {
     cx.update(gpui_kit::init);
@@ -130,7 +129,7 @@ fn mount_app(
     let window = cx.open_window(win_size, |window: &mut Window, cx: &mut Context<Root>| {
         let view = cx.new(|cx| {
             FinyardApp::new(
-                PathBuf::from("/tmp/finyard-test"),
+                PathBuf::from("/tmp/finyard-test-wb"),
                 theme::builtin_theme(false),
                 saved,
                 session,
@@ -172,9 +171,8 @@ fn plugin_record(id: &str, name: &str, kind: &str, state: &str, reason: &str) ->
 fn theme_55_tokens_and_live_toggle(cx: &mut TestAppContext) {
     assert_eq!(ThemePalette::token_count(), 55);
 
-    let (window, app) = mount_app(cx, size(px(1024.0), px(720.0)), default_saved(), None);
+    let (window, app) = mount_app(cx, size(px(1440.0), px(810.0)), default_saved(), None);
 
-    // 初始为浅色主题
     cx.read(|cx| {
         let view = app.read(cx);
         assert!(!view.palette.dark);
@@ -182,7 +180,6 @@ fn theme_55_tokens_and_live_toggle(cx: &mut TestAppContext) {
         assert_eq!(KitTheme::global(cx).mode, ThemeMode::Light);
     });
 
-    // 点击顶部 #theme-toggle 切换深色
     cx.update_window(window.into(), |_, window, cx| {
         window.click("theme-toggle", cx);
         window.render_frame(cx);
@@ -197,7 +194,6 @@ fn theme_55_tokens_and_live_toggle(cx: &mut TestAppContext) {
         assert_eq!(KitTheme::global(cx).colors.primary, view.palette.call);
     });
 
-    // 再点一次切回浅色
     cx.update_window(window.into(), |_, window, cx| {
         window.click("theme-toggle", cx);
         window.render_frame(cx);
@@ -213,74 +209,220 @@ fn theme_55_tokens_and_live_toggle(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn split_close_focus_and_divider_drag(cx: &mut TestAppContext) {
-    let (window, app) = mount_app(cx, size(px(1000.0), px(700.0)), default_saved(), None);
+fn fixed_workbench_navigation_sidebar_terminal_and_zero_legacy_chrome(cx: &mut TestAppContext) {
+    let (session, state) = MockSession::new(theme::builtin_theme(false));
+    {
+        let mut st = state.lock().unwrap();
+        for (id, name, close_check) in [
+            ("finyard.workspaces", "工作区", false),
+            ("finyard.chat", "对话", false),
+            ("finyard.needs", "待处理", false),
+            ("finyard.term", "终端", true),
+            ("finyard.manager", "插件管理", false),
+            ("finyard.example", "示例", false),
+        ] {
+            st.events.push_back(Event::Changed(plugin_record(id, name, "ui", "running", "")));
+            st.events.push_back(Event::Host(host::Event::Handshake {
+                id: id.into(),
+                generation: 1,
+                dir: PathBuf::from("/tmp/nonexistent"),
+                close_check,
+                ms: 1.0,
+            }));
+        }
+        st.events.push_back(Event::Scan("startup"));
+    }
 
-    // 顶栏按钮左右分屏、再上下分屏
+    let (window, app) = mount_app(cx, size(px(1440.0), px(810.0)), default_saved(), Some(session));
+
     cx.update_window(window.into(), |_, window, cx| {
-        window.click("top-split-lr", cx);
-        window.click("top-split-tb", cx);
+        app.update(cx, |this, cx| this.pump_now(window, cx));
         window.render_frame(cx);
-        assert!(window.try_find("pane-0-picker").is_some());
-        assert!(window.try_find("pane-1-picker").is_some());
-        assert!(window.try_find("pane-2-picker").is_some());
-        assert!(window.try_find("pane-2-close").is_some());
+
+        // 1. 首屏默认 WorkspaceChat，绝无旧式分屏与每格调试按钮，且未默认打开 manager / example
+        let view = app.read(cx);
+        assert_eq!(view.engine.workbench.main_view, MainView::WorkspaceChat);
+        assert_eq!(view.engine.workbench.terminal_dock, TerminalDock::Collapsed);
+        assert!(view.engine.open.contains_key(&SLOT_SIDEBAR));
+        assert!(view.engine.open.contains_key(&SLOT_CHAT));
+        assert!(view.engine.open.contains_key(&SLOT_NEEDS));
+        assert!(!view.engine.open.contains_key(&SLOT_TERM));
+        assert!(!view.engine.open.contains_key(&SLOT_SETTINGS_PLUGINS));
+        assert!(!view.engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
+        assert_eq!(view.engine.workbench.default_backend, None, "默认未设代理时绝不猜首项");
+
+        for legacy_id in [
+            "top-split-lr",
+            "top-split-tb",
+            "top-status",
+            "pane-0-picker",
+            "pane-0-restart",
+            "pane-0-disable",
+            "pane-0-close",
+            "pane-0-split-lr",
+            "pane-0-split-tb",
+        ] {
+            assert!(window.try_find(legacy_id).is_none(), "工作台不得残留旧调试控件 {legacy_id}");
+        }
+
+        // 新固定外壳元素均存在，且红点在计数为 0 时隐藏
+        assert!(window.try_find("wb-sidebar").is_some());
+        assert!(window.try_find("wb-nav-needs").is_some());
+        assert!(window.try_find("wb-needs-badge").is_none());
+        assert!(window.try_find("wb-nav-agents").is_some());
+        assert!(window.try_find("wb-nav-settings").is_some());
+        assert!(window.try_find("wb-default-agent").is_some());
+        assert!(window.try_find("wb-term-dock").is_none());
     })
     .unwrap();
 
-    let before_w = cx.read(|cx| {
-        let (panes, _) = app.read(cx).engine.arrange();
-        assert_eq!(panes.len(), 3);
-        panes.iter().find(|(id, _)| *id == 1).unwrap().1.w
-    });
-
-    // 拖动第 0 条分隔线调整比例
+    // 2. 红点动态出现与归零隐藏
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.run_shell_command(ShellCommand::Drag { index: 0, pos: 680.0 }, window, cx).unwrap();
+            this.run_shell_command(ShellCommand::UpdateNeedsCount(3), window, cx).unwrap();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("wb-needs-badge").is_some());
+
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::UpdateNeedsCount(0), window, cx).unwrap();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("wb-needs-badge").is_none());
+    })
+    .unwrap();
+
+    // 3. 切换全部 4 个主视图与 3 个设置子页（验证插件管理与示例按需打开）
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("wb-nav-needs", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::NeedsQueue);
+
+        // 点击顶栏「未设默认代理」跳至代理管理页
+        window.click("wb-default-agent", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::AgentManager);
+        assert!(window.try_find("wb-agent-manager-page").is_some());
+
+        // 切入设置 -> 常规与回收 -> 插件管理 -> 示例与调试
+        window.click("wb-nav-settings", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::Settings(SettingsTab::General));
+        assert!(window.try_find("wb-settings-general").is_some());
+        assert!(!app.read(cx).engine.open.contains_key(&SLOT_SETTINGS_PLUGINS));
+
+        // 在设置常规页点击空闲回收预设 30 分钟
+        window.click("settings-idle-30m", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.idle_stop_secs, 1800);
+
+        window.click("settings-tab-plugins", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::Settings(SettingsTab::Plugins));
+        assert!(app.read(cx).engine.open.contains_key(&SLOT_SETTINGS_PLUGINS));
+        assert!(!app.read(cx).engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
+
+        window.click("settings-tab-example", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::Settings(SettingsTab::Example));
+        assert!(app.read(cx).engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
+
+        // 点「← 返回工作区对话」回到主对话
+        window.click("wb-nav-chat", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.main_view, MainView::WorkspaceChat);
+    })
+    .unwrap();
+
+    // 4. 展开底抽屉 -> 切右分屏 -> 收起，验证人机边界提示且收起不杀死 SLOT_TERM
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("wb-term-bottom", cx);
+        window.render_frame(cx);
+        assert!(matches!(app.read(cx).engine.workbench.terminal_dock, TerminalDock::BottomDrawer { .. }));
+        assert!(app.read(cx).engine.open.contains_key(&SLOT_TERM));
+        assert!(window.try_find("wb-term-dock").is_some());
+        assert!(window.try_find("wb-term-guard").is_some());
+
+        window.click("wb-term-right", cx);
+        window.render_frame(cx);
+        assert!(matches!(app.read(cx).engine.workbench.terminal_dock, TerminalDock::RightSplit { .. }));
+
+        window.click("wb-term-close", cx);
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.workbench.terminal_dock, TerminalDock::Collapsed);
+        assert!(window.try_find("wb-term-dock").is_none());
+        assert!(app.read(cx).engine.open.contains_key(&SLOT_TERM), "收起终端绝不能销毁运行中的终端视图");
+    })
+    .unwrap();
+
+    // 5. 侧边栏宽度拖拽夹紧与折叠/展开
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::ResizeSidebar(340.0), window, cx).unwrap();
             this.run_shell_command(ShellCommand::DragDone, window, cx).unwrap();
         });
         window.render_frame(cx);
-    })
-    .unwrap();
+        assert_eq!(app.read(cx).engine.workbench.sidebar.width, 340.0);
 
-    let after_w = cx.read(|cx| {
-        let (panes, _) = app.read(cx).engine.arrange();
-        panes.iter().find(|(id, _)| *id == 1).unwrap().1.w
-    });
-    assert!(
-        (after_w - before_w).abs() > 40.0,
-        "拖动分隔线后右侧分区宽度应明显变化：before={before_w}, after={after_w}"
-    );
-
-    // 点击分区关闭按钮移除分区 2
-    cx.update_window(window.into(), |_, window, cx| {
-        window.click("pane-2-close", cx);
+        window.click("wb-sidebar-toggle", cx);
         window.render_frame(cx);
-        assert!(window.try_find("pane-2-picker").is_none());
-        assert!(window.try_find("pane-0-picker").is_some());
-        assert!(window.try_find("pane-1-picker").is_some());
+        assert!(app.read(cx).engine.workbench.sidebar.collapsed);
+        assert!(window.try_find("wb-sidebar").is_none());
+
+        window.click("wb-sidebar-toggle", cx);
+        window.render_frame(cx);
+        assert!(!app.read(cx).engine.workbench.sidebar.collapsed);
+        assert!(window.try_find("wb-sidebar").is_some());
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
+fn v1_layout_migration_is_silent_without_error_notice(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("fy-app-v1-mig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let v1 = json!({
+        "version": 1,
+        "id": "old99887",
+        "next_pane": 2,
+        "window": { "w": 1320.0, "h": 760.0 },
+        "tree": { "pane": 0 },
+        "panes": { "0": { "plugin": "finyard.manager" } },
+        "focused": 0
+    });
+    std::fs::write(dir.join("layout.json"), serde_json::to_vec(&v1).unwrap()).unwrap();
+
+    let loaded = workbench::load_workbench_with_status(&dir);
+    assert!(loaded.migrated_from_v1);
+    assert!(loaded.notice.is_none(), "旧版 v1 layout.json 迁移不得弹损坏通知");
+    assert_eq!(loaded.saved.window, (1320.0, 760.0));
+
+    let (_window, app) = mount_app(cx, size(px(1320.0), px(760.0)), loaded.saved, None);
+    cx.read(|cx| {
+        let view = app.read(cx);
+        assert_eq!(view.engine.workbench.main_view, MainView::WorkspaceChat);
+        assert!(view.notices.is_empty());
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
 fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
     let (session, state) = MockSession::new(theme::builtin_theme(false));
-    let mut saved = default_saved();
-    saved.panes.insert(0, "finyard.chat".into());
+    let (window, app) = mount_app(cx, size(px(1200.0), px(760.0)), default_saved(), Some(session));
 
-    let (window, app) = mount_app(cx, size(px(1000.0), px(700.0)), saved, Some(session));
-
-    // 模拟带 close_check=true 的插件握手并打开视图
+    // 模拟带 close_check=true 的终端插件握手，展开后折叠，验证退出仍触发 CloseCheck 保护
     {
         let mut st = state.lock().unwrap();
-        st.events.push_back(Event::Changed(plugin_record("finyard.chat", "对话", "ui", "running", "")));
+        st.events.push_back(Event::Changed(plugin_record("finyard.term", "终端", "ui", "running", "")));
         st.events.push_back(Event::Scan("startup"));
         st.events.push_back(Event::Host(host::Event::Handshake {
-            id: "finyard.chat".into(),
+            id: "finyard.term".into(),
             generation: 1,
-            dir: PathBuf::from("/tmp/chat"),
+            dir: PathBuf::from("/tmp/term"),
             close_check: true,
             ms: 5.0,
         }));
@@ -289,13 +431,15 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.pump_now(window, cx);
-            // 发起退出请求 -> ShellEngine 发送 CloseCheck 给插件
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.35 }), window, cx)
+                .unwrap();
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::Collapsed), window, cx)
+                .unwrap();
             this.run_shell_command(ShellCommand::RequestClose(Target::Quit), window, cx).unwrap();
         });
     })
     .unwrap();
 
-    // 拿到 CloseCheck 的 req，模拟插件返回 CloseGuard（拦住退出并弹确认框）
     let (view_id, req_id) = {
         let st = state.lock().unwrap();
         st.sent
@@ -305,16 +449,16 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
                 HostMsg::CloseCheck { view, req } => Some((*view, *req)),
                 _ => None,
             })
-            .expect("应发出 HostMsg::CloseCheck")
+            .expect("即使终端已折叠，退出时也应发出 HostMsg::CloseCheck")
     };
 
     state.lock().unwrap().msgs.push_back((
-        "finyard.chat".into(),
+        "finyard.term".into(),
         1,
         PluginMsg::CloseGuard {
             view: view_id,
             req: req_id,
-            text: Some("还有未保存的草稿".into()),
+            text: Some("终端里还有前台命令在跑".into()),
             state: None,
             unknown: false,
         },
@@ -331,19 +475,19 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // 按 Esc 取消退出：确认框关闭、未触发关机
+    // 按 Esc 取消退出
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             assert!(this.handle_key_name("escape", window, cx));
         });
         window.render_frame(cx);
-        assert!(app.read(cx).quit_confirm.is_none(), "按 Esc 后确认框应关闭");
+        assert!(app.read(cx).quit_confirm.is_none());
         assert!(window.try_find("quit-confirm-btn-0").is_none());
     })
     .unwrap();
     assert!(!state.lock().unwrap().shutdown_called);
 
-    // 再次请求退出并点击危险确认按钮「强制退出」，验证优雅停机
+    // 再次请求退出并点确认按钮，完成重核后优雅停机
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.run_shell_command(ShellCommand::RequestClose(Target::Quit), window, cx).unwrap();
@@ -362,7 +506,7 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
         })
         .unwrap();
     state.lock().unwrap().msgs.push_back((
-        "finyard.chat".into(),
+        "finyard.term".into(),
         1,
         PluginMsg::CloseGuard {
             view: view_id,
@@ -378,13 +522,12 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
             this.pump_now(window, cx);
         });
         window.render_frame(cx);
-        let confirm_btn = app.read(cx).quit_confirm.as_ref().and_then(|c| c.danger).expect("退出确认框应标记危险确认按钮");
+        let confirm_btn = app.read(cx).quit_confirm.as_ref().and_then(|c| c.danger).expect("退出确认框应标记危险按钮");
         window.click(format!("quit-confirm-btn-{confirm_btn}"), cx);
         window.render_frame(cx);
     })
     .unwrap();
 
-    // ClosingManager 提交前会向存活插件发起一次重核 CloseCheck，插件回同态后才最终提交退出
     let recheck_req = state
         .lock()
         .unwrap()
@@ -397,7 +540,7 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
         })
         .expect("确认退出后应发送重核 CloseCheck");
     state.lock().unwrap().msgs.push_back((
-        "finyard.chat".into(),
+        "finyard.term".into(),
         1,
         PluginMsg::CloseGuard {
             view: view_id,
@@ -414,12 +557,12 @@ fn confirm_dialog_and_escape_cancel(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    assert!(state.lock().unwrap().shutdown_called, "点击确认按钮并完成重核后应执行核心优雅停机");
+    assert!(state.lock().unwrap().shutdown_called, "点击确认并重核后应执行核心优雅停机");
 }
 
 #[gpui_kit::test]
 fn three_slot_notice_queue_and_dismiss(cx: &mut TestAppContext) {
-    let (window, app) = mount_app(cx, size(px(1000.0), px(700.0)), default_saved(), None);
+    let (window, app) = mount_app(cx, size(px(1200.0), px(760.0)), default_saved(), None);
 
     let keys = cx
         .update_window(window.into(), |_, window, cx| {
@@ -435,7 +578,6 @@ fn three_slot_notice_queue_and_dismiss(cx: &mut TestAppContext) {
 
     render_now(window, cx);
 
-    // 仅展示前 3 条（SHOWN == 3），第 4 条在队列等待
     cx.update_window(window.into(), |_, window, cx| {
         assert_eq!(app.read(cx).notices.len(), 3);
         assert!(window.try_find(format!("notice-close-{}", keys.0)).is_some());
@@ -443,7 +585,6 @@ fn three_slot_notice_queue_and_dismiss(cx: &mut TestAppContext) {
         assert!(window.try_find(format!("notice-close-{}", keys.2)).is_some());
         assert!(window.try_find(format!("notice-close-{}", keys.3)).is_none());
 
-        // 点关闭第 1 条 -> 第 4 条自动补位上屏
         window.click(format!("notice-close-{}", keys.0), cx);
         window.render_frame(cx);
         assert_eq!(app.read(cx).notices.len(), 3);
@@ -456,13 +597,8 @@ fn three_slot_notice_queue_and_dismiss(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn twelve_state_plugin_cards_and_actions(cx: &mut TestAppContext) {
     let (session, state) = MockSession::new(theme::builtin_theme(false));
-    let mut saved = default_saved();
-    saved.panes.insert(0, "demo.plug".into());
+    let (window, app) = mount_app(cx, size(px(1200.0), px(760.0)), default_saved(), Some(session));
 
-    let (window, app) = mount_app(cx, size(px(1000.0), px(700.0)), saved, Some(session));
-
-    // 依次覆盖 12 态：discovered、stopped、starting、error、gone、manifest_error、duplicate、
-    // process(无界面)、enabled(数据插件)、unresponsive(已开视图)、narrow(分区过窄)、running(正常骨架)
     let cases = [
         ("discovered", "ui", "", 9, true),
         ("stopped", "ui", "", 6, true),
@@ -483,18 +619,17 @@ fn twelve_state_plugin_cards_and_actions(cx: &mut TestAppContext) {
                 this.engine
                     .reg
                     .recs
-                    .insert("demo".into(), plugin_record("demo.plug", "示例插件", kind, st_name, reason));
+                    .insert("chat".into(), plugin_record("finyard.chat", "对话", kind, st_name, reason));
                 this.engine.open.clear();
                 cx.notify();
             });
             window.render_frame(cx);
 
-            let (panes, _) = app.read(cx).engine.arrange();
-            let visual = app.read(cx).engine.pane_visual(0, &panes[0].1).unwrap();
+            let stage = app.read(cx).engine.arrange_workbench().stage_rect;
+            let visual = app.read(cx).engine.pane_visual(SLOT_CHAT, &stage).unwrap();
             assert_eq!(visual.ui_code, expected_code, "状态 {st_name}/{kind} 应映射到 ui_code={expected_code}");
-            assert!(window.try_find("pane-0-restart").is_none(), "状态 {st_name}/{kind} 不应误渲染运行骨架");
             assert_eq!(
-                window.try_find("pane-0-primary-action").is_some(),
+                window.try_find(format!("slot-{SLOT_CHAT}-primary-action")).is_some(),
                 has_primary,
                 "状态 {st_name}/{kind} 主按钮存在性不符"
             );
@@ -508,33 +643,33 @@ fn twelve_state_plugin_cards_and_actions(cx: &mut TestAppContext) {
             this.engine
                 .reg
                 .recs
-                .insert("demo".into(), plugin_record("demo.plug", "示例插件", "ui", "error", "崩溃"));
+                .insert("chat".into(), plugin_record("finyard.chat", "对话", "ui", "error", "崩溃"));
             cx.notify();
         });
         window.render_frame(cx);
-        window.click("pane-0-primary-action", cx);
-        window.click("pane-0-disable-action", cx);
+        window.click(format!("slot-{SLOT_CHAT}-primary-action"), cx);
+        window.click(format!("slot-{SLOT_CHAT}-disable-action"), cx);
     })
     .unwrap();
 
     let actions = state.lock().unwrap().actions.clone();
-    assert!(actions.contains(&(Action::Restart, "demo.plug".into())));
-    assert!(actions.contains(&(Action::Disable, "demo.plug".into())));
+    assert!(actions.contains(&(Action::Restart, "finyard.chat".into())));
+    assert!(actions.contains(&(Action::Disable, "finyard.chat".into())));
 
-    // 验证已开视图下的 unresponsive (ui_code=5) 与 narrow (ui_code=3)
+    // 验证 unresponsive (ui_code=5) 与 narrow (ui_code=3)
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.engine
                 .reg
                 .recs
-                .insert("demo".into(), plugin_record("demo.plug", "示例插件", "ui", "unresponsive", ""));
+                .insert("chat".into(), plugin_record("finyard.chat", "对话", "ui", "unresponsive", ""));
             this.engine.open.insert(
-                0,
+                SLOT_CHAT,
                 DeclOpenView {
                     view: 1,
-                    id: "demo.plug".into(),
+                    id: "finyard.chat".into(),
                     generation: 1,
-                    size: (800, 600),
+                    size: (900, 700),
                     decl: Default::default(),
                     boards: Default::default(),
                     bytes: Default::default(),
@@ -549,32 +684,26 @@ fn twelve_state_plugin_cards_and_actions(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        let (panes, _) = app.read(cx).engine.arrange();
-        assert_eq!(app.read(cx).engine.pane_visual(0, &panes[0].1).unwrap().ui_code, 5);
-        assert!(window.try_find("pane-0-primary-action").is_some());
-        assert!(window.try_find("pane-0-disable-action").is_some());
+        let stage = app.read(cx).engine.arrange_workbench().stage_rect;
+        assert_eq!(app.read(cx).engine.pane_visual(SLOT_CHAT, &stage).unwrap().ui_code, 5);
+        assert!(window.try_find(format!("slot-{SLOT_CHAT}-primary-action")).is_some());
 
-        // 设为高于当前分区尺寸的 ui_mins -> ui_code=3 (太窄)
         app.update(cx, |this, cx| {
-            this.engine.ui_mins.insert("demo.plug".into(), (2400.0, 1600.0));
+            this.engine.ui_mins.insert("finyard.chat".into(), (2400.0, 1600.0));
             cx.notify();
         });
         window.render_frame(cx);
-        let (panes, _) = app.read(cx).engine.arrange();
-        assert_eq!(app.read(cx).engine.pane_visual(0, &panes[0].1).unwrap().ui_code, 3);
-        assert!(window.try_find("pane-0-restart").is_none());
+        let stage = app.read(cx).engine.arrange_workbench().stage_rect;
+        assert_eq!(app.read(cx).engine.pane_visual(SLOT_CHAT, &stage).unwrap().ui_code, 3);
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
 fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
-    let mut saved = default_saved();
-    saved.panes.insert(0, "finyard.chat".into());
+    let (window, app) = mount_app(cx, size(px(1440.0), px(810.0)), default_saved(), None);
 
-    let (window, app) = mount_app(cx, size(px(1000.0), px(700.0)), saved, None);
-
-    // 1. 声明式插件骨架：挂载包含 feed 的树 + 2 条消息流
+    // 1. 无铬主舞台声明式对话流
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
             this.engine.reg.scanned = true;
@@ -595,10 +724,9 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
                     { "type": "feed", "key": "lines" }
                 ]
             });
-            let eff = decl.apply_tree(&tree).unwrap();
-            assert!(eff.problems.is_empty());
-            let feed_eff = decl
-                .apply_feed(
+            assert!(decl.apply_tree(&tree).unwrap().problems.is_empty());
+            assert!(
+                decl.apply_feed(
                     "lines",
                     &ListOp::Reset {
                         reset: vec![
@@ -607,15 +735,17 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
                         ],
                     },
                 )
-                .unwrap();
-            assert!(feed_eff.problems.is_empty());
+                .unwrap()
+                .problems
+                .is_empty()
+            );
             this.engine.open.insert(
-                0,
+                SLOT_CHAT,
                 DeclOpenView {
                     view: 1,
                     id: "finyard.chat".into(),
                     generation: 1,
-                    size: (960, 620),
+                    size: (1100, 760),
                     decl,
                     boards: Default::default(),
                     bytes: Default::default(),
@@ -630,16 +760,16 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.try_find("pane-0-restart").is_some());
-        assert!(window.try_find("pane-0-disable").is_some());
-        assert_eq!(app.read(cx).engine.open[&0].decl.feed.as_ref().unwrap().rows.len(), 2);
+        assert!(window.try_find("pane-2-restart").is_none(), "运行态不得出现旧调试栏");
+        assert_eq!(app.read(cx).engine.open[&SLOT_CHAT].decl.feed.as_ref().unwrap().rows.len(), 2);
     })
     .unwrap();
 
-    // 2. 切换为画布型插件骨架（含 canvas 节点与 CanvasSummary）
+    // 2. 展开终端停靠区承载画布型视图
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
-            this.engine.panes.insert(0, "finyard.term".into());
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.35 }), window, cx)
+                .unwrap();
             let mut decl = finyard_shell::decl_state::DeclViewState::new();
             let tree = json!({
                 "type": "page",
@@ -648,15 +778,14 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
                     { "type": "canvas", "key": "screen" }
                 ]
             });
-            let eff = decl.apply_tree(&tree).unwrap();
-            assert!(eff.problems.is_empty());
+            assert!(decl.apply_tree(&tree).unwrap().problems.is_empty());
             this.engine.open.insert(
-                0,
+                SLOT_TERM,
                 DeclOpenView {
                     view: 2,
                     id: "finyard.term".into(),
                     generation: 1,
-                    size: (960, 620),
+                    size: (1100, 260),
                     decl,
                     boards: Default::default(),
                     bytes: Default::default(),
@@ -681,7 +810,7 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.try_find("pane-0-restart").is_some());
+        assert!(window.try_find("wb-term-dock").is_some());
         assert_eq!(app.read(cx).canvas_meta[&(2, "screen".into())].width, 1920);
     })
     .unwrap();
@@ -689,7 +818,7 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn control_protocol_dispatch_end_to_end(cx: &mut TestAppContext) {
-    let (window, app) = mount_app(cx, size(px(1024.0), px(720.0)), default_saved(), None);
+    let (window, app) = mount_app(cx, size(px(1440.0), px(810.0)), default_saved(), None);
 
     cx.update_window(window.into(), |_, window, cx| {
         app.update(cx, |this, cx| {
@@ -701,26 +830,39 @@ fn control_protocol_dispatch_end_to_end(cx: &mut TestAppContext) {
             let st = control::dispatch(this, parse_command("status").unwrap(), window, cx).unwrap();
             assert!(st.contains("finyard.chat"));
 
-            control::dispatch(this, parse_command("split 0 lr").unwrap(), window, cx).unwrap();
+            // 固定工作台 wb_state / wb_view / wb_term / wb_sidebar 全链路
+            let wb0 = control::dispatch(this, parse_command("wb_state").unwrap(), window, cx).unwrap();
+            let v0: Value = serde_json::from_str(wb0.strip_prefix("WB_STATE ").unwrap()).unwrap();
+            assert_eq!(v0["main_view"], "workspace_chat");
+            assert_eq!(v0["terminal_dock"], "collapsed");
+            assert_eq!(v0["legacy_pane_chrome"], false);
+
+            control::dispatch(this, parse_command("wb_view settings:plugins").unwrap(), window, cx).unwrap();
+            control::dispatch(this, parse_command("wb_term bottom 0.36").unwrap(), window, cx).unwrap();
+            control::dispatch(this, parse_command("wb_sidebar 300").unwrap(), window, cx).unwrap();
+
+            let wb1 = control::dispatch(this, parse_command("wb_state").unwrap(), window, cx).unwrap();
+            let v1: Value = serde_json::from_str(wb1.strip_prefix("WB_STATE ").unwrap()).unwrap();
+            assert_eq!(v1["main_view"], "settings:plugins");
+            assert_eq!(v1["terminal_dock"], "bottom");
+            assert_eq!(v1["sidebar_width"], 300.0);
+
+            // 旧式自由分屏命令在固定工作台下明确拒绝
+            assert!(control::dispatch(this, parse_command("split 0 lr").unwrap(), window, cx).is_err());
+
             let panes = control::dispatch(this, parse_command("panes").unwrap(), window, cx).unwrap();
             assert!(panes.contains("PANES "));
-            assert!(panes.contains("DIVIDERS 0:"));
+            assert!(panes.contains("DIVIDERS "));
 
             let th = control::dispatch(this, parse_command("theme dark").unwrap(), window, cx).unwrap();
             assert_eq!(th, "THEME finyard.dark");
             assert!(this.palette.dark);
-
-            let focused = control::dispatch(this, parse_command("focused").unwrap(), window, cx).unwrap();
-            assert_eq!(focused, "FOCUSED 0");
 
             let mem = control::dispatch(this, parse_command("mem").unwrap(), window, cx).unwrap();
             assert!(mem.starts_with("MEM "));
 
             let cf = control::dispatch(this, parse_command("quitcf").unwrap(), window, cx).unwrap();
             assert_eq!(cf, "QUITCF closed");
-
-            control::dispatch(this, parse_command("close 1").unwrap(), window, cx).unwrap();
-            assert_eq!(this.engine.tree.leaves().len(), 1);
         });
     })
     .unwrap();
@@ -741,7 +883,6 @@ fn virtual_display_selection_and_size_parsing() {
     let by_name = virtual_display::pick_virtual_display("16:9", &displays, &named).unwrap();
     assert_eq!(by_name.0, DisplayId::new(17));
 
-    // 无命名匹配时 `virtual` 回退到首个非主屏
     let fallback = virtual_display::pick_virtual_display("virtual", &displays, &[]).unwrap();
     assert_eq!(fallback.0, DisplayId::new(17));
 

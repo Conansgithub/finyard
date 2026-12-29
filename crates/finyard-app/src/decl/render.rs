@@ -192,8 +192,13 @@ fn render_page(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx
     page.into_any_element()
 }
 
+fn is_compact_sidebar(ctx: &DeclRenderCtx<'_>) -> bool {
+    ctx.pane_id == finyard_shell::workbench::SLOT_SIDEBAR && ctx.open.size.0 < 460
+}
+
 fn render_split(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
     let p = ctx.palette;
+    let compact = is_compact_sidebar(ctx);
     let mut split = div()
         .id(decl_element_id(ctx.pane_id, "split", &node.key))
         .test_support()
@@ -201,39 +206,50 @@ fn render_split(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, c
         .min_h_0()
         .w_full()
         .flex()
-        .flex_row()
         .overflow_hidden();
+
+    split = if compact { split.flex_col() } else { split.flex_row() };
 
     for (idx, side) in node.kids.iter().enumerate() {
         if idx == 1 {
-            split = split.child(div().w(p.line_width).h_full().bg(p.border).flex_shrink_0());
+            if compact {
+                split = split.child(div().h(p.line_width).w_full().bg(p.border).flex_shrink_0());
+            } else {
+                split = split.child(div().w(p.line_width).h_full().bg(p.border).flex_shrink_0());
+            }
         }
-        split = split.child(render_side_column(side, idx == 0, ctx, window, cx));
+        split = split.child(render_side_column(side, idx == 0, compact, ctx, window, cx));
     }
     split.into_any_element()
 }
 
 fn render_side(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
-    render_side_column(node, false, ctx, window, cx)
+    render_side_column(node, false, is_compact_sidebar(ctx), ctx, window, cx)
 }
 
-fn render_side_column(node: &DeclNode, is_left: bool, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_side_column(node: &DeclNode, is_left: bool, compact: bool, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
     let flex_fill = has_flex_fill_child(&node.kids);
     let mut col = div()
         .id(decl_element_id(ctx.pane_id, "side", &node.key))
         .test_support()
-        .h_full()
         .min_h_0()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .p(px(8.0));
+        .p(px(if compact { 6.0 } else { 8.0 }));
 
-    if is_left {
-        col = col.w(px(280.0)).max_w(px(340.0)).flex_shrink_0();
+    if compact {
+        col = col.w_full();
+        if is_left {
+            col = col.flex_1();
+        } else {
+            col = col.max_h(px(220.0)).flex_shrink_0();
+        }
+    } else if is_left {
+        col = col.h_full().w(px(280.0)).max_w(px(340.0)).flex_shrink_0();
     } else {
-        col = col.flex_1();
+        col = col.h_full().flex_1();
     }
     if !flex_fill {
         col = col.overflow_y_scroll();
@@ -295,6 +311,7 @@ fn render_header(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, 
 }
 
 fn render_toolbar(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let compact = is_compact_sidebar(ctx);
     let mut bar = div()
         .id(decl_element_id(ctx.pane_id, "toolbar", &node.key))
         .test_support()
@@ -303,8 +320,14 @@ fn render_toolbar(node: &DeclNode, ctx: &DeclRenderCtx<'_>, window: &mut Window,
         .flex_row()
         .items_center()
         .gap(px(6.0));
+    if compact {
+        bar = bar.flex_wrap();
+    }
 
     for kid in &node.kids {
+        if compact && kid.kind == Kind::Spacer {
+            continue;
+        }
         bar = bar.child(render_node(kid, ctx, true, window, cx));
     }
     bar.into_any_element()

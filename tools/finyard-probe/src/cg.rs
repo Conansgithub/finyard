@@ -100,9 +100,9 @@ pub fn windows() -> Result<Vec<Win>, String> {
     }
 }
 
-/// 窗口服务器里是否存在指定进程的正常层级窗口。
-pub fn has_window(pid: i32) -> Result<bool, String> {
-    Ok(windows()?.iter().any(|w| w.pid == pid && w.layer == 0))
+/// 返回指定进程的首个正常层级（layer == 0）CoreGraphics 窗口 ID。
+pub fn window_id(pid: i32) -> Result<Option<i64>, String> {
+    Ok(windows()?.into_iter().find(|w| w.pid == pid && w.layer == 0).map(|w| w.id))
 }
 
 /// 查询进程 `ri_phys_footprint`（字节）。
