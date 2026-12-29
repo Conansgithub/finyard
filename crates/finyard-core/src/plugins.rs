@@ -106,6 +106,8 @@ pub enum Event {
     /// 界面编完用 [`Plugins::ui_result`] 带着同一个 `ask` 回话；回话之前不起进程。只在 `ui_gate` 时发。
     /// 主程序起来时自动起的、崩溃重启的不发：界面要开视图时自己编。
     NeedUi { id: String, dir: PathBuf, ask: u64 },
+    /// 全局「待你拍板」队列实时件数变化，供固定工作台侧边栏直接刷新红点计数。
+    NeedsCount(usize),
 }
 
 /// 人能做的三个动作（B3）。
@@ -229,8 +231,10 @@ impl Plugins {
                 let _ = t4.send(R::Coord(m));
             }),
         );
+        let initial_needs = coord.needs_count();
         let table = Table {
             coord,
+            last_needs_count: initial_needs,
             caps: hostcaps::State::default(),
             calls: cfg.count_calls.then(|| calls.clone()),
             copy_key: std::hash::RandomState::new(),
@@ -273,6 +277,7 @@ impl Plugins {
                 }
             }
         }
+        let _ = table.out.send(Event::NeedsCount(initial_needs));
         std::thread::Builder::new().name("finyard-plugins".into()).spawn(move || table.run(rx))?;
         Ok((
             Plugins {
@@ -485,6 +490,8 @@ struct Table {
     p2p: p2p::State,
     /// `host.needs`、`host.coord` 的状态
     coord: crate::coord::Coord,
+    /// 最近一次向界面汇报的「待处理」件数，避免无变化时重复发事件
+    last_needs_count: usize,
     /// `host.plugins` 以外的核心能力转发用的
     caps: hostcaps::State,
 }

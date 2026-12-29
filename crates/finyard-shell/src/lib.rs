@@ -10,7 +10,8 @@
 //! - [`decl_state`]：声明式界面与消息流纯状态机（32 条离树草稿、`seq`/`offer`、滚位、焦点保存/恢复与画布光标校验）；
 //! - [`wire`]：插件表与代际跟踪、限流、12 态分区卡片推导、到位判定与配额校验；
 //! - [`control`]：外部探针控制协议解析、标准输入循环与输出格式化；
-//! - [`session`]：[`CoreSession`](session::CoreSession) 会话边界与同进程 [`LocalSession`](session::LocalSession)；
+//! - [`workbench`]：固定桌面工作台状态机、固定槽位表、`layout.json` v2 与 v1 平滑迁移；
+//! - [`session`]：[`CoreSession`](session::CoreSession) 会话边界与同进程 [`LocalSession`](session::LocalSession);
 //! - [`sink`]：[`ShellSink`](sink::ShellSink) 输出接口、[`ShellCommand`](sink::ShellCommand) 与声明式壳层协调器 [`ShellEngine`](sink::ShellEngine)。
 
 pub mod canvas;
@@ -24,6 +25,7 @@ pub mod session;
 pub mod sink;
 pub mod theme;
 pub mod wire;
+pub mod workbench;
 
 pub use session::{CoreSession, LocalSession};
 pub use sink::{CanvasFrameCommit, ShellCommand, ShellEngine, ShellSink};

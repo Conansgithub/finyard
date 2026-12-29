@@ -352,6 +352,11 @@ impl Coord {
         c
     }
 
+    /// 当前未了结的「待处理」件数（供主程序壳层同步侧边栏红点）。
+    pub fn needs_count(&self) -> usize {
+        self.state.needs.len()
+    }
+
     /// 插件表每调完一个入口取一次。
     pub fn take_effects(&mut self) -> Vec<Effect> {
         let (needs, coord) = std::mem::take(&mut self.changed);

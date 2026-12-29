@@ -24,6 +24,10 @@ use crate::notice::{NoticeChange, NoticeQueue};
 use crate::session::CoreSession;
 use crate::theme::{self, Theme};
 use crate::wire::{self, BUDGET, BUSY_FOR, ErrNote, OpenArrivalInfo, PUMP_BUSY, PUMP_EVERY, PaneVisual, PluginRegistry, TICK_EVERY, Warned};
+use crate::workbench::{
+    self, ActiveContext, AgentSummary, MainView, SIDEBAR_MIN_WIDTH, SLOT_CHAT, SLOT_NEEDS, SLOT_SIDEBAR, SLOT_TERM, TerminalDock, WorkbenchLayout,
+    WorkbenchSaved, WorkbenchState,
+};
 
 /// 壳层统一输入命令：界面回调与外部控制协议共用。
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +51,17 @@ pub enum ShellCommand {
     CanvasCopy { view: u64, key: Option<String> },
     CanvasPaste { view: u64, key: Option<String> },
     DeclEvent { view: u64, name: String, args: Vec<J> },
+    // 固定桌面工作台专属命令（W2）
+    SwitchMainView(MainView),
+    SetTerminalDock(TerminalDock),
+    ResizeSidebar(f32),
+    ToggleSidebar,
+    SetSidebarCollapsed(bool),
+    DragTerminalDivider(f32),
+    SelectContext(ActiveContext),
+    UpdateNeedsCount(u64),
+    SetIdleStopSecs(u64),
+    SetDefaultBackend(Option<String>),
 }
 
 /// 画布像素条带帧交付载荷（供 GPUI 将 RGBA/BGRA 像素上传到对应纹理）。
@@ -119,9 +134,12 @@ pub struct DeclOpenView {
     pub copy: Option<(u64, Instant)>,
 }
 
-/// 面向全声明式 GUI 壳（如单元 2–4 的 `crates/finyard-gpui`）的纯 Rust 壳层状态机。
+/// 面向全声明式 GUI 壳的纯 Rust 壳层状态机。
 pub struct ShellEngine<S: CoreSession> {
     pub root: PathBuf,
+    pub workbench_mode: bool,
+    pub workbench: WorkbenchState,
+    pub agents_summary: AgentSummary,
     pub tree: Node,
     pub focused: u64,
     pub next_pane: u64,
@@ -156,8 +174,16 @@ pub struct ShellEngine<S: CoreSession> {
 
 impl<S: CoreSession> ShellEngine<S> {
     pub fn new(root: PathBuf, theme: Theme, saved: Saved) -> Self {
+        let agents_summary = workbench::read_agents_summary(&root);
+        let wb = WorkbenchState {
+            default_backend: agents_summary.default_backend.clone(),
+            ..Default::default()
+        };
         Self {
             root,
+            workbench_mode: false,
+            workbench: wb,
+            agents_summary,
             tree: saved.tree,
             focused: saved.focused,
             next_pane: saved.next_pane,
@@ -165,6 +191,51 @@ impl<S: CoreSession> ShellEngine<S> {
             window: saved.window,
             theme,
             panes: saved.panes,
+            picking: BTreeSet::new(),
+            notes: NoticeQueue::new(),
+            session: None,
+            reg: PluginRegistry::new(),
+            ui_mins: HashMap::new(),
+            open: HashMap::new(),
+            arrival: HashMap::new(),
+            recover_panes: HashMap::new(),
+            warned: HashMap::new(),
+            confirms: HashMap::new(),
+            picks: HashMap::new(),
+            asks: HashMap::new(),
+            err_notes: HashMap::new(),
+            closing: ClosingManager::new(),
+            notified: HashMap::new(),
+            resize_pending: BTreeSet::new(),
+            next_confirm: 1,
+            next_token: 0,
+            frames: 0,
+            last_tick: Instant::now(),
+            last_msg: Instant::now(),
+            day: finyard_core::procinfo::local_day(wire::unix_ms()),
+            shutdown_done: false,
+        }
+    }
+
+    /// 构造固定桌面工作台模式的 `ShellEngine`（W2 标准入口）。
+    pub fn new_workbench(root: PathBuf, theme: Theme, saved: WorkbenchSaved) -> Self {
+        let agents_summary = workbench::read_agents_summary(&root);
+        let mut wb = WorkbenchState::from_saved(&saved);
+        wb.default_backend = agents_summary.default_backend.clone();
+        let panes = wb.desired_slots();
+        let focused = wb.main_view.stage_slot().unwrap_or(SLOT_CHAT);
+        Self {
+            root,
+            workbench_mode: true,
+            workbench: wb,
+            agents_summary,
+            tree: Node::Leaf(SLOT_CHAT),
+            focused,
+            next_pane: workbench::SLOT_TERM_BASE,
+            layout_id: saved.id,
+            window: saved.window,
+            theme,
+            panes,
             picking: BTreeSet::new(),
             notes: NoticeQueue::new(),
             session: None,
@@ -201,14 +272,45 @@ impl<S: CoreSession> ShellEngine<S> {
     }
 
     pub fn area(&self) -> Rect {
-        theme::pane_area(&self.theme, self.window)
+        if self.workbench_mode {
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: self.window.0.max(320.0),
+                h: self.window.1.max(240.0),
+            }
+        } else {
+            theme::pane_area(&self.theme, self.window)
+        }
+    }
+
+    /// 固定工作台几何排版（计算左侧边栏、精简顶栏、主舞台、可展开终端区及全部可见逻辑槽位矩形）。
+    pub fn arrange_workbench(&self) -> WorkbenchLayout {
+        self.workbench.arrange(self.window)
     }
 
     pub fn arrange(&self) -> (Vec<(u64, Rect)>, Vec<Divider>) {
-        self.tree.arrange(self.area(), self.gap())
+        if self.workbench_mode {
+            let lay = self.arrange_workbench();
+            (lay.visible_slots, lay.dividers)
+        } else {
+            self.tree.arrange(self.area(), self.gap())
+        }
     }
 
     pub fn content_size(&self, pane: u64) -> (u32, u32) {
+        if self.workbench_mode {
+            let lay = self.arrange_workbench();
+            if let Some((_, r)) = lay.visible_slots.iter().find(|(id, _)| *id == pane) {
+                return (r.w.max(0.0).round() as u32, r.h.max(0.0).round() as u32);
+            }
+            // 后台常驻或已折叠保活的槽位（如 SLOT_NEEDS、收起的 SLOT_TERM）返回非零兜底尺寸，
+            // 防止插件收到 0x0 尺寸而停摆。
+            if pane == SLOT_TERM {
+                return (lay.stage_rect.w.max(320.0).round() as u32, 260);
+            }
+            return (lay.stage_rect.w.max(320.0).round() as u32, lay.stage_rect.h.max(240.0).round() as u32);
+        }
         let (panes, _) = self.arrange();
         panes
             .iter()
@@ -216,7 +318,7 @@ impl<S: CoreSession> ShellEngine<S> {
             .map_or((0, 0), |(_, r)| theme::content_size(&self.theme, r))
     }
 
-    /// 导出可持久化的布局快照。
+    /// 导出可持久化的布局快照（旧版 v1 结构，供兼容测试使用）。
     pub fn saved(&self) -> Saved {
         let leaves = self.tree.leaves();
         Saved {
@@ -229,10 +331,26 @@ impl<S: CoreSession> ShellEngine<S> {
         }
     }
 
-    /// 计算某个放着插件的分区的展示模型（12 态卡片规则）。
+    /// 导出固定工作台 `layout.json` v2 持久化快照。
+    pub fn saved_workbench(&self) -> WorkbenchSaved {
+        self.workbench.to_saved(self.window, self.layout_id.clone())
+    }
+
+    /// 重新只读扫描 `agents.json` 摘要（不修改文件、绝不猜首项）。
+    pub fn refresh_agents_summary(&mut self) {
+        self.agents_summary = workbench::read_agents_summary(&self.root);
+        self.workbench.default_backend = self.agents_summary.default_backend.clone();
+    }
+
+    /// 计算某个放着插件的槽位/分区的展示模型（12 态卡片规则）。
     pub fn pane_visual(&self, pane: u64, r: &Rect) -> Option<PaneVisual> {
         let pid = self.panes.get(&pane)?;
-        let min = self.ui_mins.get(pid).copied().unwrap_or((0.0, 0.0));
+        let mut min = self.ui_mins.get(pid).copied().unwrap_or((0.0, 0.0));
+        if self.workbench_mode && pane == SLOT_SIDEBAR {
+            // 左侧固定边栏宽 200..=420px，避免旧插件清单的宽栏 min_width 把侧栏误判为“分区太小”
+            min.0 = min.0.min(SIDEBAR_MIN_WIDTH);
+            min.1 = min.1.min(160.0);
+        }
         Some(wire::plugin_pane_visual(
             pid,
             self.reg.rec(pid),
@@ -247,6 +365,19 @@ impl<S: CoreSession> ShellEngine<S> {
         ))
     }
 
+    fn sync_workbench_slots(&mut self, sink: &mut dyn ShellSink) {
+        if !self.workbench_mode {
+            return;
+        }
+        let desired = self.workbench.desired_slots();
+        for (slot, pid) in desired {
+            self.panes.entry(slot).or_insert(pid);
+        }
+        self.sync_views(sink);
+        self.note_resizes(sink);
+        sink.on_layout_changed();
+    }
+
     /// 该分区上当前需要优先展示的确认框（关闭事务 > 插件确认框 > 分区启用确认框）。
     pub fn pane_confirm(&self, pane: u64) -> Option<&ConfirmSpec> {
         let plugin = self.open.get(&pane).and_then(|o| self.confirms.get(&o.view));
@@ -257,11 +388,17 @@ impl<S: CoreSession> ShellEngine<S> {
     pub fn handle_command(&mut self, cmd: ShellCommand, sink: &mut dyn ShellSink) -> Result<(), String> {
         match cmd {
             ShellCommand::Split { pane, lr } => {
+                if self.workbench_mode {
+                    return Err("固定工作台模式不支持自由分屏".into());
+                }
                 if !self.split(pane, lr, sink) {
                     return Err("切不了".into());
                 }
             }
             ShellCommand::Close { pane } => {
+                if self.workbench_mode {
+                    return Err("固定工作台模式不支持关闭自由分屏".into());
+                }
                 if !self.close_pane(pane, sink) {
                     return Err("没有这块".into());
                 }
@@ -275,6 +412,22 @@ impl<S: CoreSession> ShellEngine<S> {
                 }
             }
             ShellCommand::Drag { index, pos } => {
+                if self.workbench_mode {
+                    let lay = self.arrange_workbench();
+                    let sidebar_idx = lay.sidebar_divider.is_some();
+                    if sidebar_idx && index == 0 {
+                        self.workbench.resize_sidebar(pos);
+                        self.note_resizes(sink);
+                        sink.on_layout_changed();
+                    } else if lay.term_divider.is_some() {
+                        let term_idx = usize::from(sidebar_idx);
+                        if index == term_idx && self.workbench.drag_terminal_divider(self.window, pos) {
+                            self.note_resizes(sink);
+                            sink.on_layout_changed();
+                        }
+                    }
+                    return Ok(());
+                }
                 let (area, gap) = (self.area(), self.gap());
                 let mins: BTreeMap<u64, (f32, f32)> = self.panes.iter().filter_map(|(p, id)| Some((*p, *self.ui_mins.get(id)?))).collect();
                 let leaf = |p: u64| {
@@ -293,7 +446,12 @@ impl<S: CoreSession> ShellEngine<S> {
                 sink.on_layout_changed();
                 sink.schedule_layout_save();
             }
-            ShellCommand::PickPlugin { pane, plugin_id } => self.pick_plugin(pane, &plugin_id, sink)?,
+            ShellCommand::PickPlugin { pane, plugin_id } => {
+                if self.workbench_mode {
+                    return Err("固定工作台模式不支持每格切换插件".into());
+                }
+                self.pick_plugin(pane, &plugin_id, sink)?;
+            }
             ShellCommand::PluginAction { action, plugin_id } => {
                 if let Some(s) = &self.session {
                     s.act(action, &plugin_id);
@@ -318,6 +476,73 @@ impl<S: CoreSession> ShellEngine<S> {
             ShellCommand::CanvasCopy { view, key } => self.canvas_copy(view, key.as_deref()),
             ShellCommand::CanvasPaste { view, key } => self.canvas_paste(view, key.as_deref(), sink),
             ShellCommand::DeclEvent { view, name, args } => self.emit_decl_event(view, name, args),
+            ShellCommand::SwitchMainView(view) => {
+                self.workbench.switch_main_view(view);
+                if matches!(view, MainView::AgentManager) {
+                    self.refresh_agents_summary();
+                }
+                self.sync_workbench_slots(sink);
+                if let Some(slot) = view.stage_slot() {
+                    self.focus(slot, sink);
+                }
+                sink.schedule_layout_save();
+            }
+            ShellCommand::SetTerminalDock(dock) => {
+                let was_open = self.workbench.terminal_dock.is_open();
+                self.workbench.set_terminal_dock(dock);
+                self.sync_workbench_slots(sink);
+                if self.workbench.terminal_dock.is_open() {
+                    self.focus(SLOT_TERM, sink);
+                } else if was_open && self.focused == SLOT_TERM {
+                    let fallback = self.workbench.main_view.stage_slot().unwrap_or(SLOT_CHAT);
+                    self.focus(fallback, sink);
+                }
+                sink.schedule_layout_save();
+            }
+            ShellCommand::ResizeSidebar(width) => {
+                self.workbench.resize_sidebar(width);
+                self.note_resizes(sink);
+                sink.on_layout_changed();
+            }
+            ShellCommand::ToggleSidebar => {
+                self.workbench.toggle_sidebar();
+                self.note_resizes(sink);
+                sink.on_layout_changed();
+                sink.schedule_layout_save();
+            }
+            ShellCommand::SetSidebarCollapsed(collapsed) => {
+                self.workbench.set_sidebar_collapsed(collapsed);
+                self.note_resizes(sink);
+                sink.on_layout_changed();
+                sink.schedule_layout_save();
+            }
+            ShellCommand::DragTerminalDivider(pos) => {
+                if self.workbench.drag_terminal_divider(self.window, pos) {
+                    self.note_resizes(sink);
+                    sink.on_layout_changed();
+                }
+            }
+            ShellCommand::SelectContext(ctx) => {
+                self.workbench.context = ctx;
+                sink.on_layout_changed();
+            }
+            ShellCommand::UpdateNeedsCount(n) => {
+                if self.workbench.sidebar.pending_needs_count != n {
+                    self.workbench.sidebar.pending_needs_count = n;
+                    sink.on_layout_changed();
+                }
+            }
+            ShellCommand::SetIdleStopSecs(secs) => {
+                if workbench::IDLE_STOP_PRESETS_SECS.contains(&secs) {
+                    self.workbench.idle_stop_secs = secs;
+                    sink.on_layout_changed();
+                    sink.schedule_layout_save();
+                }
+            }
+            ShellCommand::SetDefaultBackend(backend) => {
+                self.workbench.default_backend = backend;
+                sink.on_layout_changed();
+            }
         }
         Ok(())
     }
@@ -382,7 +607,12 @@ impl<S: CoreSession> ShellEngine<S> {
     }
 
     pub fn focus(&mut self, id: u64, sink: &mut dyn ShellSink) {
-        if id != self.focused && self.tree.leaves().contains(&id) {
+        let allowed = if self.workbench_mode {
+            self.panes.contains_key(&id) || self.open.contains_key(&id)
+        } else {
+            self.tree.leaves().contains(&id)
+        };
+        if id != self.focused && allowed {
             self.focused = id;
             for (p, o) in self.open.iter_mut() {
                 if *p != id {
@@ -390,7 +620,9 @@ impl<S: CoreSession> ShellEngine<S> {
                 }
             }
             sink.on_layout_changed();
-            sink.schedule_layout_save();
+            if !self.workbench_mode {
+                sink.schedule_layout_save();
+            }
         }
     }
 
@@ -595,6 +827,13 @@ impl<S: CoreSession> ShellEngine<S> {
             }
             Event::Refused { what, id, why } => log(&format!("{what} {id} 没做成：{why}")),
             Event::Watch(w) => log(&format!("插件目录监听：{w:?}")),
+            Event::NeedsCount(n) => {
+                let count = n as u64;
+                if self.workbench.sidebar.pending_needs_count != count {
+                    self.workbench.sidebar.pending_needs_count = count;
+                    sink.on_layout_changed();
+                }
+            }
         }
     }
 
@@ -740,6 +979,14 @@ impl<S: CoreSession> ShellEngine<S> {
                 let res = self.open.get_mut(&pane).expect("刚找到").decl.apply_tree(&root);
                 match res {
                     Ok(eff) => {
+                        if self.workbench_mode
+                            && pane == SLOT_NEEDS
+                            && let Some(badge_n) = workbench::extract_needs_badge(&root)
+                            && self.workbench.sidebar.pending_needs_count != badge_n
+                        {
+                            self.workbench.sidebar.pending_needs_count = badge_n;
+                            sink.on_layout_changed();
+                        }
                         let o = self.open.get_mut(&pane).expect("刚找到");
                         let fk = o.decl.feed_key().map(str::to_string);
                         o.rows.retain(|k, _| Some(k) == fk.as_ref());
@@ -1527,7 +1774,15 @@ impl<S: CoreSession> ShellEngine<S> {
     fn close_panes(&self, t: &Target) -> Vec<u64> {
         match t {
             Target::Pane(p) | Target::Swap(p, _) => vec![*p],
-            Target::Quit => self.tree.leaves(),
+            Target::Quit => {
+                if self.workbench_mode {
+                    let mut all: BTreeSet<u64> = self.panes.keys().copied().collect();
+                    all.extend(self.open.keys().copied());
+                    all.into_iter().collect()
+                } else {
+                    self.tree.leaves()
+                }
+            }
         }
     }
 
@@ -1668,11 +1923,16 @@ impl<S: CoreSession> ShellEngine<S> {
 
     fn check_ready(&mut self, pane: u64, sink: &mut dyn ShellSink) {
         let (panes, _) = self.arrange();
-        let shown = panes
-            .iter()
-            .find(|(id, _)| *id == pane)
-            .and_then(|(id, r)| self.pane_visual(*id, r))
-            .is_some_and(|v| v.ui_code == 1);
+        let shown = if let Some((id, r)) = panes.iter().find(|(id, _)| *id == pane) {
+            self.pane_visual(*id, r).is_some_and(|v| v.ui_code == 1)
+        } else if self.workbench_mode {
+            // 后台常驻或已折叠保活的槽位（如 SLOT_NEEDS、收起的 SLOT_TERM）用主舞台矩形校验运行态，
+            // 避免因当前不在前台可见列表而卡住 Arrived 上报。
+            let fallback = self.arrange_workbench().stage_rect;
+            self.pane_visual(pane, &fallback).is_some_and(|v| v.ui_code == 1)
+        } else {
+            false
+        };
         let Some(o) = self.open.get_mut(&pane) else { return };
         let canvases = o.boards.values().all(|b| b.settled_once());
         if o.ready && canvases && o.ready_after.is_none() && shown {
@@ -2021,5 +2281,123 @@ mod tests {
         engine.pump(&mut sink);
         assert!(!engine.closing.is_open());
         assert_eq!(engine.tree.leaves(), vec![1]);
+    }
+
+    #[test]
+    fn workbench_engine_keeps_collapsed_term_alive_and_syncs_needs_badge() {
+        use crate::workbench::{SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SettingsTab};
+
+        let mut engine = ShellEngine::new_workbench(PathBuf::from("/tmp"), Theme::builtin_light(), WorkbenchSaved::default());
+        assert!(engine.workbench_mode);
+        assert_eq!(engine.workbench.main_view, MainView::WorkspaceChat);
+        assert!(engine.panes.contains_key(&SLOT_SIDEBAR));
+        assert!(engine.panes.contains_key(&SLOT_CHAT));
+        assert!(engine.panes.contains_key(&SLOT_NEEDS));
+        assert!(!engine.panes.contains_key(&SLOT_SETTINGS_PLUGINS));
+        assert!(!engine.panes.contains_key(&SLOT_SETTINGS_EXAMPLE));
+
+        let mut session = MockSession::new();
+        for (key, id, close_check) in [
+            ("b/ws", "finyard.workspaces", false),
+            ("b/chat", "finyard.chat", false),
+            ("b/needs", "finyard.needs", false),
+            ("b/term", "finyard.term", true),
+            ("b/mgr", "finyard.manager", false),
+            ("b/ex", "finyard.example", false),
+        ] {
+            session.events.push_back(Event::Changed(json!({
+                "key": key,
+                "id": id,
+                "name": id,
+                "kind": "ui",
+                "state": "running",
+                "generation": 1
+            })));
+            session.events.push_back(Event::Host(host::Event::Handshake {
+                id: id.into(),
+                generation: 1,
+                dir: PathBuf::from("/nonexistent"),
+                close_check,
+                ms: 0.0,
+            }));
+        }
+
+        let mut sink = MockSink::default();
+        engine.attach_session(session, &mut sink);
+        engine.pump(&mut sink);
+
+        // 1. 固定工作台拒绝旧式自由分屏命令
+        assert!(engine.handle_command(ShellCommand::Split { pane: SLOT_CHAT, lr: true }, &mut sink).is_err());
+
+        // 2. 红点双路同步：核心 Event::NeedsCount 与 SLOT_NEEDS 声明式树头徽标均生效
+        let needs_view = engine.open[&SLOT_NEEDS].view;
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.needs".into(),
+            1,
+            PluginMsg::Ui {
+                view: needs_view,
+                root: json!({
+                    "type": "page",
+                    "children": [
+                        { "type": "header", "text": "待处理", "badge": "4" }
+                    ]
+                }),
+            },
+        ));
+        engine.pump(&mut sink);
+        assert_eq!(engine.workbench.sidebar.pending_needs_count, 4);
+
+        engine.handle_event(Event::NeedsCount(2), &mut sink);
+        assert_eq!(engine.workbench.sidebar.pending_needs_count, 2);
+
+        // 3. 展开终端 -> SLOT_TERM 打开；收起终端 -> 隐藏但不发送 ViewClose，退出仍发 CloseCheck 保护前台进程
+        engine
+            .handle_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.35 }), &mut sink)
+            .unwrap();
+        assert!(engine.open.contains_key(&SLOT_TERM));
+        let term_view = engine.open[&SLOT_TERM].view;
+
+        engine
+            .handle_command(ShellCommand::SetTerminalDock(TerminalDock::Collapsed), &mut sink)
+            .unwrap();
+        assert!(engine.open.contains_key(&SLOT_TERM), "收起终端绝不能杀死或关闭 SLOT_TERM 视图");
+        assert!(
+            !engine
+                .session
+                .as_ref()
+                .unwrap()
+                .sent
+                .borrow()
+                .iter()
+                .any(|(_, _, m)| matches!(m, HostMsg::ViewClose { view } if *view == term_view)),
+            "收起终端不应发送 ViewClose"
+        );
+
+        // 请求退出：即使终端已收起，仍向 SLOT_TERM 发送 CloseCheck
+        engine.handle_command(ShellCommand::RequestClose(Target::Quit), &mut sink).unwrap();
+        assert!(engine.closing.is_open());
+        assert!(
+            engine
+                .session
+                .as_ref()
+                .unwrap()
+                .sent
+                .borrow()
+                .iter()
+                .any(|(id, _, m)| id == "finyard.term" && matches!(m, HostMsg::CloseCheck { view, .. } if *view == term_view)),
+            "终端折叠态下退出必须仍受 close_check 保护"
+        );
+
+        // 4. 设置子页按需打开插件管理与示例
+        engine
+            .handle_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::Plugins)), &mut sink)
+            .unwrap();
+        assert!(engine.open.contains_key(&SLOT_SETTINGS_PLUGINS));
+        assert!(!engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
+
+        engine
+            .handle_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::Example)), &mut sink)
+            .unwrap();
+        assert!(engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
     }
 }

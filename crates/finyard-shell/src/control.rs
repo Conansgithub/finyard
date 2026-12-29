@@ -12,6 +12,16 @@ use serde_json::Value as J;
 
 use crate::layout::{Divider, Rect};
 use crate::notice::{NoticeItem, SHOWN};
+use crate::workbench::{MainView, SidebarState, TERM_BOTTOM_DEFAULT_RATIO, TERM_RIGHT_DEFAULT_RATIO, TerminalDock};
+
+/// 工作台侧边栏控制动作。
+#[derive(Clone, Debug, PartialEq)]
+pub enum SidebarAction {
+    Toggle,
+    Show,
+    Hide,
+    Width(f32),
+}
 
 /// 解析后的控制协议命令。
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +34,10 @@ pub enum ControlCommand {
     Theme(Option<String>),
     Pick { pane: u64, plugin_id: String },
     PluginAction { action: Action, plugin_id: String },
+    WbState,
+    WbView(MainView),
+    WbTerm(TerminalDock),
+    WbSidebar(SidebarAction),
     Panic,
     Status,
     Type(String),
@@ -92,6 +106,44 @@ pub fn parse_command(line: &str) -> Result<ControlCommand, String> {
                 _ => Action::Restart,
             };
             ControlCommand::PluginAction { action, plugin_id }
+        }
+        "wb_state" => ControlCommand::WbState,
+        "wb_view" => {
+            let raw = w
+                .get(1)
+                .ok_or("缺视图名（chat|needs|agents|settings:general|settings:plugins|settings:example）")?;
+            let view = MainView::parse(raw).ok_or_else(|| format!("不认识的工作台视图：{raw}"))?;
+            ControlCommand::WbView(view)
+        }
+        "wb_term" => {
+            let mode = w.get(1).copied().ok_or("缺终端模式（collapsed|bottom|right）")?;
+            let ratio = w.get(2).and_then(|s| s.parse::<f32>().ok());
+            let dock = match mode {
+                "collapsed" | "closed" | "off" => TerminalDock::Collapsed,
+                "bottom" => TerminalDock::BottomDrawer {
+                    ratio: ratio.unwrap_or(TERM_BOTTOM_DEFAULT_RATIO),
+                }
+                .clamped(),
+                "right" => TerminalDock::RightSplit {
+                    ratio: ratio.unwrap_or(TERM_RIGHT_DEFAULT_RATIO),
+                }
+                .clamped(),
+                other => return Err(format!("不认识的终端模式：{other}")),
+            };
+            ControlCommand::WbTerm(dock)
+        }
+        "wb_sidebar" => {
+            let arg = w.get(1).copied().ok_or("缺侧边栏参数（toggle|show|hide|<width>）")?;
+            let action = match arg {
+                "toggle" => SidebarAction::Toggle,
+                "show" => SidebarAction::Show,
+                "hide" => SidebarAction::Hide,
+                other => {
+                    let width = other.parse::<f32>().map_err(|_| format!("侧边栏参数不对：{other}"))?;
+                    SidebarAction::Width(SidebarState::clamp_width(width))
+                }
+            };
+            ControlCommand::WbSidebar(action)
         }
         "panic" => ControlCommand::Panic,
         "status" => ControlCommand::Status,
@@ -250,6 +302,24 @@ mod tests {
         );
         assert_eq!(parse_command("window hide").unwrap(), ControlCommand::WindowVisible(false));
         assert_eq!(parse_command("window show").unwrap(), ControlCommand::WindowVisible(true));
+        assert_eq!(parse_command("wb_state").unwrap(), ControlCommand::WbState);
+        assert_eq!(
+            parse_command("wb_view settings:plugins").unwrap(),
+            ControlCommand::WbView(MainView::Settings(crate::workbench::SettingsTab::Plugins))
+        );
+        assert_eq!(
+            parse_command("wb_term bottom 0.4").unwrap(),
+            ControlCommand::WbTerm(TerminalDock::BottomDrawer { ratio: 0.4 })
+        );
+        assert_eq!(
+            parse_command("wb_term right").unwrap(),
+            ControlCommand::WbTerm(TerminalDock::RightSplit {
+                ratio: TERM_RIGHT_DEFAULT_RATIO
+            })
+        );
+        assert_eq!(parse_command("wb_term collapsed").unwrap(), ControlCommand::WbTerm(TerminalDock::Collapsed));
+        assert_eq!(parse_command("wb_sidebar toggle").unwrap(), ControlCommand::WbSidebar(SidebarAction::Toggle));
+        assert_eq!(parse_command("wb_sidebar 320").unwrap(), ControlCommand::WbSidebar(SidebarAction::Width(320.0)));
         assert!(parse_command("unknown_cmd").is_err());
     }
 

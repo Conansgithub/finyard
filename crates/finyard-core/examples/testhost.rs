@@ -271,6 +271,7 @@ fn pline(e: &plugins::Event) -> String {
         plugins::Event::SettingsBad(finyard_core::home::SetAside::Stuck(why)) => format!("SETTINGS_STUCK {why}"),
         plugins::Event::Refused { what, id, why } => format!("REFUSED {what} {id} {why}"),
         plugins::Event::NeedUi { id, dir, ask } => format!("NEED_UI {id} {} ask={ask}", dir.display()),
+        plugins::Event::NeedsCount(n) => format!("NEEDS_COUNT {n}"),
     }
 }
 

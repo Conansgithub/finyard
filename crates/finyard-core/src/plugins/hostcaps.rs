@@ -178,6 +178,11 @@ impl Table {
                 ),
             }
         }
+        let now = self.coord.needs_count();
+        if now != self.last_needs_count {
+            self.last_needs_count = now;
+            let _ = self.out.send(super::Event::NeedsCount(now));
+        }
     }
 }
 
