@@ -377,6 +377,14 @@ impl CanvasSurface {
 
     /// 合并一帧来自 `ShellEngine` 的共享内存行条带增量，上传新 `RenderImage` 并立即释放上一帧纹理。
     pub fn apply_commit(&mut self, commit: CanvasFrameCommit, window: &mut Window, cx: &mut Context<Self>) -> CanvasSummary {
+        self.apply_commit_with_visibility(commit, true, window, cx)
+    }
+
+    /// 按当前可见性合并一帧共享内存行条带增量：
+    /// - 始终更新 CPU 后备像素缓冲 `backing_bgra`（保留隐藏标签期间的终端最新画面）；
+    /// - 仅当 `upload_gpu == true` 时创建并替换 GPU `RenderImage`；
+    /// - 当 `upload_gpu == false` 时立即释放 GPU 纹理，确保隐藏终端标签 `live_images == 0`。
+    pub fn apply_commit_with_visibility(&mut self, commit: CanvasFrameCommit, upload_gpu: bool, window: &mut Window, cx: &mut Context<Self>) -> CanvasSummary {
         let (w, h, row_h, rows) = commit.geom;
         if let Some(pen) = commit.pen {
             self.pen = pen;
@@ -452,24 +460,54 @@ impl CanvasSurface {
             }
         }
 
-        if let Some(rgba_img) = RgbaImage::from_raw(w, h, self.backing_bgra.clone()) {
-            let next_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)]));
-            let prev = self.image.replace(next_img);
+        if upload_gpu {
+            if let Some(rgba_img) = RgbaImage::from_raw(w, h, self.backing_bgra.clone()) {
+                let next_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)]));
+                let prev = self.image.replace(next_img);
+                {
+                    let mut m = self.metrics.borrow_mut();
+                    m.frames_applied += 1;
+                    m.strips_blitted += blitted;
+                    m.images_created += 1;
+                }
+                if let Some(old_img) = prev {
+                    cx.drop_image(old_img, Some(window));
+                    self.metrics.borrow_mut().images_dropped += 1;
+                }
+                self.pending_commit_at = Some(Instant::now());
+            }
+        } else {
             {
                 let mut m = self.metrics.borrow_mut();
                 m.frames_applied += 1;
                 m.strips_blitted += blitted;
-                m.images_created += 1;
             }
-            if let Some(old_img) = prev {
-                cx.drop_image(old_img, Some(window));
-                self.metrics.borrow_mut().images_dropped += 1;
-            }
-            self.pending_commit_at = Some(Instant::now());
+            self.release_image(Some(window), cx);
         }
 
         cx.notify();
         self.summary()
+    }
+
+    /// 隐藏标签切回可见时，从 CPU 后备缓冲 `backing_bgra` 秒级重建 GPU `RenderImage`。
+    pub fn ensure_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image.is_some() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let expected = (self.width as usize).saturating_mul(self.height as usize).saturating_mul(4);
+        if self.backing_bgra.len() != expected {
+            return;
+        }
+        if let Some(rgba_img) = RgbaImage::from_raw(self.width, self.height, self.backing_bgra.clone()) {
+            let next_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)]));
+            let prev = self.image.replace(next_img);
+            self.metrics.borrow_mut().images_created += 1;
+            if let Some(old_img) = prev {
+                cx.drop_image(old_img, Some(window));
+                self.metrics.borrow_mut().images_dropped += 1;
+            }
+            cx.notify();
+        }
     }
 
     /// 通过 `window.defer` 在当前 GPUI 效应周期末尾派发事件，确保 `CanvasSurface` 的实体租约已归还，

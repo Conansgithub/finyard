@@ -11,7 +11,7 @@ use finyard_chat::jump::{self, Jump};
 use finyard_chat::place::git_root;
 use finyard_chat::{code, now_ms, s, why};
 use finyard_plugin::agent::State5;
-use finyard_plugin::proto::Level;
+use finyard_plugin::proto::{HOST_CONTEXT_CB, Level};
 use finyard_plugin::serde_json::{Value, json};
 use finyard_plugin::{Answer, App, Ctx, Error};
 use finyard_workspaces::{Board, Key, Repo, Since, Status, Wt, name_all, repos, ui};
@@ -61,6 +61,12 @@ struct Form {
 
 #[derive(Default)]
 struct View {
+    /// 固定工作台左侧边栏紧凑折叠树模式（由壳层 `ViewOpen.context.mode == "sidebar"` 开启）
+    sidebar: bool,
+    collapsed_repos: HashSet<String>,
+    collapsed_wts: HashSet<String>,
+    active_wt: Option<String>,
+    active_conv: Option<String>,
     /// 0 会话（5 态总览）、1 工作区（按仓库）
     tab: i64,
     sel: String,
@@ -69,6 +75,20 @@ struct View {
     form_seq: i64,
     /// 上次发出去的那棵树
     tree: Value,
+}
+
+impl View {
+    fn apply_context(&mut self, ctx: &Value) {
+        if let Some(mode) = ctx.get("mode").and_then(Value::as_str) {
+            self.sidebar = mode == "sidebar";
+        }
+        if let Some(v) = ctx.get("active_wt") {
+            self.active_wt = v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+        if let Some(v) = ctx.get("active_conv") {
+            self.active_conv = v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -136,7 +156,6 @@ impl Ws {
         let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
         let (counts, banner) = (b.counts(), self.fleet.banner(None));
         for (view, v) in &mut self.views {
-            let rows = if v.tab == 0 { b.overview(&v.sel) } else { b.spaces(&v.sel) };
             let form = v.form.as_ref().map(|f| ui::Form {
                 repos: self.repos.iter().map(|r| (r.root.as_str(), r.name.as_str())).collect(),
                 root: &f.root,
@@ -146,14 +165,24 @@ impl Ws {
                 err: &f.err,
                 seq: v.form_seq,
             });
-            let tree = ui::page(&ui::Page {
-                tab: v.tab,
-                counts: &counts,
-                banner: &banner,
-                rows: &rows,
-                detail: &b.detail(&v.sel),
-                form,
-            });
+            let tree = if v.sidebar {
+                let items = b.sidebar_tree(&v.collapsed_repos, &v.collapsed_wts, v.active_wt.as_deref(), v.active_conv.as_deref());
+                ui::sidebar_page(&ui::SidebarPage {
+                    banner: &banner,
+                    items: &items,
+                    form,
+                })
+            } else {
+                let rows = if v.tab == 0 { b.overview(&v.sel) } else { b.spaces(&v.sel) };
+                ui::page(&ui::Page {
+                    tab: v.tab,
+                    counts: &counts,
+                    banner: &banner,
+                    rows: &rows,
+                    detail: &b.detail(&v.sel),
+                    form,
+                })
+            };
             if v.tree != tree {
                 cx.ui(*view, &tree)?;
                 v.tree = tree;
@@ -303,12 +332,30 @@ impl Ws {
             }
             let repo = m.repos.iter_mut().find(|x| x.root == main).expect("刚登记");
             repo.take_list(&v);
-            if let (Some(w), Some(v)) = (repo.wts.first(), m.views.get_mut(&view)) {
-                v.sel = format!("w:{}", w.id);
+            let first_wt = repo.wts.first().map(|w| (w.id.clone(), w.path.clone(), w.name.clone()));
+            let mut nav_first = None;
+            if let (Some((wt_id, wt_path, wt_branch)), Some(v)) = (first_wt, m.views.get_mut(&view)) {
+                v.sel = format!("w:{wt_id}");
+                if v.sidebar {
+                    v.active_wt = Some(wt_id.clone());
+                    v.active_conv = None;
+                    nav_first = Some((main.clone(), wt_id, wt_path, wt_branch));
+                }
             }
             let paths: Vec<String> = repo.wts.iter().filter(|w| !w.gone).map(|w| w.path.clone()).collect();
             for p in paths {
                 m.look(cx, p)?;
+            }
+            if let Some((repo_root, wt_id, cwd, branch)) = nav_first {
+                let _ = cx.navigate(
+                    "select_workspace",
+                    json!({
+                        "repo_root": repo_root,
+                        "wt_id": wt_id,
+                        "cwd": cwd,
+                        "branch": branch,
+                    }),
+                );
             }
             m.draw(cx)
         };
@@ -397,18 +444,35 @@ impl Ws {
                 ..Wt::default()
             };
             w.take_status(&v);
-            let (id, cwd) = (w.id.clone(), w.path.clone());
+            let (id, cwd, branch_name) = (w.id.clone(), w.path.clone(), w.name.clone());
             if let Some(repo) = m.repos.iter_mut().find(|x| x.root == root)
                 && !repo.wts.iter().any(|x| x.id == id)
             {
                 repo.wts.push(w);
             }
+            let mut sidebar_mode = false;
             if let Some(v) = m.views.get_mut(&view).filter(|v| v.form.as_ref().is_some_and(|f| f.busy)) {
                 v.form = None;
                 (v.tab, v.sel) = (1, format!("w:{id}"));
+                sidebar_mode = v.sidebar;
+                if sidebar_mode {
+                    v.active_wt = Some(id.clone());
+                    v.active_conv = None;
+                }
             }
-            m.reload(cx, root)?;
-            if chat {
+            m.reload(cx, root.clone())?;
+            if sidebar_mode {
+                let action = if chat { "new_conv" } else { "select_workspace" };
+                let _ = cx.navigate(
+                    action,
+                    json!({
+                        "repo_root": root,
+                        "wt_id": id,
+                        "cwd": cwd,
+                        "branch": branch_name,
+                    }),
+                );
+            } else if chat {
                 m.jump(cx, Jump::New { cwd })?;
             }
             m.draw(cx)
@@ -450,6 +514,7 @@ impl Ws {
         let t = Target {
             view,
             root: root.clone(),
+            wt_id: w.id.clone(),
             path: w.path.clone(),
             name: name.clone(),
             left: if w.detached { "" } else { "，分支还在" },
@@ -478,6 +543,9 @@ impl Ws {
                 Ok(_) => {
                     for x in &mut m.repos {
                         x.wts.retain(|w| w.path != t.path);
+                    }
+                    if m.views.get(&t.view).is_some_and(|v| v.sidebar) {
+                        let _ = cx.navigate("workspace_removed", json!({ "wt_id": t.wt_id }));
                     }
                     cx.notify(Level::Info, &format!("清理好了：{}{}", t.name, t.left))?;
                     m.reload(cx, t.root)?;
@@ -583,10 +651,76 @@ impl Ws {
 struct Target {
     view: u64,
     root: String,
+    wt_id: String,
     path: String,
     name: String,
     /// 清理好以后补的那半句
     left: &'static str,
+}
+
+impl Ws {
+    fn open_form_for_repo(&mut self, cx: &Ctx<Ws>, view: u64, root: String) -> Result<(), Error> {
+        if !self.repos.iter().any(|r| r.root == root) {
+            return Ok(());
+        }
+        if let Some(v) = self.views.get_mut(&view) {
+            v.collapsed_repos.remove(&root);
+            v.form = Some(Form { root, ..Form::default() });
+            v.form_seq += 1;
+        }
+        self.draw(cx)
+    }
+
+    fn sidebar_select_wt(&mut self, cx: &Ctx<Ws>, view: u64, wt_id: &str, new_conv: bool) -> Result<(), Error> {
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        let Some(at) = b.find_wt(wt_id) else { return Ok(()) };
+        let w = b.wt(at);
+        let payload = json!({
+            "repo_root": b.repos[at.0].root,
+            "wt_id": w.id,
+            "cwd": w.path,
+            "branch": w.name,
+        });
+        if let Some(v) = self.views.get_mut(&view) {
+            v.active_wt = Some(w.id.clone());
+            v.active_conv = None;
+            v.form = None;
+        }
+        cx.navigate(if new_conv { "new_conv" } else { "select_workspace" }, payload)?;
+        self.draw(cx)
+    }
+
+    fn sidebar_open_conv(&mut self, cx: &Ctx<Ws>, view: u64, key: &str) -> Result<(), Error> {
+        let Key::Sess(id) = Key::parse(key) else { return Ok(()) };
+        let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
+        let Some(x) = b.find_sess(&id) else { return Ok(()) };
+        let (repo_root, wt_id, cwd, branch) = match x.wt {
+            Some(at) => {
+                let w = b.wt(at);
+                (Some(b.repos[at.0].root.clone()), Some(w.id.clone()), w.path.clone(), Some(w.name.clone()))
+            }
+            None => (None, x.ext.worktree.clone(), s(x.sm, "cwd").to_string(), x.ext.branch.clone()),
+        };
+        let conv_full = format!("{}/{}", id.prov, id.conv);
+        if let Some(v) = self.views.get_mut(&view) {
+            v.active_wt = wt_id.clone();
+            v.active_conv = Some(conv_full);
+            v.form = None;
+        }
+        cx.navigate(
+            "open_conv",
+            json!({
+                "provider": id.prov,
+                "conv": id.conv,
+                "repo_root": repo_root,
+                "wt_id": wt_id,
+                "cwd": cwd,
+                "branch": branch,
+                "active_agent": x.ext.backend,
+            }),
+        )?;
+        self.draw(cx)
+    }
 }
 
 /// 这个路径不能用：磁盘上有了（断头的符号链接也算），或者正在建。
@@ -621,7 +755,11 @@ fn main() {
     name_all(&mut ws.repos);
     App::new(ws)
         .on_open(|m, cx, view, _, _| {
-            m.views.insert(view, View::default());
+            let mut v = View::default();
+            if let Some(ctx) = cx.view_context(view) {
+                v.apply_context(&ctx);
+            }
+            m.views.insert(view, v);
             if let Some(t) = m.trouble.take() {
                 cx.notify(Level::Warn, &t)?;
             }
@@ -630,6 +768,36 @@ fn main() {
             m.refresh(cx)?;
             m.draw(cx)
         })
+        .on(HOST_CONTEXT_CB, |m, cx, view, a| {
+            if let (Some(ctx), Some(v)) = (a.first(), m.views.get_mut(&view)) {
+                v.apply_context(ctx);
+            }
+            m.draw(cx)
+        })
+        .on("sb-toggle-repo", |m, cx, view, a| {
+            let root = arg(a, 0);
+            if let Some(v) = m.views.get_mut(&view)
+                && !v.collapsed_repos.remove(root)
+            {
+                v.collapsed_repos.insert(root.to_string());
+            }
+            m.draw(cx)
+        })
+        .on("sb-toggle-wt", |m, cx, view, a| {
+            let wt_id = arg(a, 0);
+            if let Some(v) = m.views.get_mut(&view)
+                && !v.collapsed_wts.remove(wt_id)
+            {
+                v.collapsed_wts.insert(wt_id.to_string());
+            }
+            m.draw(cx)
+        })
+        .on("sb-new-wt", |m, cx, view, a| m.open_form_for_repo(cx, view, arg(a, 0).to_string()))
+        .on("sb-select-wt", |m, cx, view, a| m.sidebar_select_wt(cx, view, arg(a, 0), false))
+        .on("sb-new-conv", |m, cx, view, a| m.sidebar_select_wt(cx, view, arg(a, 0), true))
+        .on("sb-open-conv", |m, cx, view, a| m.sidebar_open_conv(cx, view, arg(a, 0)))
+        .on("sb-clean-wt", |m, cx, view, a| m.clean(cx, view, arg(a, 0)))
+        .on("sb-forget-repo", |m, cx, _, a| m.forget(cx, arg(a, 0)))
         .on_close(|m, _, view| {
             m.views.remove(&view);
             Ok(())

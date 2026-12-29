@@ -190,7 +190,11 @@ fn calls_go_to_the_owner() {
         r.ok(&c, json!({"queued": true, "qid": 1}));
         r.cb(1, "stop", json!([]));
         assert_eq!(r.call(prov, "interrupt")["args"]["conv"], "same");
-        assert!(r.calls.iter().all(|c| c["to"] == prov), "别的提供方也收到了：{:?}", r.calls);
+        assert!(
+            r.calls.iter().filter(|c| !c["to"].is_null()).all(|c| c["to"] == prov),
+            "别的提供方也收到了：{:?}",
+            r.calls
+        );
         // 打开 v1.1 的会话会问一次空闲时间，不留给下一轮
         r.calls.clear();
         r.cb(1, "back", json!([]));

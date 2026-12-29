@@ -325,6 +325,13 @@ impl ViewDeclCache {
         }
     }
 
+    /// 将本视图已有像素缓冲的画布重新生成 GPU 纹理（切回隐藏标签时秒级重绘）。
+    pub fn ensure_all_canvases(&self, window: &mut Window, cx: &mut App) {
+        for surf in self.canvases.values() {
+            surf.update(cx, |s, cx| s.ensure_image(window, cx));
+        }
+    }
+
     /// 开始编辑某个带原地改名动作的 `Kind::Text`。
     pub fn begin_inline_edit(&self, key: String, initial: String, action: DeclAction, on_event: DeclEventHandler, window: &mut Window, cx: &mut App) {
         let state = cx.new(|cx| InputState::new(window, cx).default_value(initial));
@@ -440,8 +447,28 @@ impl DeclHost {
 
     /// 将一帧共享内存画布行条带提交应用到对应 [`CanvasSurface`]，自动替换并 `drop_image` 旧帧。
     pub fn apply_canvas_commit(&mut self, commit: CanvasFrameCommit, window: &mut Window, cx: &mut App) -> Option<CanvasSummary> {
+        self.apply_canvas_commit_for_visibility(commit, true, window, cx)
+    }
+
+    /// 按可见性应用画布提交：不可见视图仅更新 CPU 后备缓冲且不占用 GPU 纹理。
+    pub fn apply_canvas_commit_for_visibility(&mut self, commit: CanvasFrameCommit, visible: bool, window: &mut Window, cx: &mut App) -> Option<CanvasSummary> {
         let surface = self.views.get(&commit.view)?.canvases.get(&commit.name)?.clone();
-        Some(surface.update(cx, |s, cx| s.apply_commit(commit, window, cx)))
+        Some(surface.update(cx, |s, cx| s.apply_commit_with_visibility(commit, visible, window, cx)))
+    }
+
+    /// 同步全部视图的 GPU 纹理可见性：非当前可见视图立即 `cx.drop_image` 释放显存，
+    /// 当前可见视图按需从后备缓冲秒级重建纹理，保持单可见画布 `live_images <= 1`。
+    pub fn sync_canvas_visibility(&self, visible_views: &HashSet<u64>, window: &mut Window, cx: &mut App) {
+        for (view_id, cache) in &self.views {
+            if !visible_views.contains(view_id) {
+                cache.release_all_canvases(Some(window), cx);
+            }
+        }
+        for (view_id, cache) in &self.views {
+            if visible_views.contains(view_id) {
+                cache.ensure_all_canvases(window, cx);
+            }
+        }
     }
 
     /// 检查当前窗口焦点是否落在某块画布上（可选仅检查指定 `view`），若是则返回 `true`。

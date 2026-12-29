@@ -29,7 +29,7 @@ use finyard_shell::decl_state::{DeclViewState, PenState};
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{CanvasFrameCommit, DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
-use finyard_shell::workbench::{SLOT_CHAT, SLOT_TERM, TerminalDock, WorkbenchSaved};
+use finyard_shell::workbench::{ActiveContext, SLOT_CHAT, SLOT_TERM_BASE as SLOT_TERM, TerminalDock, WorkbenchSaved};
 use gpui_kit::base::Root;
 use gpui_kit::component::input::Enter;
 use gpui_kit::test::TestWindowExt;
@@ -1173,4 +1173,131 @@ fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: 
         cbs2.iter().any(|(v, n, a)| *v == 80 && n == "text" && a == &vec![json!("a"), json!("screen")]),
         "画布聚焦后普通字符输入应正常转发: {cbs2:?}"
     );
+}
+
+#[gpui_kit::test]
+fn hidden_terminal_tabs_drop_gpu_images_keeping_live_images_le_one_and_restore_on_switch(cx: &mut TestAppContext) {
+    let (window, app, _session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1200.0), px(780.0)));
+
+    // 工作区 A 展开终端 -> 分配槽位 SLOT_TERM (100)，挂载并投递一帧
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(
+                ShellCommand::SelectContext(ActiveContext {
+                    repo_root: Some("/tmp/repo".into()),
+                    wt_id: Some("wt-a".into()),
+                    cwd: Some("/tmp/repo".into()),
+                    branch: Some("main".into()),
+                    ..Default::default()
+                }),
+                window,
+                cx,
+            )
+            .unwrap();
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.38 }), window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let tab1 = cx.read(|cx| app.read(cx).engine.workbench.active_term_slot().unwrap());
+    mount_canvas_view(&app, window, cx, tab1, "finyard.term", 201, &term_tree());
+
+    let push_frame = |view: u64, seq: u64, r: u8, g: u8, b: u8| {
+        let strip = finyard_shell::canvas::PixelStrip {
+            width: 32,
+            height: 16,
+            rgba: [r, g, b, 255].repeat(32 * 16),
+        };
+        finyard_shell::sink::CanvasFrameCommit {
+            view,
+            name: "screen".into(),
+            buf: view,
+            seq,
+            is_new_segment: seq == 1,
+            geom: (32, 16, 16, 1),
+            strips: vec![(0, strip)],
+            pen: None,
+        }
+    };
+
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.decl_host
+                .apply_canvas_commit_for_visibility(push_frame(201, 1, 20, 120, 220), true, window, cx);
+        });
+        window.render_frame(cx);
+        let m = app.read(cx).canvas_metrics();
+        assert_eq!(m.live_images(), 1, "单可见终端标签应只占 1 张 GPU 纹理：{m:?}");
+    })
+    .unwrap();
+
+    // 在工作区 A 新建第 2 个标签 -> 切到 tab2 时，隐藏的 tab1 必须立即释放 GPU 纹理，live_images <= 1
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::OpenTerminalTab, window, cx).unwrap();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let tab2 = cx.read(|cx| app.read(cx).engine.workbench.active_term_slot().unwrap());
+    assert_ne!(tab1, tab2);
+    mount_canvas_view(&app, window, cx, tab2, "finyard.term", 202, &term_tree());
+
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            // 同步可见性并给 tab2 投递首帧，同时给后台隐藏的 tab1 投递一帧（不能创建 GPU 纹理）
+            this.decl_host
+                .apply_canvas_commit_for_visibility(push_frame(202, 1, 80, 200, 100), true, window, cx);
+            this.decl_host
+                .apply_canvas_commit_for_visibility(push_frame(201, 2, 240, 80, 40), false, window, cx);
+            let vis = [202u64].into_iter().collect();
+            this.decl_host.sync_canvas_visibility(&vis, window, cx);
+        });
+        window.render_frame(cx);
+        let m = app.read(cx).canvas_metrics();
+        assert!(m.live_images() <= 1, "多标签切换与后台刷新必须保持 live_images <= 1：{m:?}");
+        assert!(
+            !app.read(cx).decl_host.view(201).unwrap().canvas_surface("screen").unwrap().read(cx).has_image(),
+            "隐藏标签 tab1 必须释放 GPU RenderImage"
+        );
+        assert!(
+            app.read(cx).decl_host.view(202).unwrap().canvas_surface("screen").unwrap().read(cx).has_image(),
+            "当前可见标签 tab2 应持有 GPU RenderImage"
+        );
+    })
+    .unwrap();
+
+    // 切回 tab1 -> tab2 释放纹理，tab1 从后备像素缓冲秒级重建纹理，live_images 仍为 1
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::SwitchTerminalTab(tab1), window, cx).unwrap();
+        });
+        window.render_frame(cx);
+        let m = app.read(cx).canvas_metrics();
+        assert_eq!(m.live_images(), 1, "切回 tab1 后应仅保留 1 张 GPU 纹理：{m:?}");
+        assert!(
+            app.read(cx).decl_host.view(201).unwrap().canvas_surface("screen").unwrap().read(cx).has_image(),
+            "切回 tab1 应立即从后备缓冲恢复 GPU 纹理"
+        );
+        assert!(
+            !app.read(cx).decl_host.view(202).unwrap().canvas_surface("screen").unwrap().read(cx).has_image(),
+            "被切走的 tab2 应立即释放 GPU 纹理"
+        );
+    })
+    .unwrap();
+
+    // 收起终端 -> 所有隐藏终端释放 GPU 纹理，live_images == 0，但标签视图仍保活
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::SetTerminalDock(TerminalDock::Collapsed), window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        let m = app.read(cx).canvas_metrics();
+        assert_eq!(m.live_images(), 0, "终端全部收起后应释放全部 GPU 纹理：{m:?}");
+        assert!(app.read(cx).engine.open.contains_key(&tab1) && app.read(cx).engine.open.contains_key(&tab2));
+    })
+    .unwrap();
 }

@@ -1,6 +1,6 @@
 //! GPUI 固定桌面工作台主应用视图（[`FinyardApp`]）与 [`ShellSink`] 完整实现。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,7 @@ use finyard_shell::sink::{CanvasFrameCommit, ShellCommand, ShellEngine, ShellSin
 use finyard_shell::theme::Theme;
 use finyard_shell::workbench::{
     IDLE_STOP_PRESETS_SECS, MainView, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_TOP_HEIGHT, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS,
-    SLOT_SIDEBAR, SLOT_TERM, SettingsTab, TERM_HEADER_HEIGHT, TerminalDock, WORKBENCH_DIVIDER_SIZE, WORKBENCH_TOP_BAR_HEIGHT, WorkbenchSaved,
+    SLOT_SIDEBAR, SettingsTab, TERM_HEADER_HEIGHT, TerminalDock, WORKBENCH_DIVIDER_SIZE, WORKBENCH_TOP_BAR_HEIGHT, WorkbenchSaved,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable;
@@ -585,8 +585,11 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             window.focus(&self.focus_handle, cx);
         }
 
+        let visible_views = self.visible_view_ids();
+
         for commit in sink.canvas_commits {
             let key = (commit.view, commit.name.clone());
+            let visible = visible_views.contains(&commit.view);
             let fallback = CanvasSummary {
                 width: commit.geom.0,
                 height: commit.geom.1,
@@ -594,9 +597,15 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                 buf: commit.buf,
                 strip_count: commit.strips.len(),
             };
-            let summary = self.decl_host.apply_canvas_commit(commit, window, cx).unwrap_or(fallback);
+            let summary = self
+                .decl_host
+                .apply_canvas_commit_for_visibility(commit, visible, window, cx)
+                .unwrap_or(fallback);
             self.canvas_meta.insert(key, summary);
         }
+
+        // 显存保护：释放所有隐藏终端标签/非可见视图的 GPU 纹理，切回可见时秒级重绘，保持 live_images <= 1。
+        self.decl_host.sync_canvas_visibility(&visible_views, window, cx);
 
         if sink.schedule_layout_save && self.persist_layout {
             let bg = cx.background_executor().clone();
@@ -665,6 +674,7 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
 
         if sink.request_frame || sink.layout_changed {
             cx.notify();
+            window.refresh();
         }
 
         if sink.request_frame && self.frame_in_flight.is_none() {
@@ -681,6 +691,14 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
         if sink.quit_app {
             self.shutdown_and_quit(window, cx);
         }
+    }
+
+    fn visible_view_ids(&self) -> HashSet<u64> {
+        let lay = self.engine.arrange_workbench();
+        lay.visible_slots
+            .iter()
+            .filter_map(|(slot, _)| self.engine.open.get(slot).map(|o| o.view))
+            .collect()
     }
 
     fn apply_notice_change(&mut self, change: NoticeChange, window: &mut Window, cx: &mut Context<Self>) {
@@ -1839,7 +1857,89 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             TerminalDock::BottomDrawer { ratio: wb.last_bottom_ratio }
         };
         let flip_label = if is_bottom { "切右分屏" } else { "切底抽屉" };
-        let cwd_label = wb.context.cwd.clone();
+        let active_slot = wb.active_term_slot();
+        let active_cwd = wb
+            .active_term_tab()
+            .and_then(|t| t.cwd.as_deref())
+            .or(wb.context.cwd.as_deref())
+            .map(short_cwd_label);
+        let tabs: Vec<(u64, String, bool)> = wb
+            .active_term_group()
+            .map(|g| g.tabs.iter().enumerate().map(|(i, t)| (t.slot, t.title.clone(), i == g.active)).collect())
+            .unwrap_or_default();
+
+        let mut tab_strip = div().flex().flex_row().items_center().gap(px(4.0)).min_w_0();
+        for (slot, title, active) in tabs {
+            tab_strip = tab_strip.child(
+                div()
+                    .id(SharedString::from(format!("wb-term-tab-{slot}")))
+                    .test_support()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(p.radius_ctl)
+                    .bg(if active { p.card } else { p.sheet })
+                    .border(p.line_width)
+                    .border_color(if active { p.call } else { p.border })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let _ = this.run_shell_command(ShellCommand::SwitchTerminalTab(slot), window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(p.font_small)
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if active { p.text } else { p.text_2 })
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wb-term-tab-close-{slot}")))
+                            .test_support()
+                            .px(px(3.0))
+                            .rounded(px(3.0))
+                            .text_size(p.font_small)
+                            .text_color(p.text_3)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.run_shell_command(ShellCommand::CloseTerminalTab(slot), window, cx);
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
+        tab_strip = tab_strip.child(
+            div()
+                .id("wb-term-tab-new")
+                .test_support()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(p.radius_ctl)
+                .bg(p.sheet)
+                .border(p.line_width)
+                .border_color(p.border)
+                .text_size(p.font_small)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        let _ = this.run_shell_command(ShellCommand::OpenTerminalTab, window, cx);
+                    }),
+                )
+                .child("+"),
+        );
 
         let header = div()
             .id("wb-term-header")
@@ -1863,10 +1963,12 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(div().text_size(p.font_small).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("终端"))
-                    .when_some(cwd_label, |d, cwd| {
+                    .child(tab_strip)
+                    .when_some(active_cwd, |d, cwd| {
                         d.child(
                             div()
+                                .id("wb-term-cwd")
+                                .test_support()
                                 .text_size(p.font_small)
                                 .font_family(p.font_mono.clone())
                                 .text_color(p.text_3)
@@ -1917,7 +2019,10 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
                     ),
             );
 
-        let body = self.render_slot(SLOT_TERM, term_content_rect, p.sheet, cbs, window, cx);
+        let body = match active_slot {
+            Some(slot) => self.render_slot(slot, term_content_rect, p.sheet, cbs, window, cx),
+            None => div().size_full().bg(p.sheet).into_any_element(),
+        };
 
         let mut dock = div()
             .id("wb-term-dock")
@@ -1943,6 +2048,16 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
     pub fn tree(&self) -> &Node {
         &self.engine.tree
     }
+}
+
+fn short_cwd_label(cwd: &str) -> String {
+    let p = std::path::Path::new(cwd);
+    let mut comps: Vec<&str> = p.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    if comps.len() <= 2 {
+        return cwd.to_string();
+    }
+    let tail = comps.split_off(comps.len() - 2);
+    format!("…/{}", tail.join("/"))
 }
 
 impl<S: CoreSession + 'static> Render for FinyardApp<S> {

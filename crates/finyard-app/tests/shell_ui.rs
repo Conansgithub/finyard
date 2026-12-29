@@ -22,7 +22,8 @@ use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
 use finyard_shell::workbench::{
-    self, MainView, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SLOT_TERM, SettingsTab, TerminalDock, WorkbenchSaved,
+    self, MainView, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SLOT_TERM_BASE, SettingsTab, TerminalDock,
+    WorkbenchSaved,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::theme::{Theme as KitTheme, ThemeMode};
@@ -246,7 +247,7 @@ fn fixed_workbench_navigation_sidebar_terminal_and_zero_legacy_chrome(cx: &mut T
         assert!(view.engine.open.contains_key(&SLOT_SIDEBAR));
         assert!(view.engine.open.contains_key(&SLOT_CHAT));
         assert!(view.engine.open.contains_key(&SLOT_NEEDS));
-        assert!(!view.engine.open.contains_key(&SLOT_TERM));
+        assert!(!view.engine.open.contains_key(&SLOT_TERM_BASE));
         assert!(!view.engine.open.contains_key(&SLOT_SETTINGS_PLUGINS));
         assert!(!view.engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
         assert_eq!(view.engine.workbench.default_backend, None, "默认未设代理时绝不猜首项");
@@ -334,14 +335,17 @@ fn fixed_workbench_navigation_sidebar_terminal_and_zero_legacy_chrome(cx: &mut T
     })
     .unwrap();
 
-    // 4. 展开底抽屉 -> 切右分屏 -> 收起，验证人机边界提示且收起不杀死 SLOT_TERM
+    // 4. 展开底抽屉 -> 切右分屏 -> 收起，验证人机边界提示且收起不杀死 SLOT_TERM_BASE
     cx.update_window(window.into(), |_, window, cx| {
         window.click("wb-term-bottom", cx);
         window.render_frame(cx);
         assert!(matches!(app.read(cx).engine.workbench.terminal_dock, TerminalDock::BottomDrawer { .. }));
-        assert!(app.read(cx).engine.open.contains_key(&SLOT_TERM));
+        let term_slot = app.read(cx).engine.workbench.active_term_slot().expect("展开终端应分配首个标签槽位");
+        assert_eq!(term_slot, SLOT_TERM_BASE);
+        assert!(app.read(cx).engine.open.contains_key(&term_slot));
         assert!(window.try_find("wb-term-dock").is_some());
         assert!(window.try_find("wb-term-guard").is_some());
+        assert!(window.try_find("wb-term-tab-new").is_some());
 
         window.click("wb-term-right", cx);
         window.render_frame(cx);
@@ -351,7 +355,7 @@ fn fixed_workbench_navigation_sidebar_terminal_and_zero_legacy_chrome(cx: &mut T
         window.render_frame(cx);
         assert_eq!(app.read(cx).engine.workbench.terminal_dock, TerminalDock::Collapsed);
         assert!(window.try_find("wb-term-dock").is_none());
-        assert!(app.read(cx).engine.open.contains_key(&SLOT_TERM), "收起终端绝不能销毁运行中的终端视图");
+        assert!(app.read(cx).engine.open.contains_key(&term_slot), "收起终端绝不能销毁运行中的终端视图");
     })
     .unwrap();
 
@@ -779,8 +783,9 @@ fn declarative_and_canvas_skeleton_views(cx: &mut TestAppContext) {
                 ]
             });
             assert!(decl.apply_tree(&tree).unwrap().problems.is_empty());
+            let term_slot = this.engine.workbench.active_term_slot().unwrap_or(SLOT_TERM_BASE);
             this.engine.open.insert(
-                SLOT_TERM,
+                term_slot,
                 DeclOpenView {
                     view: 2,
                     id: "finyard.term".into(),

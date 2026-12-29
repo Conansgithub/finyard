@@ -5,7 +5,8 @@ description = "和各个代理对话（通过 ACP 三源平等接入的外部代
 author = "finyard"
 protocol = 1
 # host.worktree：新对话认出文件夹在哪个工作区、列出同一仓库的别的工作区；只读，不建不删
-uses = ["agent", "host.worktree"]
+# host.needs / host.coord：主对话流内联审批当前会话的待处理卡（满足内置+有界面+无 provides 人通道门禁）与 6 工具协作进展卡
+uses = ["agent", "host.worktree", "host.needs", "host.coord"]
 
 [process]
 exec = "bin/finyard-chat"

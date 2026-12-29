@@ -9,6 +9,7 @@ use finyard_plugin::serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod fleet;
+pub mod inline;
 pub mod jump;
 pub mod place;
 pub mod ui;
@@ -261,6 +262,8 @@ pub struct Screen<'a> {
     pub now: u64,
     /// 这个提供方按美元记花费（`capabilities.budget_usd`）。不记的一轮完了只写用时
     pub usd: bool,
+    /// 当前会话的 waiting 权限卡已由 `host.needs` 内联审批卡接管时置 `true`，避免同一授权同时渲染两张卡
+    pub skip_waiting_permits: bool,
 }
 
 impl Screen<'_> {
@@ -298,7 +301,11 @@ impl Screen<'_> {
                         tool_line = Some((out.len() - 1, k, vec![it]));
                     }
                 },
-                "permit" => out.push(self.permit(k, it)),
+                "permit" => {
+                    if !(self.skip_waiting_permits && s(it, "state") == "waiting") {
+                        out.push(self.permit(k, it));
+                    }
+                }
                 "choice" => out.push(self.choice(k, it)),
                 "note" => out.push(gray(k, "对话:灰字", s(it, "text"))),
                 "turn_end" => {
@@ -695,6 +702,7 @@ mod tests {
             pending: &[],
             now: 0,
             usd: true,
+            skip_waiting_permits: false,
         };
         let l = sc.lines();
         let monos: Vec<Vec<bool>> = l[1..4]
@@ -739,6 +747,7 @@ mod tests {
             pending: &[],
             now: 0,
             usd: true,
+            skip_waiting_permits: false,
         };
         let l = sc.lines();
         let kinds: Vec<&str> = l.iter().map(|x| s(x, "type")).collect();

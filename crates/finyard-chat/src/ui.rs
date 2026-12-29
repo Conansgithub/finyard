@@ -107,10 +107,87 @@ pub struct Chip {
     pub open: bool,
 }
 
+/// 工作台模式尚未打开具体会话时的引导空态数据。
+pub struct WorkbenchWelcome<'a> {
+    pub workspace_title: Option<String>,
+    pub cwd: Option<&'a str>,
+    pub default_agent: Option<String>,
+    pub has_any_agent: bool,
+}
+
+/// 工作台模式干净主舞台引导空态（彻底取代旧式会话列表首屏）。
+pub fn workbench_welcome(banner: &str, w: &WorkbenchWelcome) -> Value {
+    let mut kids = Vec::new();
+    let title = match &w.workspace_title {
+        Some(t) => format!("当前工作区：{t}"),
+        None => "工作区对话".to_string(),
+    };
+    kids.push(json!({
+        "type": "text",
+        "key": "wb/title",
+        "style": "title",
+        "label": "工作台:标题",
+        "text": title,
+    }));
+    if let Some(cwd) = w.cwd.filter(|s| !s.is_empty()) {
+        kids.push(json!({
+            "type": "text",
+            "key": "wb/cwd",
+            "style": "code",
+            "shade": "dim",
+            "label": "工作台:路径",
+            "text": cwd,
+        }));
+    }
+    let guide_text = if w.cwd.is_some() {
+        "在当前工作区直接新开对话，或从左侧边栏点选已有会话继续；当前会话的权限审批与协作进展会直接内联在对话流中。"
+    } else {
+        "先在左侧边栏「登记仓库」并选择一个工作区，或点击工作区旁的「+ 对话」开始；右侧顶栏可随时展开同目录人机隔离终端。"
+    };
+    kids.push(json!({
+        "type": "text",
+        "key": "wb/guide",
+        "style": "read",
+        "shade": "dim",
+        "label": "工作台:引导",
+        "text": guide_text,
+    }));
+
+    if w.default_agent.is_none() {
+        let msg = if w.has_any_agent {
+            "尚未设置默认代理：请前往左下角「代理管理」选定默认代理，或在新建对话后手动选择可用代理。"
+        } else {
+            "尚未设置默认代理：请前往左下角「代理管理」探测/安装外部 ACP 代理，或启用内置兜底 freehand。"
+        };
+        kids.push(json!({
+            "type": "banner",
+            "key": "wb/no-default",
+            "label": "工作台:未设默认代理",
+            "text": msg,
+        }));
+    }
+
+    let mut actions = Vec::new();
+    if w.cwd.is_some() {
+        let mut start_btn = button("工作台:在当前工作区新开对话", "在当前工作区新开对话", act("wb-new-conv", json!([])));
+        start_btn["tone"] = json!("primary");
+        actions.push(start_btn);
+    }
+    if w.default_agent.is_none() {
+        actions.push(button("工作台:前往代理管理", "前往代理管理", act("wb-open-agents", json!([]))));
+    }
+    if !actions.is_empty() {
+        kids.push(bar("wb/actions", actions));
+    }
+    page(banner, kids)
+}
+
 /// 一个对话，或者还没发第一句的新对话。
 #[derive(Default)]
 pub struct Conv {
     pub title: String,
+    /// 工作台模式下隐藏旧式「‹ 回到会话列表」按钮
+    pub hide_back: bool,
     /// 新对话还没有名字可改
     pub can_rename: bool,
     pub meta: String,
@@ -159,11 +236,12 @@ impl Conv {
             meta.extend([small("", "·", "faint"), link]);
         }
         meta.extend([json!({"type": "spacer"}), json!({"type": "bars", "bars": self.bars})]);
-        let mut kids = vec![
-            bar("head", vec![button("对话:回到会话列表", "‹", act("back", json!([]))), title]),
-            bar("meta", meta),
-            json!({"type": "divider"}),
-        ];
+        let mut head = Vec::new();
+        if !self.hide_back {
+            head.push(button("对话:回到会话列表", "‹", act("back", json!([]))));
+        }
+        head.push(title);
+        let mut kids = vec![bar("head", head), bar("meta", meta), json!({"type": "divider"})];
         if !self.chips.is_empty() {
             let one = |c: &Chip| button(c.label, &arrow(&c.text, c.open), act("pick-open", json!([c.kind])));
             kids.push(bar("chips", self.chips.iter().map(one).collect()));

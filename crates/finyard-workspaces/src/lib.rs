@@ -5,7 +5,7 @@ use finyard_chat::place::wt_name;
 use finyard_chat::{GROUPS, clock, n, s, span, state_word, usd};
 use finyard_plugin::agent::{State5, SummaryExt};
 use finyard_plugin::serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod repos;
 pub mod ui;
@@ -709,6 +709,234 @@ impl<'a> Board<'a> {
             acts.push(act("clean", "清理", 0));
         }
         (kvs, acts)
+    }
+
+    /// 专为 264px 固定工作台左侧边栏设计的紧凑「仓库 → 工作区 → 会话」折叠树节点列表。
+    ///
+    /// 严禁输出旧版宽栏详情占位（「选一行看详情」）；每条会话严格按 `State5` 映射 5 态圆点，
+    /// 高亮当前激活的工作区与会话，点击后由插件经壳层定向联动右侧主舞台与同目录终端。
+    pub fn sidebar_tree(
+        &self,
+        collapsed_repos: &HashSet<String>,
+        collapsed_wts: &HashSet<String>,
+        active_wt: Option<&str>,
+        active_conv: Option<&str>,
+    ) -> Vec<Value> {
+        // 声明式树单树上限 500 节点，树项控制在 120 个内并留足顶部工具栏和表单余量
+        const MAX_TREE_ITEMS: usize = 120;
+        let mut items: Vec<Value> = Vec::new();
+
+        for (i, r) in self.repos.iter().enumerate() {
+            if items.len() >= MAX_TREE_ITEMS {
+                break;
+            }
+            let repo_collapsed = collapsed_repos.contains(&r.root);
+            let arrow = if repo_collapsed { "▸" } else { "▾" };
+            let sub = if !r.err.is_empty() {
+                r.err.clone()
+            } else if !r.loaded {
+                "正在读取…".into()
+            } else if r.wts.is_empty() {
+                "暂无工作区".into()
+            } else if r.truncated {
+                format!("{}+ 个工作区", r.wts.len())
+            } else {
+                format!("{} 个工作区", r.wts.len())
+            };
+            let mut repo_row = json!({
+                "type": "row",
+                "key": format!("sb/r:{}", r.root),
+                "label": format!("仓库:{}", r.name),
+                "status": if r.err.is_empty() { Value::Null } else { json!("error") },
+                "text": format!("{arrow} {}", r.name),
+                "sub": sub,
+                "hl": if r.err.is_empty() { "" } else { "读不出来" },
+                "action": {"name": "sb-toggle-repo", "args": [r.root]},
+                "button": {"text": "+ 工作区", "action": {"name": "sb-new-wt", "args": [r.root]}},
+            });
+            if r.err.is_empty() {
+                repo_row["note"] = json!("");
+            }
+            items.push(repo_row);
+
+            if repo_collapsed {
+                continue;
+            }
+
+            for j in 0..r.wts.len() {
+                if items.len() >= MAX_TREE_ITEMS {
+                    break;
+                }
+                let at = (i, j);
+                let w = self.wt(at);
+                let here: Vec<&Sess> = self.here(at).collect();
+                let wt_collapsed = collapsed_wts.contains(&w.id);
+                let is_active_wt = active_wt == Some(w.id.as_str());
+
+                let mut count = [0usize; GROUPS.len()];
+                for x in &here {
+                    count[rank(x.st)] += 1;
+                }
+                let top = count.iter().position(|k| *k > 0).map(|idx| GROUPS[idx]);
+                let wt_status = if w.gone {
+                    json!("error")
+                } else {
+                    match top {
+                        Some(State5::WaitingHuman) => json!("ask"),
+                        Some(State5::Working) => json!("run"),
+                        Some(State5::WaitingAgent) => json!("start"),
+                        Some(State5::Idle) => json!("stopped"),
+                        Some(State5::Stopped) | None => Value::Null,
+                    }
+                };
+                let wt_arrow = if here.is_empty() {
+                    "·"
+                } else if wt_collapsed {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                let mut sub_parts = vec![w.brief()];
+                if !here.is_empty() {
+                    sub_parts.push(format!("{} 个会话", here.len()));
+                }
+                if w.locked {
+                    sub_parts.push("已锁定".into());
+                }
+                let mut wt_row = json!({
+                    "type": "row",
+                    "key": format!("sb/w:{}", w.id),
+                    "label": format!("工作区:{}", w.name),
+                    "status": wt_status,
+                    "text": format!("  {wt_arrow} {}", w.name),
+                    "note": if w.main { "主" } else { "" },
+                    "sub": sub_parts.join(" · "),
+                    "selected": is_active_wt && active_conv.is_none(),
+                    "action": {"name": "sb-select-wt", "args": [w.id]},
+                });
+                if !w.gone {
+                    wt_row["button"] = json!({"text": "+ 对话", "action": {"name": "sb-new-conv", "args": [w.id]}});
+                }
+                items.push(wt_row);
+
+                // 当前激活工作区的紧凑操作条：一键新对话、折叠会话、删工作区（保留脏工作区二次确认）
+                if is_active_wt && items.len() < MAX_TREE_ITEMS {
+                    let mut bar_kids = Vec::new();
+                    if !w.gone {
+                        bar_kids.push(json!({
+                            "type": "button",
+                            "text": "+ 新对话",
+                            "tone": "primary",
+                            "action": {"name": "sb-new-conv", "args": [w.id]},
+                        }));
+                    }
+                    if !here.is_empty() {
+                        bar_kids.push(json!({
+                            "type": "button",
+                            "text": if wt_collapsed { "展开会话" } else { "收起会话" },
+                            "tone": "plain",
+                            "action": {"name": "sb-toggle-wt", "args": [w.id]},
+                        }));
+                    }
+                    if w.main {
+                        bar_kids.push(json!({
+                            "type": "button",
+                            "text": "移除登记",
+                            "tone": "plain",
+                            "action": {"name": "sb-forget-repo", "args": [r.root]},
+                        }));
+                    } else if !w.locked && !w.gone {
+                        bar_kids.push(json!({
+                            "type": "button",
+                            "text": "删工作区",
+                            "tone": "plain",
+                            "action": {"name": "sb-clean-wt", "args": [w.id]},
+                        }));
+                    }
+                    if !bar_kids.is_empty() {
+                        items.push(json!({
+                            "type": "toolbar",
+                            "key": format!("sb/act:{}", w.id),
+                            "children": bar_kids,
+                        }));
+                    }
+                }
+
+                if wt_collapsed {
+                    continue;
+                }
+
+                for x in here {
+                    if items.len() >= MAX_TREE_ITEMS {
+                        break;
+                    }
+                    items.push(self.sidebar_sess_row(x, active_conv));
+                }
+            }
+        }
+
+        // 未归属任何已登记仓库的会话集中放到「其他会话」分组，避免丢失入口
+        let orphans: Vec<&Sess> = self.sess.iter().filter(|x| x.wt.is_none()).collect();
+        if !orphans.is_empty() && items.len() + 2 <= MAX_TREE_ITEMS {
+            items.push(json!({
+                "type": "group",
+                "text": "其他会话",
+                "count": orphans.len().to_string(),
+                "tone": "plain",
+            }));
+            for x in orphans {
+                if items.len() >= MAX_TREE_ITEMS {
+                    break;
+                }
+                items.push(self.sidebar_sess_row(x, active_conv));
+            }
+        }
+
+        items
+    }
+
+    fn sidebar_sess_row(&self, x: &Sess, active_conv: Option<&str>) -> Value {
+        let broken = x.st == State5::Stopped && x.p.up() && s(x.sm, "state") == "broken";
+        let status = if broken {
+            json!("error")
+        } else {
+            match x.st {
+                State5::WaitingHuman => json!("ask"),
+                State5::Working => json!("run"),
+                State5::WaitingAgent => json!("start"),
+                State5::Idle | State5::Stopped => json!("stopped"),
+            }
+        };
+        let conv_full = format!("{}/{}", x.id.prov, x.id.conv);
+        let title = if s(x.sm, "title").is_empty() { "新对话" } else { s(x.sm, "title") };
+        let mut sub = vec![self.label(x)];
+        match x.st {
+            State5::Idle => sub.push(self.process(x)),
+            State5::Stopped if broken => {}
+            State5::Stopped => sub.push("已停".into()),
+            State5::WaitingAgent => sub.push("等协作".into()),
+            State5::Working => sub.push("运行中".into()),
+            State5::WaitingHuman => {}
+        }
+        let hl = if broken {
+            "异常"
+        } else if x.st == State5::WaitingHuman {
+            "待拍板"
+        } else {
+            ""
+        };
+        json!({
+            "type": "row",
+            "key": format!("sb/{}", sess_key(&x.id)),
+            "label": format!("会话:{title}"),
+            "status": status,
+            "text": format!("    {title}"),
+            "sub": sub.join(" · "),
+            "hl": hl,
+            "since": self.since(x),
+            "selected": active_conv == Some(conv_full.as_str()),
+            "action": {"name": "sb-open-conv", "args": [sess_key(&x.id)]},
+        })
     }
 }
 

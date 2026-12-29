@@ -21,8 +21,9 @@ case "$scope" in
         ;;
 esac
 
-echo "== 构建 finyard-probe（CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}）"
-cargo build -j "$CARGO_BUILD_JOBS" --release -p finyard-probe
+echo "== 构建 finyard-probe 与 finyard-fake-acp（CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}）"
+cargo build -j "$CARGO_BUILD_JOBS" --release -p finyard-probe -p finyard-fake-acp
+export FAKE_ACP_BIN="$(pwd)/target/release/fake-acp"
 
 timeout 15 target/release/finyard-probe screen
 

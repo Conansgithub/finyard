@@ -397,6 +397,14 @@ impl Fleet {
         }
     }
 
+    /// 供跨 crate 单元测试标记某提供方已完成首轮同步（`stale = false`），无需真实管道。
+    #[doc(hidden)]
+    pub fn mark_live_for_test(&mut self, prov: &str) {
+        if let Some(p) = self.provs.get_mut(prov) {
+            p.stale = false;
+        }
+    }
+
     /// 会话列表的订阅断了。返回 `None` 是这个号不归这里。
     pub fn unsub(&mut self, sub: u64, reason: &str) -> Option<()> {
         let p = self.provs.values_mut().find(|p| p.sub == Some(sub))?;

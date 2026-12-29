@@ -8,11 +8,10 @@ use std::sync::mpsc;
 
 use finyard_shell::closing::Target;
 use finyard_shell::control::{
-    self, ControlCommand, SidebarAction, format_fds, format_mem, format_notice_lines, format_panes, format_status_lines, format_threads,
+    self, ControlCommand, SidebarAction, TermTabAction, format_fds, format_mem, format_notice_lines, format_panes, format_status_lines, format_threads,
 };
 use finyard_shell::session::CoreSession;
 use finyard_shell::sink::ShellCommand;
-use finyard_shell::workbench::SLOT_TERM;
 use gpui_kit::{Context, Window};
 use serde_json::json;
 
@@ -62,7 +61,7 @@ pub fn spawn_stdin_channel() -> mpsc::Receiver<(ControlCommand, mpsc::Sender<Res
     rx
 }
 
-/// 查找可接收 `Type`/`Key` 直通输入的活跃画布（优先焦点槽位，其次展开态终端槽位）。
+/// 查找可接收 `Type`/`Key` 直通输入的活跃画布（优先焦点槽位，其次展开态当前工作区活跃终端槽位）。
 fn active_canvas_target<S: CoreSession + 'static>(app: &FinyardApp<S>) -> Option<(u64, String)> {
     let pick = |slot: u64| {
         app.engine
@@ -70,7 +69,14 @@ fn active_canvas_target<S: CoreSession + 'static>(app: &FinyardApp<S>) -> Option
             .get(&slot)
             .and_then(|open| open.decl.canvases().into_iter().find(|(_, _, here)| *here).map(|(k, _, _)| (open.view, k)))
     };
-    pick(app.engine.focused).or_else(|| app.engine.workbench.terminal_dock.is_open().then(|| pick(SLOT_TERM)).flatten())
+    pick(app.engine.focused).or_else(|| {
+        app.engine
+            .workbench
+            .terminal_dock
+            .is_open()
+            .then(|| app.engine.workbench.active_term_slot().and_then(pick))
+            .flatten()
+    })
 }
 
 /// 在 GPUI 窗口上下文中执行一条控制协议命令并返回结构化响应正文。
@@ -175,6 +181,16 @@ pub fn dispatch<S: CoreSession + 'static>(
             let visible_slots: Vec<u64> = lay.visible_slots.iter().map(|(id, _)| *id).collect();
             let mut open_slots: Vec<u64> = app.engine.open.keys().copied().collect();
             open_slots.sort_unstable();
+            let term_tabs: Vec<_> = wb
+                .active_term_group()
+                .map(|g| {
+                    g.tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| json!({"slot": t.slot, "title": t.title, "cwd": t.cwd, "active": i == g.active}))
+                        .collect()
+                })
+                .unwrap_or_default();
             let payload = json!({
                 "main_view": wb.main_view.key(),
                 "terminal_dock": wb.terminal_dock.mode_key(),
@@ -186,9 +202,62 @@ pub fn dispatch<S: CoreSession + 'static>(
                 "idle_stop_secs": wb.idle_stop_secs,
                 "visible_slots": visible_slots,
                 "open_slots": open_slots,
+                "active_term_slot": wb.active_term_slot(),
+                "term_group_key": wb.active_term_group_key(),
+                "term_tabs": term_tabs,
+                "all_term_slots": wb.all_term_slots(),
+                "context": wb.context,
                 "legacy_pane_chrome": false,
             });
             Ok(format!("WB_STATE {payload}"))
+        }
+        ControlCommand::WbContext => {
+            let wb = &app.engine.workbench;
+            let payload = json!({
+                "context": wb.context,
+                "display_title": wb.context.display_title(),
+                "term_group_key": wb.active_term_group_key(),
+                "active_term_slot": wb.active_term_slot(),
+                "all_term_slots": wb.all_term_slots(),
+            });
+            Ok(format!("WB_CONTEXT {payload}"))
+        }
+        ControlCommand::WbSelectWorkspace(ctx) => {
+            app.run_shell_command(ShellCommand::SelectContext(ctx), window, cx)?;
+            let wb = &app.engine.workbench;
+            let payload = json!({
+                "context": wb.context,
+                "display_title": wb.context.display_title(),
+                "term_group_key": wb.active_term_group_key(),
+                "active_term_slot": wb.active_term_slot(),
+            });
+            Ok(format!("WB_CONTEXT {payload}"))
+        }
+        ControlCommand::WbTermTab(act) => {
+            match act {
+                TermTabAction::New => app.run_shell_command(ShellCommand::OpenTerminalTab, window, cx)?,
+                TermTabAction::Switch(slot) => app.run_shell_command(ShellCommand::SwitchTerminalTab(slot), window, cx)?,
+                TermTabAction::Close(slot) => app.run_shell_command(ShellCommand::CloseTerminalTab(slot), window, cx)?,
+            }
+            let wb = &app.engine.workbench;
+            let payload = json!({
+                "term_group_key": wb.active_term_group_key(),
+                "active_term_slot": wb.active_term_slot(),
+                "all_term_slots": wb.all_term_slots(),
+            });
+            Ok(format!("WB_TERM_TAB {payload}"))
+        }
+        ControlCommand::WbCanvasMetrics => {
+            let m = app.canvas_metrics();
+            let payload = json!({
+                "frames_applied": m.frames_applied,
+                "strips_blitted": m.strips_blitted,
+                "images_created": m.images_created,
+                "images_dropped": m.images_dropped,
+                "live_images": m.live_images(),
+                "backing_reallocs": m.backing_reallocs,
+            });
+            Ok(format!("WB_CANVAS_METRICS {payload}"))
         }
         ControlCommand::WbView(view) => {
             app.run_shell_command(ShellCommand::SwitchMainView(view), window, cx)?;

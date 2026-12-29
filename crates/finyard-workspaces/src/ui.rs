@@ -32,6 +32,42 @@ pub struct Page<'a> {
     pub form: Option<Form<'a>>,
 }
 
+/// 264px 固定工作台左侧边栏专用树视图输入。
+pub struct SidebarPage<'a> {
+    pub banner: &'a str,
+    pub items: &'a [Value],
+    pub form: Option<Form<'a>>,
+}
+
+/// 渲染专为 264px 固定侧栏设计的「仓库 → 工作区 → 会话」折叠树，不含旧版「选一行看详情」详情栏。
+pub fn sidebar_page(p: &SidebarPage) -> Value {
+    let mut kids = vec![json!({
+        "type": "toolbar",
+        "key": "sb/bar",
+        "children": [
+            button("登记仓库", false, act("add-repo", json!([]))),
+            {"type": "spacer"},
+            button("刷新", false, act("refresh", json!([]))),
+        ]
+    })];
+    if !p.banner.is_empty() {
+        kids.push(json!({"type": "banner", "text": p.banner, "label": "工作区:提醒"}));
+    }
+    if let Some(f) = &p.form {
+        kids.push(json!({"type": "divider"}));
+        kids.extend(form(f));
+    }
+    kids.push(json!({"type": "divider"}));
+    kids.push(json!({
+        "type": "list",
+        "key": "sb/tree",
+        "label": "工作区:树",
+        "empty": "还没有仓库。点上方「登记仓库」选一个本地 git 仓库，即可创建独立工作区并开启对话。",
+        "children": p.items,
+    }));
+    json!({"type": "page", "children": kids})
+}
+
 fn act(name: &str, args: Value) -> Value {
     json!({"name": name, "args": args})
 }

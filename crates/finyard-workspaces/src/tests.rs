@@ -137,3 +137,54 @@ fn keys_and_names() {
     name_all(&mut all);
     assert_eq!(all.map(|r| r.name), ["a/app", "b/app", "lib", "app"]);
 }
+
+/// 侧栏模式：彻底消除旧版「选一行看详情」，三级折叠树带 5 态圆点且整棵树不超声明式节点配额。
+#[test]
+fn sidebar_tree_has_no_legacy_detail_and_maps_state5() {
+    let mut f = fleet(vec![
+        sum("c-ask", "/w/shop", "waiting", 100),
+        sum("c-run", "/w/shop", "running", 200),
+        sum("c-idle", "/w/shop-feat", "idle", 300),
+        sum("c-broken", "/w/shop-feat", "broken", 400),
+    ]);
+    f.mark_live_for_test("a.v1");
+    let repos = [repo("/w/shop", &[("/w/shop", "main"), ("/w/shop-feat", "feat/x")])];
+    let b = Board::new(&f, &repos, &Since::default(), 5000);
+    let items = b.sidebar_tree(&HashSet::new(), &HashSet::new(), Some("wt-main"), Some("a.v1/c-run"));
+    let page = ui::sidebar_page(&ui::SidebarPage {
+        banner: "",
+        items: &items,
+        form: None,
+    });
+    let text = serde_json::to_string(&page).unwrap();
+    assert!(!text.contains("选一行看详情"), "侧栏模式绝不能出现旧版宽栏详情占位");
+    assert!(!text.contains("\"type\":\"split\""), "侧栏模式应为单列折叠树而非双栏 split");
+    let (_, bad) = finyard_plugin::decl::parse(&page).unwrap();
+    assert_eq!(bad, []);
+
+    // 验证仓库 -> 工作区 -> 会话三级与 5 态圆点映射
+    assert!(items.iter().any(|x| x["key"] == "sb/r:/w/shop"));
+    assert!(items.iter().any(|x| x["key"] == "sb/w:wt-main"));
+    assert!(
+        items
+            .iter()
+            .any(|x| x["key"] == "sb/s:a.v1/c-ask" && x["status"] == "ask" && x["hl"] == "待拍板")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|x| x["key"] == "sb/s:a.v1/c-run" && x["status"] == "run" && x["selected"] == true)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|x| x["key"] == "sb/s:a.v1/c-broken" && x["status"] == "error" && x["hl"] == "异常")
+    );
+
+    // 折叠仓库后其工作区与会话收起
+    let mut collapsed = HashSet::new();
+    collapsed.insert("/w/shop".to_string());
+    let folded = b.sidebar_tree(&collapsed, &HashSet::new(), None, None);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0]["key"], "sb/r:/w/shop");
+}

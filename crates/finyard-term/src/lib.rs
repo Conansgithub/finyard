@@ -167,13 +167,24 @@ impl St {
     /// 起一个本机会话（`note`：开头先写的一行）。
     fn open_local(&mut self, cx: &Ctx<St>, view: u64, note: Option<String>) {
         let pane = cx.pane_of(view);
+        let ctx = cx.view_context(view);
+        let ctx_cwd = context_dir(ctx.as_ref());
         self.serial += 1;
-        // 同一块分区上旧会话还在关、最后的目录还没到：新会话等它（最多 100 毫秒）
-        let busy = pane.as_ref().is_some_and(|p| self.closing.values().any(|c| c.as_ref() == Some(p)));
-        let cwd = if busy {
-            None
+        // 壳层通过 ViewOpen.context 单向注入有效工作区目录时直接落地该目录；
+        // 否则按既有逻辑从 panes.json 恢复（同分区旧会话仍在关时最多等 100ms）。
+        let (busy, cwd) = if let Some(dir) = ctx_cwd {
+            if let Some(p) = &pane {
+                self.put_cwd(p, self.serial, dir.clone());
+            }
+            (false, Some(dir))
         } else {
-            Some(pane.as_ref().and_then(|p| self.table.get(p)).map_or_else(PathBuf::new, |e| e.cwd.clone()))
+            let busy = pane.as_ref().is_some_and(|p| self.closing.values().any(|c| c.as_ref() == Some(p)));
+            let cwd = if busy {
+                None
+            } else {
+                Some(pane.as_ref().and_then(|p| self.table.get(p)).map_or_else(PathBuf::new, |e| e.cwd.clone()))
+            };
+            (busy, cwd)
         };
         if busy && let Some(p) = &pane {
             self.waiting.entry(p.clone()).or_default().push(view);
@@ -289,6 +300,17 @@ impl St {
         }
         eprintln!("退出：用了 {} ms", t0.elapsed().as_millis());
     }
+}
+
+/// 从 `HostMsg::ViewOpen.context` 中提取单向注入的工作区目录；
+/// 目录不存在或未提供时返回 `None`，由调用方安全回退到原有默认目录逻辑。
+pub fn context_dir(ctx: Option<&Value>) -> Option<PathBuf> {
+    let raw = ctx?.get("cwd")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_dir().then_some(path)
 }
 
 fn arg_str(a: &[Value], i: usize) -> String {
@@ -433,4 +455,59 @@ pub fn run() {
         })
         .on_exit(|st, _| st.exit())
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use finyard_plugin::serde_json::json;
+
+    #[test]
+    fn view_open_context_cwd_lands_on_existing_dir_and_falls_back_safely() {
+        let dir = std::env::temp_dir().join(format!("fy-term-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx_ok = json!({ "wt_id": "wt-1", "cwd": dir.to_string_lossy() });
+        assert_eq!(context_dir(Some(&ctx_ok)), Some(dir.clone()));
+
+        // 不存在的目录安全回退为 None
+        let missing = dir.join("definitely-missing-subdir");
+        let ctx_missing = json!({ "wt_id": "wt-1", "cwd": missing.to_string_lossy() });
+        assert_eq!(context_dir(Some(&ctx_missing)), None);
+
+        // 空值与无 context 安全回退为 None
+        assert_eq!(context_dir(Some(&json!({ "cwd": "   " }))), None);
+        assert_eq!(context_dir(None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 静态人机隔离安全断言：`plugins/term/plugin.toml` 绝对不得声明 `provides`，
+    /// 也不得声明 `agent` / `host.coord` / `host.needs`。
+    #[test]
+    fn term_manifest_forbids_provides_and_agent_or_coord_caps() {
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("plugins")
+            .join("term")
+            .join("plugin.toml");
+        let text = std::fs::read_to_string(&manifest_path).expect("读取 plugins/term/plugin.toml");
+        for line in text.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            assert!(
+                !trimmed.starts_with("provides"),
+                "安全铁律被破坏：plugins/term/plugin.toml 绝不允许声明 provides：{trimmed}"
+            );
+            for forbidden in ["\"agent\"", "\"host.coord\"", "\"host.needs\""] {
+                assert!(
+                    !trimmed.contains(forbidden),
+                    "安全铁律被破坏：plugins/term/plugin.toml 绝不允许声明 {forbidden}：{trimmed}"
+                );
+            }
+        }
+    }
 }

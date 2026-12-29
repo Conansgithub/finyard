@@ -216,6 +216,209 @@ fn query_wb_state(s: &mut Session) -> Result<String, String> {
         .ok_or_else(|| "wb_state 未返回 WB_STATE 行".into())
 }
 
+fn query_wb_context(s: &mut Session) -> Result<String, String> {
+    let lines = s.cmd("wb_context")?;
+    lines
+        .into_iter()
+        .find_map(|l| l.strip_prefix("WB_CONTEXT ").map(str::to_string))
+        .ok_or_else(|| "wb_context 未返回 WB_CONTEXT 行".into())
+}
+
+fn query_wb_canvas_metrics(s: &mut Session) -> Result<String, String> {
+    let lines = s.cmd("wb_canvas_metrics")?;
+    lines
+        .into_iter()
+        .find_map(|l| l.strip_prefix("WB_CANVAS_METRICS ").map(str::to_string))
+        .ok_or_else(|| "wb_canvas_metrics 未返回 WB_CANVAS_METRICS 行".into())
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let rest = json.split(&pat).nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let rest = json.split(&pat).nth(1)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn find_fake_acp_bin(dist: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("FAKE_ACP_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    for dir in exe.ancestors().skip(1).take(4) {
+        let cand = dir.join("fake-acp");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let sibling = dist.join("fake-acp");
+    sibling.is_file().then_some(sibling)
+}
+
+/// 在隔离临时目录初始化真实测试 git 仓库（主工作区 `main` + 第二独立工作区 `feat/w3`）。
+fn init_test_git_worktrees(tmp: &Path, tag: &str) -> Result<(PathBuf, PathBuf), String> {
+    let repo = tmp.join(format!("repo-{tag}"));
+    let wt2 = tmp.join(format!("repo-{tag}-w3"));
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&wt2);
+    std::fs::create_dir_all(&repo).map_err(|e| format!("创建测试仓库失败：{e}"))?;
+    let run_git = |cwd: &Path, args: &[&str]| -> R {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "finyard-test")
+            .env("GIT_AUTHOR_EMAIL", "test@finyard.local")
+            .env("GIT_COMMITTER_NAME", "finyard-test")
+            .env("GIT_COMMITTER_EMAIL", "test@finyard.local")
+            .output()
+            .map_err(|e| format!("执行 git {:?} 失败：{e}", args))?;
+        if !out.status.success() {
+            return Err(format!("git {:?} 失败：{}", args, String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(())
+    };
+    run_git(&repo, &["init", "-b", "main"])?;
+    std::fs::write(repo.join("README.md"), "# finyard w3 test repo\n").map_err(|e| format!("写入测试文件失败：{e}"))?;
+    run_git(&repo, &["add", "README.md"])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+    run_git(&repo, &["worktree", "add", "-b", "feat/w3", &wt2.to_string_lossy()])?;
+    Ok((repo, wt2))
+}
+
+/// 从核心协调事件流（`<home>/coord/events/*.jsonl`）找出最近一条 `need_opened` 的 `req_id`。
+fn find_latest_need_req_id(home: &Path) -> Option<String> {
+    let dir = home.join("coord").join("events");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    for path in files.into_iter().rev() {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines().rev() {
+            if line.contains("\"need_opened\"")
+                && let Some(req) = extract_json_str(line, "req_id")
+            {
+                return Some(req);
+            }
+        }
+    }
+    None
+}
+
+/// 写入隔离 `finyard.workspaces/repos.json`，避免在虚拟屏无声探针中弹出系统原生 `NSOpenPanel`。
+fn write_workspaces_repos(home: &Path, repos: &[&Path]) -> R {
+    let ws_dir = home.join("data").join("finyard.workspaces");
+    std::fs::create_dir_all(&ws_dir).map_err(|e| format!("创建 workspaces 数据目录失败：{e}"))?;
+    let list: Vec<String> = repos.iter().map(|p| format!("\"{}\"", p.display())).collect();
+    let body = format!("{{\"v\":1,\"repos\":[{}]}}", list.join(","));
+    std::fs::write(ws_dir.join("repos.json"), body).map_err(|e| format!("写入 repos.json 失败：{e}"))?;
+    Ok(())
+}
+
+/// 写入隔离 `agents.json`，注册 `fake-acp` 作为显式默认代理用于离线端到端验收。
+fn write_fake_acp_config(home: &Path, fake_bin: &Path, state_dir: &Path) -> R {
+    let acp_dir = home.join("data").join("finyard.acp");
+    std::fs::create_dir_all(&acp_dir).map_err(|e| format!("创建 acp 数据目录失败：{e}"))?;
+    std::fs::create_dir_all(state_dir).map_err(|e| format!("创建 fake-acp 状态目录失败：{e}"))?;
+    let cfg = format!(
+        r#"{{"default_backend":"demo-acp","agents":[{{"id":"demo-acp","name":"Demo ACP","command":"{}","args":["--fake-state","{}"]}}]}}"#,
+        fake_bin.display(),
+        state_dir.display()
+    );
+    std::fs::write(acp_dir.join("agents.json"), cfg).map_err(|e| format!("写入 agents.json 失败：{e}"))?;
+    Ok(())
+}
+
+/// 独立端到端验证主对话流 `inline-all` 内联审批与左上红点同步扣减（0 抢焦点）。
+fn verify_inline_needs(dist: &Path, exe: &Path, tmp: &Path) -> R {
+    let Some(fake_bin) = find_fake_acp_bin(dist) else {
+        return Err("找不到 fake-acp 二进制（请先构建 finyard-fake-acp）".into());
+    };
+    let home = tmp.join("home-inline-needs");
+    let state_dir = tmp.join("fake-state-inline");
+    let (repo, _) = init_test_git_worktrees(tmp, "inline")?;
+    std::fs::create_dir_all(&home).map_err(|e| format!("创建 inline 临时目录失败：{e}"))?;
+    write_workspaces_repos(&home, &[&repo])?;
+    write_fake_acp_config(&home, &fake_bin, &state_dir)?;
+
+    let mut s = Session::start(exe, &home, DEFAULT_WINSIZE, Duration::from_secs(90))?;
+    s.quiet(true);
+    let _ = s.wait_ready()?;
+    let _ = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
+
+    // 1. 选中主工作区
+    s.cmd(&format!(
+        "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-inline\",\"cwd\":\"{}\",\"branch\":\"main\"}}",
+        repo.display(),
+        repo.display()
+    ))?;
+    std::thread::sleep(Duration::from_millis(300));
+
+    // 2. 在主舞台新开对话并发送 `fake:permit` 触发权限审批卡（等 finyard.acp 推送完 info 后再发，避免冷启动竞态）
+    std::thread::sleep(Duration::from_millis(1200));
+    s.cmd("invoke 2 wb-new-conv")?;
+    std::thread::sleep(Duration::from_millis(700));
+    s.cmd("invoke 2 send [\"fake:permit\"]")?;
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut req_id = None;
+    let mut saw_badge = false;
+    while Instant::now() < deadline {
+        let st = query_wb_state(&mut s)?;
+        let pending = extract_json_u64(&st, "pending_needs").unwrap_or(0);
+        if pending >= 1 {
+            saw_badge = true;
+            if let Some(id) = find_latest_need_req_id(&home) {
+                req_id = Some(id);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if !saw_badge {
+        return Err("主对话流触发 fake:permit 后左上角待拍板红点未升至 >= 1".into());
+    }
+    let req_id = req_id.ok_or("未在核心协调事件流中找到 need_opened 的 req_id")?;
+
+    // 3. 在主对话流内联一键审批（host.needs/answer）并验证左上红点实时扣减归零
+    std::thread::sleep(Duration::from_millis(300));
+    s.cmd(&format!("invoke 2 inline-need-answer [\"{req_id}\",0,\"\"]"))?;
+    let clear_deadline = Instant::now() + Duration::from_secs(12);
+    let mut last_pending = None;
+    let mut cleared = false;
+    while Instant::now() < clear_deadline {
+        let st = query_wb_state(&mut s)?;
+        last_pending = extract_json_u64(&st, "pending_needs");
+        if last_pending == Some(0) {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if !cleared {
+        return Err(format!(
+            "主对话流内联审批后左上角待拍板红点未扣减归零（req={req_id}, pending_needs={last_pending:?}）"
+        ));
+    }
+    check_no_error_notices(&mut s, "inline-needs")?;
+    let front = s.assert_no_focus_theft("inline-needs")?;
+    s.quit()?;
+    println!("[inline-needs] 主对话流内联权限审批（req={req_id}）与左上红点 1→0 同步扣减全通，前台={front}");
+    Ok(())
+}
+
 fn assert_wb_contains(state_json: &str, needle: &str, label: &str) -> R {
     if !state_json.contains(needle) {
         return Err(format!("[{label}] wb_state 缺少期望片段 {needle:?}，实际：{state_json}"));
@@ -311,6 +514,8 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     }
     let home = tmp.join(format!("home-{scope}"));
     std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
+    let (repo_term, wt_term_b) = init_test_git_worktrees(tmp, "term")?;
+    write_workspaces_repos(&home, &[&repo_term])?;
 
     let (front0_pid, front0_name) = cg::frontmost_app()?;
     println!("启动前前台应用：{front0_name}(pid={front0_pid})");
@@ -434,17 +639,37 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         );
     }
 
-    // 5. 终端底抽屉展开 + 高频刷屏纹理零泄漏 + 切右分屏 + 收起不杀进程
+    // 5. W3 按工作区隔离多标签终端：双工作区切换 + 目录自动切换 + 后台保活 + live_images <= 1 + 关闭前台命令确认框
     if want("canvas") {
+        let (repo_a, wt_b) = (repo_term.clone(), wt_term_b.clone());
+
+        // 切至工作区 A (main)
+        s.cmd(&format!(
+            "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-a\",\"cwd\":\"{}\",\"branch\":\"main\"}}",
+            repo_a.display(),
+            repo_a.display()
+        ))?;
+        let ctx_a = query_wb_context(&mut s)?;
+        assert_wb_contains(&ctx_a, "\"display_title\":\"repo-term · main\"", "ctx-a")?;
+
+        // 展开底抽屉终端（工作区 A 第 1 个标签，槽位 100）
         s.cmd("wb_term bottom 0.36")?;
         let first_deadline = Instant::now() + Duration::from_secs(10);
         while s.canvas_samples().is_empty() {
             if Instant::now() >= first_deadline {
-                return Err("finyard.term 10 秒内未收到首帧 CANVAS_FRAME".into());
+                let st_dbg = query_wb_state(&mut s).unwrap_or_default();
+                let cm_dbg = query_wb_canvas_metrics(&mut s).unwrap_or_default();
+                let err_dbg = s.stderr_lines();
+                return Err(format!(
+                    "finyard.term 10 秒内未收到首帧 CANVAS_FRAME；state={st_dbg}；metrics={cm_dbg}；stderr={err_dbg:?}"
+                ));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(450));
+        let st_a1 = query_wb_state(&mut s)?;
+        let slot_a1 = extract_json_u64(&st_a1, "active_term_slot").ok_or("未分配工作区 A 首个终端槽位")?;
+
         let before_count = s.canvas_samples().len();
         s.cmd("type for i in $(seq 1 160); do printf '\\033[32m#%03d\\033[0m GPUI终端画布验收\\n' \"$i\"; done; echo __FINYARD_ACCEPT_DONE__")?;
         s.cmd("key enter")?;
@@ -472,14 +697,8 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
             return Err(format!("finyard.term 高频刷屏帧数不足：before={before_count}, after={}", samples.len()));
         }
         let last = samples.last().ok_or("缺少画布采样")?;
-        if last.live != 1 {
-            return Err(format!("画布纹理泄漏：live={}（期望 1），last={last:?}", last.live));
-        }
-        if last.dropped + 1 != last.created {
-            return Err(format!(
-                "画布纹理释放数不匹配：created={} dropped={}（期望 dropped == created - 1）",
-                last.created, last.dropped
-            ));
+        if last.live > 1 {
+            return Err(format!("画布纹理泄漏：live={}（期望 <= 1），last={last:?}", last.live));
         }
         if last.reallocs > 4 {
             return Err(format!("画布后备缓冲重分配过多：reallocs={}", last.reallocs));
@@ -493,22 +712,115 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
             last.created, last.dropped, last.live, last.reallocs, last.size
         );
 
-        // 切到右侧分屏终端并校验几何变化、0 闪退
-        let (bw, bh) = query_content(&mut s, 4)?;
+        // 在工作区 A 新建第 2 个同目录标签 -> 切换与纹理检查 live_images <= 1
+        s.cmd("wb_term_tab new")?;
+        std::thread::sleep(Duration::from_millis(550));
+        let st_a2 = query_wb_state(&mut s)?;
+        let slot_a2 = extract_json_u64(&st_a2, "active_term_slot").ok_or("未分配工作区 A 第 2 个终端槽位")?;
+        if slot_a2 == slot_a1 {
+            return Err(format!("新建同目录标签未分配新槽位：slot_a1={slot_a1}, slot_a2={slot_a2}"));
+        }
+        let cm_a2 = query_wb_canvas_metrics(&mut s)?;
+        let live_a2 = extract_json_u64(&cm_a2, "live_images").unwrap_or(99);
+        if live_a2 > 1 {
+            return Err(format!("多标签开启后出现 GPU 纹理泄漏：{cm_a2}"));
+        }
+
+        // 切到工作区 B (feat/w3) -> 顶栏分支与终端组同步切换，工作区 A 标签后台保活，live_images <= 1
+        let frames_before_b = s.canvas_samples().len();
+        s.cmd(&format!(
+            "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-b\",\"cwd\":\"{}\",\"branch\":\"feat/w3\"}}",
+            repo_a.display(),
+            wt_b.display()
+        ))?;
+        let b_ready_deadline = Instant::now() + Duration::from_secs(8);
+        while s.canvas_samples().len() <= frames_before_b {
+            if Instant::now() >= b_ready_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let ctx_b = query_wb_context(&mut s)?;
+        assert_wb_contains(&ctx_b, "\"display_title\":\"repo-term · feat/w3\"", "ctx-b")?;
+        let st_b = query_wb_state(&mut s)?;
+        let slot_b1 = extract_json_u64(&st_b, "active_term_slot").ok_or("切工作区 B 后未自动建立终端标签")?;
+        if slot_b1 == slot_a1 || slot_b1 == slot_a2 {
+            return Err(format!("工作区 B 未隔离出独立终端槽位：b1={slot_b1}, a=({slot_a1},{slot_a2})"));
+        }
+        assert_wb_contains(&st_b, &format!("{slot_a1}"), "keep-a1")?;
+        assert_wb_contains(&st_b, &format!("{slot_a2}"), "keep-a2")?;
+        let cm_b = query_wb_canvas_metrics(&mut s)?;
+        let live_b = extract_json_u64(&cm_b, "live_images").unwrap_or(99);
+        if live_b > 1 {
+            return Err(format!("跨工作区切换终端后 GPU 纹理未释放：{cm_b}"));
+        }
+
+        // 在工作区 B 终端跑前台命令 `sleep 30`，以 marker 文件确定性同步命令已进入前台进程组，再验证 CloseCheck 确认框保护
+        let marker = tmp.join("term-fg-started");
+        let _ = std::fs::remove_file(&marker);
+        s.cmd(&format!("wb_term_tab switch:{slot_b1}"))?;
+        std::thread::sleep(Duration::from_millis(250));
+        s.cmd(&format!("type touch '{}' && /bin/sleep 30", marker.display()))?;
+        s.cmd("key enter")?;
+        let fg_deadline = Instant::now() + Duration::from_secs(8);
+        while !marker.exists() {
+            if Instant::now() >= fg_deadline {
+                // 若首次输入赶在 zsh 刚初始化时被吞，补发一次确保进入前台
+                s.cmd(&format!("type touch '{}' && /bin/sleep 30", marker.display()))?;
+                s.cmd("key enter")?;
+                std::thread::sleep(Duration::from_millis(800));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        s.cmd(&format!("wb_term_tab close:{slot_b1}"))?;
+        let cf_deadline = Instant::now() + Duration::from_secs(5);
+        let mut cf_key = None;
+        while Instant::now() < cf_deadline {
+            let lines = s.cmd(&format!("confirm {slot_b1}"))?;
+            if let Some(line) = lines.iter().find(|l| l.contains(" open "))
+                && let Some(rest) = line.split("key=").nth(1)
+            {
+                let k: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = k.parse::<i32>() {
+                    cf_key = Some(n);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let cf_key = cf_key.ok_or("关闭运行前台命令的终端标签未触发 CloseCheck 确认框保护")?;
+        // 点第 0 个按钮（强行关闭）干净收掉工作区 B 的测试标签
+        s.cmd(&format!("cfanswer {cf_key} 0"))?;
+        std::thread::sleep(Duration::from_millis(300));
+
+        // 切回工作区 A -> 恢复原有标签组，再测底抽屉→右分屏→收起保活与 live_images == 0
+        s.cmd(&format!(
+            "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-a\",\"cwd\":\"{}\",\"branch\":\"main\"}}",
+            repo_a.display(),
+            repo_a.display()
+        ))?;
+        s.cmd("wb_term bottom 0.36")?;
+        std::thread::sleep(Duration::from_millis(300));
+        let (bw, bh) = query_content(&mut s, slot_a2)?;
         s.cmd("wb_term right 0.40")?;
         std::thread::sleep(Duration::from_millis(250));
-        let (rw, rh) = query_content(&mut s, 4)?;
+        let (rw, rh) = query_content(&mut s, slot_a2)?;
         if rw >= bw || rh <= bh {
             return Err(format!("终端底抽屉→右分屏尺寸未正确变化：bottom={bw}×{bh} right={rw}×{rh}"));
         }
 
-        // 收起终端：隐藏但不杀死 SLOT_TERM 进程
+        // 收起终端：隐藏释放 GPU 纹理（live_images == 0）但不杀死后台 PTY
         s.cmd("wb_term collapsed")?;
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(200));
         let st_term_off = query_wb_state(&mut s)?;
         assert_wb_contains(&st_term_off, "\"terminal_dock\":\"collapsed\"", "term-collapse")?;
-        if !st_term_off.contains(",4") && !st_term_off.contains("[4") {
-            return Err(format!("收起终端后 SLOT_TERM(4) 应继续保活在 open_slots 中：{st_term_off}"));
+        assert_wb_contains(&st_term_off, &format!("{slot_a1}"), "term-keep-collapsed")?;
+        let cm_off = query_wb_canvas_metrics(&mut s)?;
+        if extract_json_u64(&cm_off, "live_images") != Some(0) {
+            return Err(format!("终端收起后应释放全部 GPU 纹理：{cm_off}"));
         }
 
         let st_after = parse_status(&s.cmd("status")?);
@@ -517,7 +829,7 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
         }
         check_no_error_notices(&mut s, "canvas")?;
         println!(
-            "[canvas:dock] 终端底抽屉({bw}×{bh})→右分屏({rw}×{rh})→收起保活全通，前台={}",
+            "[canvas:dock] 双工作区切换(A:{slot_a1},{slot_a2} ↔ B:{slot_b1}) + 前台命令关闭确认(key={cf_key}) + 底抽屉({bw}×{bh})→右分屏({rw}×{rh})→收起保活(live_images=0)全通，前台={}",
             s.assert_no_focus_theft("canvas")?
         );
     }
@@ -546,9 +858,12 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     }
     s.quit()?;
 
-    // 附加独立验证旧版 v1 layout.json 平滑迁移
+    // 附加独立验证旧版 v1 layout.json 平滑迁移与主对话流 inline-all 内联审批
     if want("layout") {
         verify_v1_migration(&exe, tmp)?;
+    }
+    if want("decl") {
+        verify_inline_needs(dist, &exe, tmp)?;
     }
 
     let (front1_pid, front1_name) = cg::frontmost_app()?;
@@ -577,9 +892,14 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
     if !exe.is_file() {
         return Err(format!("找不到主程序：{}", exe.display()));
     }
+    let fake_bin = find_fake_acp_bin(dist).ok_or("截图模式需要 fake-acp（请先构建 finyard-fake-acp）")?;
     let home = tmp.join("home-capture");
+    let state_dir = tmp.join("fake-state-capture");
+    let (repo, wt2) = init_test_git_worktrees(tmp, "demo")?;
     std::fs::create_dir_all(&home).map_err(|e| format!("创建临时 FINYARD_HOME 失败：{e}"))?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("创建截图输出目录失败：{e}"))?;
+    write_workspaces_repos(&home, &[&repo])?;
+    write_fake_acp_config(&home, &fake_bin, &state_dir)?;
 
     let mut s = Session::start(&exe, &home, DEFAULT_WINSIZE, Duration::from_secs(120))?;
     s.quiet(true);
@@ -590,20 +910,56 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
         "[capture] 窗口就绪 {w:.0}×{h:.0}，win_id={win_id}，前台={}",
         s.assert_no_focus_theft("cap-ready")?
     );
-
-    // 1. 浅色默认工作台首屏
-    s.cmd("theme light")?;
-    s.cmd("wb_view chat")?;
-    s.cmd("wb_term collapsed")?;
     std::thread::sleep(Duration::from_millis(600));
+
+    // 1. 浅色：新紧凑折叠树（无「选一行看详情」）+ 选中工作区后的干净主对话舞台
+    s.cmd("theme light")?;
+    s.cmd(&format!(
+        "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-demo-main\",\"cwd\":\"{}\",\"branch\":\"main\"}}",
+        repo.display(),
+        repo.display()
+    ))?;
+    s.cmd("wb_term collapsed")?;
+    std::thread::sleep(Duration::from_millis(650));
     s.cmd("redraw")?;
     std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-light.png"))?;
-    let _ = s.assert_no_focus_theft("cap-light")?;
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-sidebar-chat.png"))?;
+    let _ = s.assert_no_focus_theft("cap-sidebar-chat")?;
 
-    // 2. 深色 + 底部终端展开
+    // 2. 浅色：主对话流内联权限审批卡 + 左上角待拍板红点计数
+    std::thread::sleep(Duration::from_millis(1000));
+    s.cmd("invoke 2 wb-new-conv")?;
+    std::thread::sleep(Duration::from_millis(700));
+    s.cmd("invoke 2 send [\"fake:permit\"]")?;
+    let deadline_need = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline_need {
+        let st = query_wb_state(&mut s)?;
+        let pending = extract_json_u64(&st, "pending_needs").unwrap_or(0);
+        if pending >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::thread::sleep(Duration::from_millis(650));
+    s.cmd("redraw")?;
+    std::thread::sleep(Duration::from_millis(250));
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-inline-needs.png"))?;
+    let _ = s.assert_no_focus_theft("cap-inline-needs")?;
+
+    // 先把刚才的内联审批批准掉，再切深色拍终端多标签图
+    if let Some(req_id) = find_latest_need_req_id(&home) {
+        let _ = s.cmd(&format!("invoke 2 inline-need-answer [\"{req_id}\",0,\"\"]"));
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    // 3. 深色：切到 feat/w3 工作区 + 打开 2 个同目录终端标签 + 底部抽屉终端运行 pwd 与分支信息 + 人机隔离提示
     s.cmd("theme dark")?;
-    s.cmd("wb_term bottom 0.38")?;
+    s.cmd(&format!(
+        "wb_select_workspace {{\"repo_root\":\"{}\",\"wt_id\":\"wt-demo-w3\",\"cwd\":\"{}\",\"branch\":\"feat/w3\"}}",
+        repo.display(),
+        wt2.display()
+    ))?;
+    s.cmd("wb_term bottom 0.40")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while s.canvas_samples().is_empty() {
         if Instant::now() >= deadline {
@@ -611,24 +967,24 @@ fn capture_screenshots(dist: &Path, tmp: &Path, out_dir: &Path) -> R {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(500));
-    s.cmd("type echo 'finyard W2 固定工作台终端（仅服务人）' && uname -sm")?;
+    s.cmd("wb_term_tab new")?;
+    std::thread::sleep(Duration::from_millis(800));
+    let done_marker = tmp.join("cap-term-done");
+    let _ = std::fs::remove_file(&done_marker);
+    s.cmd(&format!(
+        "type pwd && git branch --show-current && echo 'finyard W3 按工作区隔离多标签终端' && touch '{}'",
+        done_marker.display()
+    ))?;
     s.cmd("key enter")?;
-    std::thread::sleep(Duration::from_millis(650));
+    let wait_done = Instant::now() + Duration::from_secs(8);
+    while !done_marker.exists() && Instant::now() < wait_done {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(450));
     s.cmd("redraw")?;
     std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-dark-term.png"))?;
-    let _ = s.assert_no_focus_theft("cap-dark-term")?;
-
-    // 3. 设置 → 插件管理页
-    s.cmd("theme light")?;
-    s.cmd("wb_term collapsed")?;
-    s.cmd("wb_view settings:plugins")?;
-    std::thread::sleep(Duration::from_millis(700));
-    s.cmd("redraw")?;
-    std::thread::sleep(Duration::from_millis(250));
-    capture_window_png(win_id, &out_dir.join("finyard-wb-w2-settings-plugins.png"))?;
-    let _ = s.assert_no_focus_theft("cap-settings-plugins")?;
+    capture_window_png(win_id, &out_dir.join("finyard-wb-w3-term-tabs.png"))?;
+    let _ = s.assert_no_focus_theft("cap-term-tabs")?;
 
     s.quit()?;
     Ok(())

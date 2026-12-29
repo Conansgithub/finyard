@@ -8,11 +8,12 @@
 //! - 提供方换了一代（`peer` 经过 `down`、`off`、`gone` 再 `up`）：它的条目和 `rev` 作废，从头拿（Q3 第 4 步）；别的提供方不动。
 //! - 每个视图记着上次发出去的树，没变就不再发；对话的行不在树里，只发变了的（改一行、往后加）。树怎么拼见 `ui.rs`。
 use finyard_chat::fleet::{self, Agent, Fleet, Id, Moved, Owner, PAGE, STABLE};
+use finyard_chat::inline::{self, InlineAct};
 use finyard_chat::jump::{self, Jump};
 use finyard_chat::place::{Place, git_root, wt_name};
 use finyard_chat::*;
 use finyard_plugin::agent::{CAP, IDLE_STOP_PRESETS, SetPolicy, StartExt, State5, SummaryExt};
-use finyard_plugin::proto::Level;
+use finyard_plugin::proto::{HOST_CONTEXT_CB, Level};
 use finyard_plugin::serde_json::{self, Value, json};
 use finyard_plugin::{App, Ctx, Error, Peer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const WORKTREE: &str = "host.worktree";
+const NEEDS: &str = "host.needs";
+const COORD: &str = "host.coord";
 /// 问核心「这个文件夹在哪个工作区」最多等多久：人已经按了回车时，到点就不绑工作区照样开
 const PLACE_WAIT: Duration = Duration::from_millis(1500);
 /// 新对话里能选的工作区最多列几个，多的去工作区总览里开
@@ -42,6 +45,8 @@ const INBOX_EVERY: Duration = Duration::from_millis(400);
 #[derive(Clone, PartialEq)]
 enum Mode {
     List,
+    /// 工作台模式下尚未打开具体会话时的干净引导空态（不再展示旧式会话列表首屏）
+    Welcome,
     Folder,
     /// `None` 是选好了文件夹、还没发第一句的新对话
     Conv(Option<Id>),
@@ -54,6 +59,12 @@ const CARD_PLACE: i64 = 3;
 
 struct View {
     mode: Mode,
+    /// 是否运行在固定工作台主舞台模式（`context.mode == "workbench"`）
+    workbench: bool,
+    wb_repo_root: Option<String>,
+    wb_wt_id: Option<String>,
+    wb_cwd: Option<String>,
+    wb_branch: Option<String>,
     /// 新对话的文件夹
     cwd: String,
     /// 新对话：选了哪个代理。`None` 是还没选，用默认的
@@ -113,6 +124,11 @@ impl View {
     fn new(used: u64) -> View {
         View {
             mode: Mode::List,
+            workbench: false,
+            wb_repo_root: None,
+            wb_wt_id: None,
+            wb_cwd: None,
+            wb_branch: None,
             cwd: String::new(),
             agent: None,
             idle: None,
@@ -241,6 +257,13 @@ struct Chat {
     /// 收件箱在哪。不是主程序起的（测试）没有
     inbox: Option<PathBuf>,
     ticks: u64,
+    /// `inline-all`：`host.needs` 与 `host.coord` 订阅状态
+    coord_started: bool,
+    needs_list: Vec<Value>,
+    need_acts: HashMap<String, InlineAct>,
+    needs_listing: bool,
+    needs_dirty: bool,
+    coord_records: HashMap<String, Vec<Value>>,
 }
 
 impl Owner for Chat {
@@ -979,6 +1002,31 @@ impl Chat {
             ..ui::Conv::default()
         };
         match v.mode.clone() {
+            Mode::Welcome => {
+                let ws_title = match (
+                    v.wb_repo_root
+                        .as_deref()
+                        .and_then(|r| Path::new(r).file_name().and_then(|n| n.to_str()))
+                        .filter(|s| !s.is_empty()),
+                    v.wb_branch.as_deref().filter(|s| !s.is_empty()),
+                ) {
+                    (Some(r), Some(b)) => Some(format!("{r} · {b}")),
+                    (Some(r), None) => Some(r.to_string()),
+                    (None, Some(b)) => Some(b.to_string()),
+                    (None, None) => None,
+                };
+                let default_agent = self.fleet.default_agent().map(|a| self.fleet.label(&a.prov, a.backend.as_deref()));
+                let has_any_agent = !self.fleet.agents().is_empty();
+                let welcome = ui::WorkbenchWelcome {
+                    workspace_title: ws_title,
+                    cwd: v.wb_cwd.as_deref(),
+                    default_agent,
+                    has_any_agent,
+                };
+                let page = ui::workbench_welcome(&banner, &welcome);
+                let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+                Self::put_page(cx, v, view, page)
+            }
             Mode::List => {
                 let (rows, shown, total) = self.sess_window(v.sess_lo, now);
                 let list = ui::List {
@@ -1005,6 +1053,7 @@ impl Chat {
                     .map_or_else(|| "未设置默认代理".into(), |a| self.fleet.label(&a.prov, a.backend.as_deref()));
                 let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
                 p.title = "新对话".into();
+                p.hide_back = v.workbench;
                 p.meta = format!("{label} · {}", v.cwd);
                 p.model = caps.set_model.then(|| "默认".into());
                 p.running = v.starting;
@@ -1020,6 +1069,7 @@ impl Chat {
                     pending: &v.pend_new,
                     now,
                     usd: caps.budget_usd,
+                    skip_waiting_permits: false,
                 };
                 let lines = sc.lines();
                 put_lines(cx, v, view, lines)
@@ -1050,7 +1100,15 @@ impl Chat {
                     .collect();
                 let queued = sm["queued"].as_array().map(Vec::as_slice).unwrap_or_default();
                 p.queued = queued.iter().map(|q| (q["qid"].clone(), s(q, "preview").into())).collect();
+                let skip_waiting_permits = inline::has_managed_permit(&self.needs_list, &id.prov, &id.conv);
+                let mut inline_cards = self
+                    .coord_records
+                    .get(&id.conv)
+                    .map(|recs| inline::inline_coord_cards(recs, &id.conv))
+                    .unwrap_or_default();
+                inline_cards.extend(inline::inline_need_cards(&self.needs_list, &self.need_acts, &id.prov, &id.conv));
                 let Some(v) = self.views.get_mut(&view) else { return Ok(()) };
+                p.hide_back = v.workbench;
                 p.models_open = v.models_open;
                 let empty = Conv::default();
                 let c = self.convs.get(&id).unwrap_or(&empty);
@@ -1058,7 +1116,7 @@ impl Chat {
                 if v.hi.is_none() && v.lo == 0 {
                     v.lo = c.tail_start();
                 }
-                let lines = fit_lines(v, &self.fleet.key(&id), c, now, caps.budget_usd);
+                let lines = fit_lines(v, &self.fleet.key(&id), c, now, caps.budget_usd, skip_waiting_permits, &inline_cards);
                 p.older = v.lo > c.floor.max(1);
                 p.newer = v.hi.is_some_and(|h| c.top() > h);
                 Self::put_page(cx, v, view, p.page(&banner))?;
@@ -1119,8 +1177,191 @@ impl Chat {
             v.show(Mode::Conv(Some(id.clone())));
         }
         self.conv_start(cx, id)?;
+        self.refresh_coord_records(cx, id.conv.clone())?;
         self.gc(cx)?;
         self.render_all(cx)
+    }
+
+    // ---------------- inline-all：`host.needs` & `host.coord` 与工作台上下文联动 ----------------
+
+    /// 首次连上核心后订阅 `host.needs`（人通道）与 `host.coord`（只读协作记录）；
+    /// 在无核心的离线单测环境若返回 `denied` / `unknown_cap` 则静默降级不报错。
+    fn start_coord_watch(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        if self.coord_started {
+            return Ok(());
+        }
+        self.coord_started = true;
+        let _ = cx.call_then(NEEDS, "watch", json!({}), |m, cx, r| match r {
+            Ok(_) => m.refresh_needs(cx),
+            Err(_) => Ok(()),
+        });
+        let _ = cx.call_then(COORD, "watch", json!({}), |m, cx, r| {
+            if r.is_ok() {
+                m.refresh_open_coord_records(cx)?;
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn refresh_needs(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        if self.needs_listing {
+            self.needs_dirty = true;
+            return Ok(());
+        }
+        self.needs_listing = true;
+        let sent = cx.call_then(NEEDS, "list", json!({}), |m, cx, r| {
+            m.needs_listing = false;
+            if let Ok(v) = r {
+                m.needs_list = v["list"].as_array().cloned().unwrap_or_default();
+                let list = &m.needs_list;
+                m.need_acts.retain(|k, a| *a != InlineAct::Sent && list.iter().any(|n| s(n, "req_id") == k));
+            }
+            if std::mem::take(&mut m.needs_dirty) {
+                m.refresh_needs(cx)?;
+            }
+            m.render_all(cx)
+        });
+        if sent.is_err() {
+            self.needs_listing = false;
+        }
+        Ok(())
+    }
+
+    fn refresh_open_coord_records(&mut self, cx: &Ctx<Chat>) -> Result<(), Error> {
+        let convs: BTreeSet<String> = self.views.values().filter_map(|v| v.conv().map(|id| id.conv.clone())).collect();
+        for conv in convs {
+            self.refresh_coord_records(cx, conv)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_coord_records(&mut self, cx: &Ctx<Chat>, conv: String) -> Result<(), Error> {
+        if conv.is_empty() || !self.coord_started {
+            return Ok(());
+        }
+        let target = conv.clone();
+        let _ = cx.call_then(COORD, "records", json!({"conv": conv, "max": 40}), move |m, cx, r| {
+            if let Ok(v) = r {
+                let list = v["list"].as_array().cloned().unwrap_or_default();
+                m.coord_records.insert(target, list);
+                m.render_all(cx)?;
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn on_host_event(&mut self, cx: &Ctx<Chat>, cap: &str, name: &str) -> Result<(), Error> {
+        if name != "changed" {
+            return Ok(());
+        }
+        if cap == NEEDS {
+            self.refresh_needs(cx)
+        } else if cap == COORD {
+            self.refresh_open_coord_records(cx)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn answer_inline_need(&mut self, cx: &Ctx<Chat>, req_id: String, choice: u64, note: String) -> Result<(), Error> {
+        if matches!(self.need_acts.get(&req_id), Some(InlineAct::Sending | InlineAct::Sent)) {
+            return Ok(());
+        }
+        let Some(need) = self.needs_list.iter().find(|n| s(n, "req_id") == req_id).cloned() else {
+            return self.render_all(cx);
+        };
+        let args = inline::answer_args(&need, choice, &note);
+        self.need_acts.insert(req_id.clone(), InlineAct::Sending);
+        let key = req_id.clone();
+        let sent = cx.call_then(NEEDS, "answer", args, move |m, cx, r| {
+            match r {
+                Ok(_) => {
+                    m.need_acts.insert(key, InlineAct::Sent);
+                }
+                Err(Error::Remote(c)) if matches!(c.code.as_str(), "gone" | "stale") => {
+                    m.need_acts.remove(&key);
+                    cx.notify(Level::Warn, &format!("这张内联卡已失效：{}", c.text.unwrap_or(c.code)))?;
+                }
+                Err(e) => {
+                    let msg = why(&e);
+                    m.need_acts.insert(key, InlineAct::Failed(msg.clone()));
+                    cx.notify(Level::Warn, &format!("审批未送达，请重试：{msg}"))?;
+                }
+            }
+            m.refresh_needs(cx)?;
+            m.render_all(cx)
+        });
+        if let Err(e) = sent {
+            self.need_acts.insert(req_id, InlineAct::Failed(why(&e)));
+        }
+        self.render_all(cx)
+    }
+
+    fn apply_host_context(&mut self, cx: &Ctx<Chat>, view: u64, ctx: &Value) -> Result<(), Error> {
+        let opt = |k: &str| ctx.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(v) = self.views.get_mut(&view) {
+            if let Some(mode) = opt("mode") {
+                v.workbench = mode == "workbench";
+                if v.workbench && v.mode == Mode::List {
+                    v.show(Mode::Welcome);
+                }
+            }
+            if ctx.get("repo_root").is_some() {
+                v.wb_repo_root = opt("repo_root");
+            }
+            if ctx.get("wt_id").is_some() {
+                v.wb_wt_id = opt("wt_id");
+            }
+            if ctx.get("cwd").is_some() {
+                v.wb_cwd = opt("cwd");
+            }
+            if ctx.get("branch").is_some() {
+                v.wb_branch = opt("branch");
+            }
+        }
+        let action = opt("action").unwrap_or_default();
+        match action.as_str() {
+            "open_conv" => {
+                let id = match (opt("provider"), opt("conv_id")) {
+                    (Some(p), Some(c)) => Some(Id::new(&p, &c)),
+                    _ => opt("conv").and_then(|raw| raw.split_once('/').map(|(p, c)| Id::new(p, c))),
+                };
+                if let Some(id) = id {
+                    return self.show_conv(cx, view, &id);
+                }
+            }
+            "new_conv" => {
+                if let Some(cwd) = opt("cwd") {
+                    self.touch(view);
+                    self.new_in(cx, view, cwd)?;
+                    return self.gc(cx);
+                }
+            }
+            "select_workspace" => {
+                if let Some(v) = self.views.get_mut(&view)
+                    && v.workbench
+                {
+                    v.show(Mode::Welcome);
+                }
+                self.gc(cx)?;
+            }
+            "workspace_cleared" => {
+                if let Some(v) = self.views.get_mut(&view) {
+                    v.wb_repo_root = None;
+                    v.wb_wt_id = None;
+                    v.wb_cwd = None;
+                    v.wb_branch = None;
+                    if v.workbench {
+                        v.show(Mode::Welcome);
+                    }
+                }
+                self.gc(cx)?;
+            }
+            _ => {}
+        }
+        self.render(cx, view)
     }
 
     /// 收件箱（`finyard_chat::jump`）：别的插件请这边打开一个会话、开新对话。
@@ -1469,7 +1710,7 @@ fn give_back(cx: &Ctx<Chat>, v: &mut View, text: &str, e: &Error) -> Result<(), 
 }
 
 /// 这一屏的行，放得下的那些。先把块太多的行压成一个正文块，还超再少放几条（q4 第 6 条），`lo`、`hi` 跟着改。
-fn fit_lines(v: &mut View, conv: &str, c: &Conv, now: u64, usd: bool) -> Vec<Value> {
+fn fit_lines(v: &mut View, conv: &str, c: &Conv, now: u64, usd: bool, skip_waiting_permits: bool, inline_cards: &[Value]) -> Vec<Value> {
     let mut squeezed = false;
     loop {
         let sc = Screen {
@@ -1482,8 +1723,12 @@ fn fit_lines(v: &mut View, conv: &str, c: &Conv, now: u64, usd: bool) -> Vec<Val
             pending: &c.pending,
             now,
             usd,
+            skip_waiting_permits,
         };
         let mut lines = sc.lines();
+        if v.hi.is_none() && !inline_cards.is_empty() {
+            lines.extend(inline_cards.iter().cloned());
+        }
         if squeezed {
             lines.iter_mut().for_each(squeeze);
         }
@@ -1496,8 +1741,14 @@ fn fit_lines(v: &mut View, conv: &str, c: &Conv, now: u64, usd: bool) -> Vec<Val
         }
         let keys: Vec<u64> = c.items.range(v.lo..=v.hi.unwrap_or(u64::MAX)).map(|(k, _)| *k).collect();
         match (keys.len(), v.hi) {
-            // 不许超着发出去（主程序整条不收，这一屏就什么都没有）：只放一条；一条也放不下就不放
-            (0 | 1, _) => return vec![],
+            // 不许超着发出去（主程序整条不收，这一屏就什么都没有）：优先保住内联审批卡
+            (0 | 1, _) => {
+                let mut only_inline = inline_cards.to_vec();
+                if too_big(&only_inline) {
+                    only_inline.clear();
+                }
+                return only_inline;
+            }
             (2, None) => v.lo = keys[1],
             (2, Some(_)) => v.hi = Some(keys[0]),
             // 跟着最新：丢掉最前面三分之一
@@ -1587,10 +1838,15 @@ fn main() {
         ..Chat::default()
     };
     App::new(chat)
+        .on_theme(|m, cx, _| m.start_coord_watch(cx))
         .on_open(|m, cx, view, _, _| {
             m.used += 1;
             m.views.insert(view, View::new(m.used));
+            m.start_coord_watch(cx)?;
             fleet::start_all(m, cx)?;
+            if let Some(ctx) = cx.view_context(view) {
+                m.apply_host_context(cx, view, &ctx)?;
+            }
             m.inbox(cx)?;
             m.render(cx, view)
         })
@@ -1598,6 +1854,33 @@ fn main() {
             m.views.remove(&view);
             m.gc(cx)
         })
+        .on_event(|m, cx, cap, name, _| m.on_host_event(cx, cap, name))
+        .on(HOST_CONTEXT_CB, |m, cx, view, a| {
+            if let Some(ctx) = a.first() {
+                m.apply_host_context(cx, view, ctx)?;
+            }
+            Ok(())
+        })
+        .on("inline-need-answer", |m, cx, _, a| {
+            let req_id = arg_s(a, 0);
+            let choice = a.get(1).and_then(Value::as_u64);
+            let note = arg_s(a, 2);
+            match choice {
+                Some(c) if !req_id.is_empty() => m.answer_inline_need(cx, req_id, c, note),
+                _ => Ok(()),
+            }
+        })
+        .on("wb-new-conv", |m, cx, view, _| {
+            let cwd = m.views.get(&view).and_then(|v| v.wb_cwd.clone());
+            if let Some(cwd) = cwd {
+                m.touch(view);
+                m.new_in(cx, view, cwd)?;
+                m.gc(cx)
+            } else {
+                Ok(())
+            }
+        })
+        .on("wb-open-agents", |_, cx, _, _| cx.navigate("open_agents", json!({})))
         .on_peer(|m, cx, p| m.peer(cx, p))
         .on_sub_event(|m, cx, sub, name, data| m.event(cx, sub, name, data))
         .on_unsub(|m, cx, sub, reason| m.unsub(cx, sub, reason))
@@ -1635,7 +1918,7 @@ fn main() {
         .on("back", |m, cx, view, _| {
             m.touch(view);
             if let Some(v) = m.views.get_mut(&view) {
-                v.show(Mode::List);
+                v.show(if v.workbench { Mode::Welcome } else { Mode::List });
             }
             m.gc(cx)?;
             m.render(cx, view)
