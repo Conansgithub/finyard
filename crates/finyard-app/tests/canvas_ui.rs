@@ -1040,3 +1040,109 @@ fn control_type_and_key_forward_directly_to_focused_canvas(cx: &mut TestAppConte
         "无确认框时 ControlCommand::Key 应转发到焦点画布: {cbs:?}"
     );
 }
+
+#[gpui_kit::test]
+fn clicking_unfocused_pane_canvas_switches_focus_without_double_lease_panic(cx: &mut TestAppContext) {
+    // 复现真实闪退现场：双分屏中 0 号分区（插件管理）持焦点，1 号分区（终端）持共享内存画布；
+    // 左键点击非焦点分区的画布时，ShellCommand::Focus 触发 flush_sink -> sync_decl_views，
+    // 绝不能对正在处理事件的 CanvasSurface 发生 GPUI double_lease_panic。
+    let (window, app, session) = spawn_canvas_app(cx, "finyard.term", "终端", size(px(1200.0), px(780.0)));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.engine.reg.recs.insert("manager".into(), plugin_record("finyard.manager", "插件管理"));
+            this.engine.reg.gens.insert("finyard.manager".into(), 0);
+            this.engine.panes.insert(0, "finyard.manager".into());
+            this.run_shell_command(ShellCommand::Split { pane: 0, lr: true }, window, cx).unwrap();
+            assert_eq!(this.engine.focused, 0, "分屏后焦点应仍在左侧 0 号分区");
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 在右侧非焦点 1 号分区挂载终端画布视图，保持焦点在 0 号分区
+    mount_canvas_view(&app, window, cx, 1, "finyard.term", 80, &term_tree());
+    cx.read(|cx| {
+        assert_eq!(app.read(cx).engine.focused, 0, "点击前焦点应保持在 0 号分区");
+    });
+    let _ = session.take_sent();
+
+    // 真实派发左键按下/抬起、右键按下/抬起、滚轮、组合键与 IME 文本到非焦点分区的画布元素
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    let canvas_center = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let snap = window.try_find(decl_element_id(1, "canvas", "screen")).expect("应渲染右侧 1 号分区的画布");
+        let b = snap.bounds();
+        point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5)
+    });
+
+    vcx.simulate_mouse_down(canvas_center, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(canvas_center, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.focused, 1, "左键点击右侧画布后焦点应切换至 1 号分区");
+        assert!(
+            app.read(cx)
+                .decl_host
+                .view(80)
+                .unwrap()
+                .canvas_surface("screen")
+                .unwrap()
+                .read(cx)
+                .is_focused(window),
+            "右侧终端画布应获得 GPUI 焦点"
+        );
+    });
+
+    let cbs = session.sent_callbacks();
+    assert!(
+        cbs.iter().any(|(v, n, a)| *v == 80 && n == "mouse" && a.first() == Some(&json!("down"))),
+        "点击非焦点画布应正常转发 mouse down 事件: {cbs:?}"
+    );
+    assert!(
+        cbs.iter().any(|(v, n, a)| *v == 80 && n == "mouse" && a.first() == Some(&json!("up"))),
+        "抬起时应正常转发 mouse up 事件: {cbs:?}"
+    );
+    assert!(
+        cbs.iter().any(|(v, n, a)| *v == 80 && n == "focus" && a == &vec![json!(true), json!("screen")]),
+        "切入画布后应通知插件 focus:[true, screen]: {cbs:?}"
+    );
+
+    // 切回 0 号分区后，验证中键/右键点击与键盘/滚轮同样不会触发重入崩溃
+    vcx.update(|window, cx| {
+        app.update(cx, |this, cx| {
+            this.run_shell_command(ShellCommand::Focus(0), window, cx).unwrap();
+        });
+        window.render_frame(cx);
+    });
+    let _ = session.take_sent();
+
+    vcx.simulate_mouse_down(canvas_center, MouseButton::Right, Modifiers::default());
+    vcx.simulate_mouse_up(canvas_center, MouseButton::Right, Modifiers::default());
+    vcx.simulate_keystrokes("ctrl-c");
+    vcx.simulate_keystrokes("a");
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.focused, 1, "右键点击右侧画布同样应平滑切换焦点至 1 号分区");
+    });
+
+    let cbs2 = session.sent_callbacks();
+    assert!(
+        cbs2.iter()
+            .any(|(v, n, a)| *v == 80 && n == "mouse" && a.first() == Some(&json!("down")) && a.get(1) == Some(&json!(2))),
+        "右键按下应转发 button=2: {cbs2:?}"
+    );
+    assert!(
+        cbs2.iter()
+            .any(|(v, n, a)| *v == 80 && n == "key" && a.first() == Some(&json!("c")) && a.get(1) == Some(&json!(true))),
+        "画布聚焦后 Ctrl+C 应正常转发: {cbs2:?}"
+    );
+    assert!(
+        cbs2.iter().any(|(v, n, a)| *v == 80 && n == "text" && a == &vec![json!("a"), json!("screen")]),
+        "画布聚焦后普通字符输入应正常转发: {cbs2:?}"
+    );
+}

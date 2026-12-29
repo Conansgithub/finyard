@@ -173,46 +173,71 @@ impl MarkdownPool {
     /// - 文本完全一致：直接命中缓存返回（0 次重解析）；
     /// - 文本为流式前缀追加：调用 `push_str` 增量解析；
     /// - 首次或整段改写：创建或 `set_text` 全量解析。
+    ///
+    /// 在调用任何 GPUI `cx.new` / `entity.update` 前先释放 `RefCell` 借用，防止潜在重入 panic。
     pub fn get_or_parse(&self, cache_key: &str, text: &str, cx: &mut App) -> Entity<TextViewState> {
-        let mut inner = self.inner.borrow_mut();
-        inner.epoch = inner.epoch.wrapping_add(1);
-        let epoch = inner.epoch;
+        enum Action {
+            Hit(Entity<TextViewState>),
+            Append(Entity<TextViewState>, String),
+            Reset(Entity<TextViewState>),
+            Miss(u64),
+        }
 
-        if let Some(entry) = inner.entries.get_mut(cache_key) {
-            entry.last_epoch = epoch;
-            if entry.source == text {
+        let action = {
+            let mut inner = self.inner.borrow_mut();
+            inner.epoch = inner.epoch.wrapping_add(1);
+            let epoch = inner.epoch;
+
+            if let Some(entry) = inner.entries.get_mut(cache_key) {
+                entry.last_epoch = epoch;
+                if entry.source == text {
+                    Action::Hit(entry.state.clone())
+                } else if text.starts_with(entry.source.as_str()) && !entry.source.is_empty() {
+                    let delta = text[entry.source.len()..].to_string();
+                    entry.source.push_str(&delta);
+                    Action::Append(entry.state.clone(), delta)
+                } else {
+                    entry.source.clear();
+                    entry.source.push_str(text);
+                    Action::Reset(entry.state.clone())
+                }
+            } else {
+                if inner.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
+                    evict_oldest_markdown(&mut inner.entries, MAX_MARKDOWN_CACHE_ENTRIES / 4);
+                }
+                Action::Miss(epoch)
+            }
+        };
+
+        match action {
+            Action::Hit(state) => {
                 self.metrics.borrow_mut().markdown_cache_hits += 1;
-                return entry.state.clone();
+                state
             }
-            if text.starts_with(entry.source.as_str()) && !entry.source.is_empty() {
-                let delta = &text[entry.source.len()..];
-                entry.state.update(cx, |tv, cx| tv.push_str(delta, cx));
-                entry.source.push_str(delta);
+            Action::Append(state, delta) => {
+                state.update(cx, |tv, cx| tv.push_str(&delta, cx));
                 self.metrics.borrow_mut().markdown_incremental_appends += 1;
-                return entry.state.clone();
+                state
             }
-            entry.state.update(cx, |tv, cx| tv.set_text(text, cx));
-            entry.source.clear();
-            entry.source.push_str(text);
-            self.metrics.borrow_mut().markdown_full_parses += 1;
-            return entry.state.clone();
+            Action::Reset(state) => {
+                state.update(cx, |tv, cx| tv.set_text(text, cx));
+                self.metrics.borrow_mut().markdown_full_parses += 1;
+                state
+            }
+            Action::Miss(epoch) => {
+                let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                self.metrics.borrow_mut().markdown_full_parses += 1;
+                self.inner.borrow_mut().entries.insert(
+                    cache_key.to_string(),
+                    CachedMarkdown {
+                        source: text.to_string(),
+                        state: state.clone(),
+                        last_epoch: epoch,
+                    },
+                );
+                state
+            }
         }
-
-        if inner.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES {
-            evict_oldest_markdown(&mut inner.entries, MAX_MARKDOWN_CACHE_ENTRIES / 4);
-        }
-
-        let state = cx.new(|cx| TextViewState::markdown(text, cx));
-        self.metrics.borrow_mut().markdown_full_parses += 1;
-        inner.entries.insert(
-            cache_key.to_string(),
-            CachedMarkdown {
-                source: text.to_string(),
-                state: state.clone(),
-                last_epoch: epoch,
-            },
-        );
-        state
     }
 
     pub fn cached(&self, cache_key: &str) -> Option<Entity<TextViewState>> {
@@ -496,7 +521,8 @@ impl DeclHost {
         }
 
         // 若正在原地编辑的 Text 节点已从树中消失，自动收起编辑态。
-        if cache.inline_edit.borrow().as_ref().is_some_and(|ed| !live_keys.contains(&ed.key)) {
+        let drop_inline_edit = cache.inline_edit.borrow().as_ref().is_some_and(|ed| !live_keys.contains(&ed.key));
+        if drop_inline_edit {
             *cache.inline_edit.borrow_mut() = None;
         }
 

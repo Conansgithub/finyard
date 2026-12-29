@@ -472,6 +472,8 @@ impl CanvasSurface {
         self.summary()
     }
 
+    /// 通过 `window.defer` 在当前 GPUI 效应周期末尾派发事件，确保 `CanvasSurface` 的实体租约已归还，
+    /// 防止回流到 `FinyardApp::handle_decl_event` -> `sync_decl_views` / `has_focused_canvas` 时发生双租约重入崩溃。
     fn emit_deferred(&self, event: DeclUiEvent, window: &mut Window, cx: &mut App) {
         let on_event = self.on_event.clone();
         window.defer(cx, move |window, cx| {
@@ -528,8 +530,7 @@ impl CanvasSurface {
         }
         match map_key_event(ev) {
             CanvasKeyOutcome::Copy => {
-                let on_event = self.on_event.clone();
-                on_event(
+                self.emit_deferred(
                     DeclUiEvent::CanvasCopy {
                         pane_id: self.pane_id,
                         view: self.view,
@@ -541,8 +542,7 @@ impl CanvasSurface {
                 true
             }
             CanvasKeyOutcome::Paste => {
-                let on_event = self.on_event.clone();
-                on_event(
+                self.emit_deferred(
                     DeclUiEvent::CanvasPaste {
                         pane_id: self.pane_id,
                         view: self.view,
@@ -555,8 +555,7 @@ impl CanvasSurface {
             }
             CanvasKeyOutcome::SendKey { name, ctrl, alt, shift, meta } => {
                 self.metrics.borrow_mut().keys_sent += 1;
-                let on_event = self.on_event.clone();
-                on_event(
+                self.emit_deferred(
                     DeclUiEvent::CanvasKey {
                         pane_id: self.pane_id,
                         view: self.view,
@@ -582,8 +581,7 @@ impl CanvasSurface {
         window.focus(&self.focus_handle, cx);
         let (x, y) = self.local_physical_coords(ev.position, window);
         self.metrics.borrow_mut().mouse_events_sent += 1;
-        let on_event = self.on_event.clone();
-        on_event(
+        self.emit_deferred(
             DeclUiEvent::CanvasMouse {
                 pane_id: self.pane_id,
                 view: self.view,
@@ -608,8 +606,7 @@ impl CanvasSurface {
         }
         let (x, y) = self.local_physical_coords(ev.position, window);
         self.metrics.borrow_mut().mouse_events_sent += 1;
-        let on_event = self.on_event.clone();
-        on_event(
+        self.emit_deferred(
             DeclUiEvent::CanvasMouse {
                 pane_id: self.pane_id,
                 view: self.view,
@@ -639,8 +636,7 @@ impl CanvasSurface {
         };
         let (x, y) = self.local_physical_coords(ev.position, window);
         self.metrics.borrow_mut().mouse_events_sent += 1;
-        let on_event = self.on_event.clone();
-        on_event(
+        self.emit_deferred(
             DeclUiEvent::CanvasMouse {
                 pane_id: self.pane_id,
                 view: self.view,
@@ -669,8 +665,7 @@ impl CanvasSurface {
         }
         let (x, y) = self.local_physical_coords(ev.position, window);
         self.metrics.borrow_mut().wheel_events_sent += 1;
-        let on_event = self.on_event.clone();
-        on_event(
+        self.emit_deferred(
             DeclUiEvent::CanvasWheel {
                 pane_id: self.pane_id,
                 view: self.view,
@@ -697,8 +692,7 @@ impl CanvasSurface {
             m.ime_commits += 1;
             m.texts_sent += 1;
         }
-        let on_event = self.on_event.clone();
-        on_event(
+        self.emit_deferred(
             DeclUiEvent::CanvasText {
                 pane_id: self.pane_id,
                 view: self.view,

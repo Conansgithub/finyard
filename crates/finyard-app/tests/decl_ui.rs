@@ -1104,3 +1104,105 @@ fn single_line_input_ime_guard_and_canvas_metadata_display(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn clicking_unfocused_pane_textarea_switches_focus_and_submits_without_reentrancy_panic(cx: &mut TestAppContext) {
+    let (window, app, session) = spawn_test_app(cx, "finyard.chat", "对话", size(px(1200.0), px(780.0)));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.engine.reg.recs.insert("manager".into(), plugin_record("finyard.manager", "插件管理"));
+            this.engine.panes.insert(0, "finyard.manager".into());
+            this.run_shell_command(ShellCommand::Split { pane: 0, lr: true }, window, cx).unwrap();
+            assert_eq!(this.engine.focused, 0);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let chat_tree = json!({
+        "type": "page",
+        "key": "chat-p1",
+        "children": [
+            { "type": "feed", "key": "lines", "empty": "空对话", "seq": 1 },
+            {
+                "type": "input",
+                "key": "say",
+                "placeholder": "输入消息",
+                "multiline": true,
+                "submit": act("send", json!([{"take": "say"}]))
+            }
+        ]
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |this, cx| {
+            this.engine.panes.insert(1, "finyard.chat".into());
+            let mut decl = finyard_shell::decl_state::DeclViewState::new();
+            let eff = decl.apply_tree(&chat_tree).unwrap();
+            assert!(eff.problems.is_empty());
+            decl.apply_feed("lines", &ListOp::Reset { reset: vec![] }).unwrap();
+            this.engine.open.insert(
+                1,
+                DeclOpenView {
+                    view: 70,
+                    id: "finyard.chat".into(),
+                    generation: 1,
+                    size: (600, 740),
+                    decl,
+                    boards: Default::default(),
+                    bytes: Default::default(),
+                    rows: Default::default(),
+                    ready: true,
+                    ready_after: None,
+                    presented: true,
+                    opened_at: 0,
+                    copy: None,
+                },
+            );
+            this.sync_decl_views(&[], window, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let _ = session.take_sent();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let input_center = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let snap = window.try_find(decl_element_id(1, "input", "say")).expect("应渲染 1 号分区的多行输入框");
+        let b = snap.bounds();
+        point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5)
+    });
+
+    vcx.simulate_mouse_down(input_center, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(input_center, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(app.read(cx).engine.focused, 1, "点击非焦点分区的输入框后焦点应切至 1 号分区");
+        let ctrl = app.read(cx).decl_host.view(70).unwrap().input_slot("say").unwrap().control().clone();
+        if let InputControl::Multi(st) = ctrl {
+            st.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.replace_text_in_range(None, "双分屏提交验证", window, cx);
+            });
+        }
+        window.dispatch_action(
+            Box::new(Enter {
+                secondary: false,
+                shift: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+
+    let cbs = session.sent_callbacks();
+    assert!(
+        cbs.iter().any(|(v, n, a)| *v == 70 && n == "send" && a == &vec![json!("双分屏提交验证")]),
+        "切焦点后提交应正常发送 send: {cbs:?}"
+    );
+}
