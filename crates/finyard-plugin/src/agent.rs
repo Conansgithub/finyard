@@ -1,6 +1,6 @@
-//! `agent` 能力的公共契约（v1.1）。提供方（跑外部代理的插件）和使用方（界面插件）都按这里的类型收发。
+//! `agent` 能力的公共契约（v1.2）。提供方（跑外部代理的插件）和使用方（界面插件）都按这里的类型收发。
 //!
-//! v1.1 只加可选字段和一个新方法，v1 的方法、事件、字段一个不改：
+//! v1.1 / v1.2 只加可选字段和可选方法，v1 的方法、事件、字段一个不改：
 //! 不认识新字段的 v1 提供方照旧能用，使用方缺什么按 [`InfoExt::from_info`]、[`SummaryExt::from_summary`] 的规矩补。
 //! 说明见 `docs/protocol.md` 的「`agent` 能力」。
 
@@ -10,12 +10,14 @@ use serde_json::Value;
 /// 能力名。
 pub const CAP: &str = "agent";
 /// 契约版本。只加可选字段不改主版本。
-pub const VERSION: &str = "1.1";
+pub const VERSION: &str = "1.2";
 
 /// v1 的方法（调用）。
 pub const V1_METHODS: &[&str] = &["start", "send", "unqueue", "interrupt", "answer", "set_model", "rename", "history", "list"];
 /// v1.1 新增的方法。提供方不支持时回 `err.code = "unsupported"`（v1 提供方回的是 `bad_args`，使用方两种都当「不支持」）。
 pub const V1_1_METHODS: &[&str] = &["set_policy"];
+/// v1.2 新增的代理目录与配置管理方法（零一等公民三源管理）。
+pub const V1_2_METHODS: &[&str] = &["catalog", "refresh_catalog", "install_backend", "configure_backend"];
 /// 订阅。
 pub const SUBS: &[&str] = &["sessions", "conv"];
 
@@ -63,15 +65,18 @@ impl Capabilities {
     };
 }
 
-/// `info` 事件 v1.1 多带的字段。
+/// `info` 事件 v1.1 / v1.2 多带的字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfoExt {
     /// 提供方是哪一类，例如 `"acp"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// 这个提供方能起的外部代理，例如 `["agy", "freehand"]`。`start` 的 `backend` 从里面取
+    /// 这个提供方能起的外部代理，例如 `["pi-acp", "freehand"]`。`start` 的 `backend` 从里面取
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
+    /// 用户显式设置的默认代理名（v1.2）；未设置时为 `None`，使用方绝不隐式把首项当默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_backend: Option<String>,
     pub capabilities: Capabilities,
 }
 
@@ -86,6 +91,7 @@ impl InfoExt {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).filter(|s| short(s)).map(str::to_string).collect())
                 .unwrap_or_default(),
+            default_backend: data.get("default_backend").and_then(Value::as_str).filter(|s| short(s)).map(str::to_string),
             capabilities: match caps {
                 Some(c) => serde_json::from_value(c.clone()).unwrap_or_default(),
                 None => Capabilities::V1,
@@ -337,19 +343,38 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// v1 的 `info`（没有 capabilities）按 v1 基线算；v1.1 的照写的。
+    /// v1 的 `info`（没有 capabilities）按 v1 基线算；v1.1 / v1.2 的照写的，向后兼容 `default_backend`。
     #[test]
     fn info_v1_baseline_and_v1_1() {
         let v1 = InfoExt::from_info(&json!({"today_usd": 0.5, "version": "2.1", "models": []}));
-        assert_eq!((v1.provider, v1.backends.len(), v1.capabilities), (None, 0, Capabilities::V1));
+        assert_eq!(
+            (v1.provider, v1.backends.len(), v1.default_backend, v1.capabilities),
+            (None, 0, None, Capabilities::V1)
+        );
         let v11 = InfoExt::from_info(&json!({
-            "provider": "acp", "backends": ["agy", "freehand", "Bad Name"],
+            "provider": "acp", "backends": ["pi-acp", "freehand", "Bad Name"],
             "capabilities": {"resume": true, "mcp_inject": true, "idle_stop_cfg": true, "later_added": true},
         }));
         assert_eq!(v11.provider.as_deref(), Some("acp"));
-        assert_eq!(v11.backends, ["agy", "freehand"]);
+        assert_eq!(v11.backends, ["pi-acp", "freehand"]);
+        assert_eq!(v11.default_backend, None);
         let c = v11.capabilities;
         assert!(c.resume && c.mcp_inject && c.idle_stop_cfg && !c.set_model && !c.budget_usd && !c.choices);
+
+        let v12 = InfoExt::from_info(&json!({
+            "provider": "acp",
+            "backends": ["pi-acp", "freehand"],
+            "default_backend": "pi-acp",
+            "capabilities": {"resume": true},
+        }));
+        assert_eq!(v12.default_backend.as_deref(), Some("pi-acp"));
+        let bad_def = InfoExt::from_info(&json!({"default_backend": "Bad Name", "capabilities": {}}));
+        assert_eq!(bad_def.default_backend, None);
+        // None 序列化时省略 default_backend，确保 v1.1 消费方零破坏
+        let s11 = serde_json::to_value(&v11).unwrap();
+        assert!(s11.get("default_backend").is_none(), "{s11}");
+        let s12 = serde_json::to_value(&v12).unwrap();
+        assert_eq!(s12["default_backend"], "pi-acp");
     }
 
     /// v1 的 `start`（只有 cwd、text）过；新字段各有默认；不合规则的说得出是哪一项。

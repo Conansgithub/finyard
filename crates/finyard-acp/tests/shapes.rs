@@ -3,7 +3,6 @@
 //! 最后一项证明引擎只认 `Driver`：换一个没有进程的驱动，引擎一行不改。
 mod common;
 use common::*;
-use finyard_acp::backend::builtin;
 use finyard_acp::driver::*;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -114,7 +113,7 @@ fn models_follow_the_session() {
     let info = h.events(1).into_iter().rfind(|e| e.0 == "info").unwrap().1;
     assert_eq!(
         info["models"][1],
-        json!({"value": "m:low", "name": "M (Low)", "description": "", "backend": "agy"})
+        json!({"value": "m:low", "name": "M (Low)", "description": "", "backend": "fake-acp"})
     );
     assert_eq!(h.code("set_model", json!({"conv": c, "model": "nope"})), "bad_args");
     h.ok("set_model", json!({"conv": c, "model": "m:low"}));
@@ -317,11 +316,10 @@ impl Driver for Echo {
 
 #[test]
 fn engine_runs_on_any_driver() {
-    let mut b = builtin().remove(0);
-    b.bin = Some("/usr/bin/true".into());
+    let mut b = fake_backend("echo-drv", "/usr/bin/true".into(), vec![]);
     b.open = echo;
     let h = H::build(tmp("driver"), quick(), vec![b], None);
-    let c = h.start_with("你好", json!({"ephemeral": true}));
+    let c = h.start_with("你好", json!({"backend": "echo-drv", "ephemeral": true}));
     assert_eq!(texts(&h.wait_turns(&c, 1)), ["回：你好"]);
     h.wait_state(&c, "stopped");
     h.send(&c, "再说");
@@ -340,11 +338,10 @@ fn kept(o: Open) -> Result<Box<dyn Driver>, String> {
 /// 停掉的那个代理迟到的话、迟到的「没了」：都不算到现在这个头上。
 #[test]
 fn late_events_from_an_old_agent_are_dropped() {
-    let mut b = builtin().remove(0);
-    b.bin = Some("/usr/bin/true".into());
+    let mut b = fake_backend("kept-drv", "/usr/bin/true".into(), vec![]);
     b.open = kept;
     let h = H::build(tmp("late"), quick(), vec![b], None);
-    let c = h.start_with("一", json!({"idle_stop_secs": 1}));
+    let c = h.start_with("一", json!({"backend": "kept-drv", "idle_stop_secs": 1}));
     h.wait_state(&c, "stopped");
     h.ok("set_policy", json!({"conv": c, "idle_stop_secs": 900}));
     h.send(&c, "二");

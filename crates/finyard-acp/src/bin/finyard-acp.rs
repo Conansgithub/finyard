@@ -2,14 +2,14 @@
 //! 经小库的 `serve` 提供 `agent`：调用转给 `Agent::call`，订阅转给 `Agent::sub`，事件经 `Sender::emit` 发出去。
 //! 和核心的协调通道经 [`Link`] 接：握手以后 `watch`，核心发来的 `deliver` 转给它。
 //! 收到 `bye` 时停掉全部外部代理，等它们和它们的后代都没了才退出。
-use finyard_acp::{Agent, Config, Err, Link, Log, Reap, Timing, backend, proc};
+use finyard_acp::{Agent, Config, Err, Link, Log, Reap, Timing, proc, registry};
 use finyard_core::coord::CAP_COORD;
 use finyard_plugin::proto::CallError;
 use finyard_plugin::{App, Error, Sender, Serve};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 extern "C" fn on_term(_: libc::c_int) {}
@@ -106,15 +106,44 @@ fn main() {
         }
     });
     let log: Log = Arc::new(|s: &str| eprintln!("{s}"));
-    let backends = backend::from_env(&log);
-    let names: Vec<String> = backends.iter().map(|b| b.name.clone()).collect();
+    let data_dir = PathBuf::from(data);
+    let agents_file = std::env::var_os("FINYARD_ACP_AGENTS_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    // 兼容旧 agents.json 的 `registry.refresh: true` 后台自动刷新（默认 false 不联网）
+    {
+        let af = agents_file.clone().unwrap_or_else(|| data_dir.join(registry::AGENTS));
+        let cat = registry::Catalog::load(&data_dir, &af, &log);
+        if cat.local.refresh {
+            let dir = data_dir.clone();
+            let log2 = log.clone();
+            let _ = std::thread::Builder::new()
+                .name("finyard-acp-registry".into())
+                .spawn(move || drop(registry::refresh(&dir, &registry::CurlFetcher, registry::now_secs(), &log2)));
+        }
+    }
     let tx3 = tx.clone();
     let call = Arc::new(move |cap: &str, method: &str, args: Value, wait: Duration| tx3.call_timeout(cap, method, args, wait));
+    // 共享握手态与最新后端列表：握手前只记最新值；握手后每次热重载立刻重新同步 host.coord/watch
+    let watch_state: Arc<Mutex<(bool, Vec<String>)>> = Arc::new(Mutex::new((false, vec![])));
     let started = Link::start(call, me.clone(), log.clone()).and_then(|link| {
         let facts = link.clone();
+        let ws = watch_state.clone();
+        let link_watch = link.clone();
+        let on_backends = Arc::new(move |names: Vec<String>| {
+            let mut g = ws.lock().unwrap();
+            g.1 = names.clone();
+            if g.0 {
+                link_watch.up(names);
+            }
+        });
         let cfg = Config {
-            data_dir: PathBuf::from(data),
-            backends,
+            data_dir,
+            backends: vec![],
+            default_backend: None,
+            catalog_mode: true,
+            agents_file,
+            apply_env_overrides: true,
+            on_backends: Some(on_backends),
+            fetcher: None,
             login_shell: std::env::var_os("SHELL").filter(|v| !v.is_empty()).map(PathBuf::from),
             bridges: bridges(|k| std::env::var_os(k)),
             timing: Timing::default(),
@@ -134,6 +163,7 @@ fn main() {
     let _ = me.set(agent.clone());
     let (a1, a2) = (agent.clone(), agent.clone());
     let link2 = link.clone();
+    let ws2 = watch_state.clone();
     app.serve("agent", move |_, cx, req| {
         let (tx, id) = ((**cx).clone(), req.id);
         let reply = Box::new(move |r| served(&tx, id, r));
@@ -148,7 +178,12 @@ fn main() {
     // 握手完了会先给一次主题：从这时起能调核心
     .on_theme(move |up, _, _| {
         if !std::mem::replace(up, true) {
-            link.up(names.clone());
+            let names = {
+                let mut g = ws2.lock().unwrap();
+                g.0 = true;
+                g.1.clone()
+            };
+            link.up(names);
         }
         Ok(())
     })

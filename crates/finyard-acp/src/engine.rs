@@ -4,12 +4,12 @@
 //! 空闲回收（每秒看一次）：代理接好了、没在忙、没有等人的卡片、没有后台任务、没有排着的话，**全部满足**并且闲够了才停。
 //! 一次性交办（`ephemeral`）不等，一轮完了马上停。停了以后底账还在，再说话就起一个新的代理、续上原来的会话，
 //! 并且在对话里写明是唤醒的、上下文接没接上。
-use crate::backend::Backend;
+use crate::backend::{self, Backend, CatalogItem};
 use crate::conv::*;
 use crate::driver::*;
 use crate::items::*;
 use crate::store::{INDEX, OWN, Store};
-use crate::{acp, freehand, proc};
+use crate::{acp, freehand, proc, registry};
 use finyard_core::procinfo::local_day;
 use finyard_plugin::agent::*;
 use serde_json::{Map, Value, json};
@@ -69,8 +69,20 @@ impl Default for Timing {
 pub struct Config {
     /// `$FINYARD_DATA_DIR`
     pub data_dir: PathBuf,
-    /// 能起的代理，第一个是默认的
+    /// 能起的代理（`catalog_mode == true` 时由三源自动构建并热重载，末尾为可选兜底 `freehand`）
     pub backends: Vec<Backend>,
+    /// 用户显式设置的默认代理名；`None` 表示尚未设置（绝不回退到首项）
+    pub default_backend: Option<String>,
+    /// 是否启用三源目录自动发现与热重载（正式插件为 `true`，纯自定义驱动测试可为 `false`）
+    pub catalog_mode: bool,
+    /// `agents.json` 路径覆写；`None` 时默认 `<data_dir>/agents.json`
+    pub agents_file: Option<PathBuf>,
+    /// 是否应用 `FINYARD_ACP_<NAME>_BIN` / `_ARGS` 环境变量覆写
+    pub apply_env_overrides: bool,
+    /// 活跃后端列表变化时回调（用于通知 `Link::up` 同步 `host.coord/watch`）
+    pub on_backends: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
+    /// 注册表抓取器；`None` 时使用默认 [`registry::CurlFetcher`]
+    pub fetcher: Option<Arc<dyn registry::RegistryFetcher>>,
     /// 问哪个登录 shell 要 `PATH`。`None`：不问，用自己的
     pub login_shell: Option<PathBuf>,
     /// 协调工具桥可能在哪，按先后找。每次起代理时现找
@@ -106,6 +118,18 @@ enum Msg {
     Agent(String, u64, Event, usize, Arc<Budget>),
     /// 登录 shell 的 PATH 问完了（拿不到是 None）
     Path(Option<String>),
+    /// 后台 `refresh_catalog` 完成了
+    RefreshDone {
+        path: Option<String>,
+        fetched: bool,
+        fetch_error: Option<String>,
+    },
+    /// 后台 `install_backend` 完成了
+    InstallDone {
+        id: String,
+        result: Result<PathBuf, String>,
+        reply: Reply,
+    },
 }
 
 /// 一个代理交给引擎、还没处理的事：最多这么多件、这么多字节。到了，驱动就在 [`Emit`] 里等。
@@ -257,10 +281,25 @@ struct Eng {
     load_aborted: bool,
     /// 插件这一次起来的记号，放进卡片的 `req`：插件重启以后，旧卡片不会撞上新卡片
     boot: String,
+    /// 用户显式设置的默认代理名；`None` 时禁止回退首项
+    default_backend: Option<String>,
+    /// 最近一次解析出的完整目录项（供 `catalog` 只读返回）
+    catalog_items: Vec<CatalogItem>,
+    /// 官方注册表缓存的拉取时间（Unix 秒）
+    registry_cached_at: Option<u64>,
+    /// 上一次通过 `on_backends` 同步给 `host.coord/watch` 的后端名列表
+    last_watched: Vec<String>,
+    /// `refresh_catalog` 单飞防重入状态
+    refresh_in_flight: bool,
+    refresh_fetching: bool,
+    refresh_need_fetch: bool,
+    refresh_waiters: Vec<Reply>,
+    /// 正在后台安装中的代理 ID（防同一代理并发安装）
+    installing: BTreeSet<String>,
 }
 
 impl Eng {
-    fn new(cfg: Config, sink: Sink, tx: Sender<Msg>) -> std::io::Result<Eng> {
+    fn new(mut cfg: Config, sink: Sink, tx: Sender<Msg>) -> std::io::Result<Eng> {
         let store = Store::new(&cfg.data_dir)?;
         let path_cancel: Arc<AtomicBool> = Arc::default();
         let mut path = Some(None);
@@ -270,6 +309,22 @@ impl Eng {
             std::thread::Builder::new().name("finyard-acp-path".into()).spawn(move || {
                 let _ = tx.send(Msg::Path(proc::login_path_with(&shell, wait, &cancel)));
             })?;
+        }
+        let mut default_backend = cfg.default_backend.clone();
+        let mut catalog_items = vec![];
+        let mut registry_cached_at = None;
+        if cfg.catalog_mode {
+            let init_path = std::env::var("PATH").unwrap_or_default();
+            let agents = cfg.agents_file.clone().unwrap_or_else(|| cfg.data_dir.join(registry::AGENTS));
+            let resolved = backend::resolve_catalog(&cfg.data_dir, &agents, &init_path, path.is_some(), cfg.apply_env_overrides, &cfg.log);
+            cfg.backends = resolved.backends;
+            default_backend = resolved.default_backend;
+            catalog_items = resolved.items;
+            registry_cached_at = resolved.registry_cached_at;
+        }
+        let last_watched: Vec<String> = cfg.backends.iter().map(|b| b.name.clone()).collect();
+        if let Some(cb) = &cfg.on_backends {
+            cb(last_watched.clone());
         }
         Ok(Eng {
             cfg,
@@ -298,6 +353,15 @@ impl Eng {
             bye_flag: Arc::default(),
             load_aborted: false,
             boot: format!("{:x}{}", now_ms(), rand_hex(2)),
+            default_backend,
+            catalog_items,
+            registry_cached_at,
+            last_watched,
+            refresh_in_flight: false,
+            refresh_fetching: false,
+            refresh_need_fetch: false,
+            refresh_waiters: vec![],
+            installing: BTreeSet::new(),
         })
     }
 
@@ -435,13 +499,19 @@ impl Eng {
             Msg::Call(method, args, reply, at) => {
                 self.flush_all();
                 let waited = at.elapsed();
-                let r = if !matches!(method.as_str(), "history" | "list") && waited >= self.cfg.timing.stale_call {
+                if !matches!(method.as_str(), "history" | "list" | "catalog") && waited >= self.cfg.timing.stale_call {
                     self.log(&format!("调用 {} 排了 {} ms 才轮到，不做", cut_chars(&method, 64), waited.as_millis()));
-                    Err(err("broken", "外部代理插件刚起来，这一条等太久没做，请再发一次"))
-                } else {
-                    self.call(&method, &args)
-                };
-                reply(r);
+                    reply(Err(err("broken", "外部代理插件刚起来，这一条等太久没做，请再发一次")));
+                    return;
+                }
+                match method.as_str() {
+                    "refresh_catalog" => self.m_refresh_catalog(&args, reply),
+                    "install_backend" => self.m_install_backend(&args, reply),
+                    _ => {
+                        let r = self.call(&method, &args);
+                        reply(r);
+                    }
+                }
             }
             Msg::Sub(id, method, args, reply) => {
                 self.flush_all();
@@ -468,6 +538,8 @@ impl Eng {
                 }
             }
             Msg::Path(p) => self.on_path(p),
+            Msg::RefreshDone { path, fetched, fetch_error } => self.on_refresh_done(path, fetched, fetch_error),
+            Msg::InstallDone { id, result, reply } => self.on_install_done(id, result, reply),
         }
     }
 
@@ -685,9 +757,11 @@ impl Eng {
                 models.push(v);
             }
         }
+        let default_backend = self.default_backend.clone().filter(|d| self.cfg.backends.iter().any(|b| b.name == *d));
         let ext = InfoExt {
             provider: Some(PROVIDER.into()),
             backends: self.cfg.backends.iter().map(|b| b.name.clone()).collect(),
+            default_backend,
             capabilities: Capabilities {
                 resume: true,
                 set_model: true,
@@ -731,6 +805,8 @@ impl Eng {
             "start" => self.m_start(a),
             "list" => self.m_list(a),
             "set_policy" => self.m_set_policy(a),
+            "catalog" => Ok(self.m_catalog()),
+            "configure_backend" => self.m_configure_backend(a),
             "send" | "unqueue" | "interrupt" | "answer" | "set_model" | "rename" | "history" => {
                 let id = self.conv_arg(a)?;
                 match method {
@@ -791,10 +867,29 @@ impl Eng {
         }
         let ext = StartExt::from_args(a).map_err(|e| err("bad_args", e))?;
         let backend = match &ext.backend {
-            None => self.cfg.backends.first(),
-            Some(n) => self.cfg.backends.iter().find(|b| b.name == *n),
-        };
-        let backend = backend.ok_or_else(|| err("bad_args", "backend 不在 info 的 backends 里"))?.name.clone();
+            None => {
+                let Some(def) = self.default_backend.as_deref() else {
+                    return Err(err(
+                        "no_default_backend",
+                        "尚未设置默认代理，请前往代理管理探测、安装 ACP 代理，或手动启用内置 freehand",
+                    ));
+                };
+                self.cfg.backends.iter().find(|b| b.name == def).ok_or_else(|| {
+                    err(
+                        "no_default_backend",
+                        "尚未设置默认代理，请前往代理管理探测、安装 ACP 代理，或手动启用内置 freehand",
+                    )
+                })?
+            }
+            Some(n) => self
+                .cfg
+                .backends
+                .iter()
+                .find(|b| b.name == *n)
+                .ok_or_else(|| err("bad_args", "backend 不在 info 的 backends 里"))?,
+        }
+        .name
+        .clone();
         let id = format!("c{:x}{}", now_ms(), rand_hex(2));
         let mut c = Conv::new(id.clone());
         c.items = Some(vec![]);
@@ -1235,12 +1330,423 @@ impl Eng {
         }
     }
 
+    // ───────────── 代理目录管理（v1.2）与热重载
+
+    fn agents_file(&self) -> PathBuf {
+        self.cfg.agents_file.clone().unwrap_or_else(|| self.cfg.data_dir.join(registry::AGENTS))
+    }
+
+    fn effective_path(&self) -> String {
+        match &self.path {
+            Some(Some(p)) => p.clone(),
+            _ => std::env::var("PATH").unwrap_or_default(),
+        }
+    }
+
+    fn path_ready(&self) -> bool {
+        self.path.is_some()
+    }
+
+    fn fetcher(&self) -> Arc<dyn registry::RegistryFetcher> {
+        self.cfg.fetcher.clone().unwrap_or_else(|| Arc::new(registry::CurlFetcher))
+    }
+
+    /// 按三源规则热重载后端表，并在列表变化时同步 `host.coord/watch`（运行中的旧会话不受影响）。
+    fn reload_backends(&mut self) {
+        let path = self.effective_path();
+        let agents = self.agents_file();
+        let resolved = backend::resolve_catalog(
+            &self.cfg.data_dir,
+            &agents,
+            &path,
+            self.path_ready(),
+            self.cfg.apply_env_overrides,
+            &self.cfg.log,
+        );
+        self.cfg.backends = resolved.backends;
+        self.default_backend = resolved.default_backend;
+        self.catalog_items = resolved.items;
+        self.registry_cached_at = resolved.registry_cached_at;
+        let names: Vec<String> = self.cfg.backends.iter().map(|b| b.name.clone()).collect();
+        if names != self.last_watched {
+            self.last_watched = names.clone();
+            if let Some(cb) = &self.cfg.on_backends {
+                cb(names);
+            }
+        }
+    }
+
+    /// 纯只读返回完整代理目录：绝不联网、绝不拉起外部进程。
+    fn m_catalog(&self) -> Value {
+        let default_backend = self.default_backend.clone().filter(|d| self.cfg.backends.iter().any(|b| b.name == *d));
+        let items: Vec<Value> = if self.cfg.catalog_mode || !self.catalog_items.is_empty() {
+            self.catalog_items.iter().map(CatalogItem::to_json).collect()
+        } else {
+            self.cfg
+                .backends
+                .iter()
+                .map(|b| {
+                    let is_default = default_backend.as_deref() == Some(b.name.as_str());
+                    json!({
+                        "name": b.name,
+                        "id": b.name,
+                        "title": b.title,
+                        "source": b.source.as_str(),
+                        "installed": b.installed,
+                        "enabled": b.enabled,
+                        "via": b.via,
+                        "bin_path": b.bin_path.as_ref().map(|p| p.display().to_string()),
+                        "missing": b.missing,
+                        "login": b.login,
+                        "is_default": is_default,
+                        "can_install": false,
+                        "has_sha256": false,
+                    })
+                })
+                .collect()
+        };
+        json!({
+            "default_backend": default_backend,
+            "path_ready": self.path_ready(),
+            "registry_cached_at": self.registry_cached_at,
+            "max_backends": registry::MAX_BACKENDS,
+            "active_count": self.cfg.backends.len(),
+            "items": items,
+        })
+    }
+
+    /// 后台单飞重扫登录 shell `PATH`，按需刷新官方注册表缓存并热重载后端表。
+    fn m_refresh_catalog(&mut self, a: &Value, reply: Reply) {
+        if self.closing {
+            return reply(Err(down()));
+        }
+        let fetch_registry = match a.get("fetch_registry") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return reply(Err(err("bad_args", "fetch_registry 必须是 true 或 false"))),
+            },
+        };
+        if self.refresh_in_flight {
+            if fetch_registry && !self.refresh_fetching {
+                self.refresh_need_fetch = true;
+            }
+            self.refresh_waiters.push(reply);
+            return;
+        }
+        self.refresh_in_flight = true;
+        self.refresh_fetching = fetch_registry;
+        self.refresh_waiters.push(reply);
+        self.spawn_refresh(fetch_registry);
+    }
+
+    fn spawn_refresh(&mut self, fetch_registry: bool) {
+        let tx = self.tx.clone();
+        let data_dir = self.cfg.data_dir.clone();
+        let shell = self.cfg.login_shell.clone();
+        let wait = self.cfg.timing.path_wait;
+        let cancel = self.path_cancel.clone();
+        let log = self.cfg.log.clone();
+        let fetcher = self.fetcher();
+        let spawn = std::thread::Builder::new().name("finyard-acp-refresh".into()).spawn(move || {
+            let path = shell.and_then(|sh| proc::login_path_with(&sh, wait, &cancel));
+            let (fetched, fetch_error) = if fetch_registry && !cancel.load(Ordering::SeqCst) {
+                let (cached, err) = registry::refresh_now(&data_dir, &*fetcher, registry::now_secs(), true, &log);
+                (cached.is_some() && err.is_none(), err)
+            } else {
+                (false, None)
+            };
+            let _ = tx.send(Msg::RefreshDone { path, fetched, fetch_error });
+        });
+        if let Err(e) = spawn {
+            self.refresh_in_flight = false;
+            self.refresh_fetching = false;
+            self.refresh_need_fetch = false;
+            let msg = format!("起不了后台刷新线程：{e}");
+            for r in self.refresh_waiters.drain(..) {
+                r(Err(err("failed", msg.clone())));
+            }
+        }
+    }
+
+    fn on_refresh_done(&mut self, path: Option<String>, fetched: bool, fetch_error: Option<String>) {
+        if self.closing {
+            self.refresh_in_flight = false;
+            self.refresh_fetching = false;
+            self.refresh_need_fetch = false;
+            for r in self.refresh_waiters.drain(..) {
+                r(Err(down()));
+            }
+            return;
+        }
+        self.path = Some(path);
+        self.cfg.catalog_mode = true;
+        self.reload_backends();
+        self.wake_path_waiting();
+        if self.refresh_need_fetch {
+            self.refresh_need_fetch = false;
+            self.refresh_fetching = true;
+            self.spawn_refresh(true);
+            return;
+        }
+        self.refresh_in_flight = false;
+        self.refresh_fetching = false;
+        let mut resp = json!({
+            "fetched_registry": fetched,
+            "catalog": self.m_catalog(),
+        });
+        if let Some(e) = fetch_error {
+            resp["fetch_error"] = e.into();
+        }
+        for r in self.refresh_waiters.drain(..) {
+            r(Ok(resp.clone()));
+        }
+    }
+
+    /// 后台调用 `registry::install_binary()` 安全安装指定官方注册表代理并热重载。
+    fn m_install_backend(&mut self, a: &Value, reply: Reply) {
+        if self.closing {
+            return reply(Err(down()));
+        }
+        let Some(id) = a.get("id").and_then(Value::as_str).filter(|s| registry::id_ok(s)) else {
+            return reply(Err(err("bad_args", "id 必须是合法的代理标识")));
+        };
+        let allow_unverified = match a.get("allow_unverified") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return reply(Err(err("bad_args", "allow_unverified 必须是 true 或 false"))),
+            },
+        };
+        if self.installing.contains(id) {
+            return reply(Err(err("busy", format!("{id} 正在安装中，请稍候"))));
+        }
+        let cached = match registry::Cached::load(&self.cfg.data_dir) {
+            Ok(Some(c)) => c,
+            Ok(None) => return reply(Err(err("not_found", "尚未拉取官方 ACP 注册表，请先刷新官方注册表"))),
+            Err(e) => return reply(Err(err("broken", e))),
+        };
+        let Some(agent) = cached.doc.get(id).cloned() else {
+            return reply(Err(err("not_found", format!("官方 ACP 注册表缓存里没有 {id}"))));
+        };
+        self.installing.insert(id.to_string());
+        let id_owned = id.to_string();
+        let data_dir = self.cfg.data_dir.clone();
+        let platforms = registry::platforms();
+        let fetcher = self.fetcher();
+        let tx = self.tx.clone();
+        let slot: Arc<Mutex<Option<Reply>>> = Arc::new(Mutex::new(Some(reply)));
+        let slot2 = slot.clone();
+        let spawn = std::thread::Builder::new().name(format!("finyard-acp-install-{id}")).spawn(move || {
+            let result = registry::install_binary(&data_dir, &agent, &platforms, allow_unverified, &*fetcher);
+            if let Some(reply) = slot2.lock().unwrap().take() {
+                let _ = tx.send(Msg::InstallDone { id: id_owned, result, reply });
+            }
+        });
+        if let Err(e) = spawn {
+            self.installing.remove(id);
+            if let Some(reply) = slot.lock().unwrap().take() {
+                reply(Err(err("failed", format!("起不了安装线程：{e}"))));
+            }
+        }
+    }
+
+    fn on_install_done(&mut self, id: String, result: Result<PathBuf, String>, reply: Reply) {
+        self.installing.remove(&id);
+        if self.closing {
+            return reply(Err(down()));
+        }
+        match result {
+            Ok(bin_path) => {
+                self.cfg.catalog_mode = true;
+                self.reload_backends();
+                reply(Ok(json!({
+                    "id": id,
+                    "bin_path": bin_path.display().to_string(),
+                    "catalog": self.m_catalog(),
+                })));
+            }
+            Err(why) => reply(Err(err("install_failed", why))),
+        }
+    }
+
+    /// 原子更新 `agents.json` 并即时热重载（支持 `set_default` / `set_enabled` / `upsert_custom` / `remove_custom`）。
+    fn m_configure_backend(&mut self, a: &Value) -> Result<Value, Err> {
+        if self.closing {
+            return Err(down());
+        }
+        let op = a.get("op").and_then(Value::as_str).ok_or_else(|| err("bad_args", "缺 op"))?;
+        let agents_path = self.agents_file();
+        let mut doc = registry::read_agents_raw(&agents_path).map_err(|e| err("broken", e))?;
+        fn ensure_agents(doc: &mut Map<String, Value>) -> Result<&mut Vec<Value>, Err> {
+            let entry = doc.entry("agents".to_string()).or_insert_with(|| json!([]));
+            entry.as_array_mut().ok_or_else(|| err("broken", "agents.json 里的 agents 不是数组"))
+        }
+        let find_idx = |list: &[Value], id: &str| list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id));
+
+        match op {
+            "set_default" => {
+                let id = match a.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .filter(|s| registry::id_ok(s))
+                            .ok_or_else(|| err("bad_args", "id 必须是合法的代理标识或 null"))?;
+                        Some(s.to_string())
+                    }
+                };
+                if let Some(name) = &id {
+                    if !self.cfg.backends.iter().any(|b| b.name == *name) {
+                        return Err(err("not_found", format!("代理 {name} 未启用或不存在，不能设为默认")));
+                    }
+                    doc.insert("default_backend".into(), name.clone().into());
+                } else {
+                    doc.remove("default_backend");
+                }
+                registry::write_agents_file(&agents_path, &Value::Object(doc)).map_err(|e| err("io", e))?;
+                self.cfg.catalog_mode = true;
+                self.reload_backends();
+                Ok(json!({
+                    "op": op,
+                    "default_backend": self.default_backend,
+                    "catalog": self.m_catalog(),
+                }))
+            }
+            "set_enabled" => {
+                let id = a
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| registry::id_ok(s))
+                    .ok_or_else(|| err("bad_args", "id 必须是合法的代理标识"))?;
+                let enabled = a
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| err("bad_args", "enabled 必须是 true 或 false"))?;
+                let list = ensure_agents(&mut doc)?;
+                if let Some(i) = find_idx(list, id) {
+                    if let Some(o) = list[i].as_object_mut() {
+                        o.insert("enabled".into(), enabled.into());
+                    } else {
+                        list[i] = json!({"id": id, "enabled": enabled});
+                    }
+                } else {
+                    list.push(json!({"id": id, "enabled": enabled}));
+                }
+                let mut cleared_default = false;
+                if !enabled && (self.default_backend.as_deref() == Some(id) || doc.get("default_backend").and_then(Value::as_str) == Some(id)) {
+                    doc.remove("default_backend");
+                    cleared_default = true;
+                }
+                registry::write_agents_file(&agents_path, &Value::Object(doc)).map_err(|e| err("io", e))?;
+                self.cfg.catalog_mode = true;
+                self.reload_backends();
+                Ok(json!({
+                    "op": op,
+                    "id": id,
+                    "enabled": enabled,
+                    "cleared_default": cleared_default,
+                    "default_backend": self.default_backend,
+                    "catalog": self.m_catalog(),
+                }))
+            }
+            "upsert_custom" => {
+                let id = a
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| registry::id_ok(s))
+                    .ok_or_else(|| err("bad_args", "id 必须是合法的代理标识"))?;
+                let mut entry = Map::new();
+                entry.insert("id".into(), id.into());
+                for k in ["enabled", "name", "command", "args", "extra_args", "env"] {
+                    if let Some(v) = a.get(k)
+                        && !v.is_null()
+                    {
+                        entry.insert(k.into(), v.clone());
+                    }
+                }
+                let entry_val = Value::Object(entry);
+                let parsed = registry::LocalAgent::parse(id, &entry_val).map_err(|e| err("bad_args", e))?;
+                let known_elsewhere = id == freehand::NAME
+                    || backend::PATH_PROBES.iter().any(|p| p.id == id)
+                    || registry::Cached::load(&self.cfg.data_dir)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.doc.get(id).is_some());
+                if parsed.command.is_none() && !known_elsewhere {
+                    return Err(err("bad_args", "自定义代理必须指定 command"));
+                }
+                let list = ensure_agents(&mut doc)?;
+                if let Some(i) = find_idx(list, id) {
+                    list[i] = entry_val;
+                } else {
+                    list.push(entry_val);
+                }
+                let mut cleared_default = false;
+                if !parsed.enabled && (self.default_backend.as_deref() == Some(id) || doc.get("default_backend").and_then(Value::as_str) == Some(id)) {
+                    doc.remove("default_backend");
+                    cleared_default = true;
+                }
+                registry::write_agents_file(&agents_path, &Value::Object(doc)).map_err(|e| err("io", e))?;
+                self.cfg.catalog_mode = true;
+                self.reload_backends();
+                Ok(json!({
+                    "op": op,
+                    "id": id,
+                    "cleared_default": cleared_default,
+                    "default_backend": self.default_backend,
+                    "catalog": self.m_catalog(),
+                }))
+            }
+            "remove_custom" => {
+                let id = a
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| registry::id_ok(s))
+                    .ok_or_else(|| err("bad_args", "id 必须是合法的代理标识"))?;
+                let list = ensure_agents(&mut doc)?;
+                let Some(i) = find_idx(list, id) else {
+                    return Err(err("not_found", format!("agents.json 里没有 {id}")));
+                };
+                list.remove(i);
+                let was_default = self.default_backend.as_deref() == Some(id) || doc.get("default_backend").and_then(Value::as_str) == Some(id);
+                registry::write_agents_file(&agents_path, &Value::Object(doc.clone())).map_err(|e| err("io", e))?;
+                self.cfg.catalog_mode = true;
+                self.reload_backends();
+                // 若删除的是当前默认代理且删除后它不再处于活跃可用列表，原子清空 default_backend
+                let mut cleared_default = false;
+                if was_default && !self.cfg.backends.iter().any(|b| b.name == id) {
+                    doc.remove("default_backend");
+                    registry::write_agents_file(&agents_path, &Value::Object(doc)).map_err(|e| err("io", e))?;
+                    self.reload_backends();
+                    cleared_default = true;
+                }
+                Ok(json!({
+                    "op": op,
+                    "id": id,
+                    "cleared_default": cleared_default,
+                    "default_backend": self.default_backend,
+                    "catalog": self.m_catalog(),
+                }))
+            }
+            _ => Err(err("bad_args", format!("不支持的操作 {}", cut_chars(op, 64)))),
+        }
+    }
+
     // ───────────── 起代理、停代理
 
-    /// 登录 shell 的 PATH 问完了：等着它的会话现在起代理。
+    /// 登录 shell 的 PATH 问完了：在三源模式下先热重载后端表，再唤醒等着它的会话。
     fn on_path(&mut self, p: Option<String>) {
         self.log(&format!("登录 shell 的 PATH {}", if p.is_some() { "拿到了" } else { "没拿到，用自己的" }));
         self.path = Some(p);
+        if self.cfg.catalog_mode {
+            self.reload_backends();
+        }
+        self.wake_path_waiting();
+        self.try_finish_bye();
+    }
+
+    fn wake_path_waiting(&mut self) {
         for id in std::mem::take(&mut self.path_waiting) {
             let c = &self.convs[&id];
             if self.closing || !c.busy || c.written || c.live.is_some() {
@@ -1251,7 +1757,6 @@ impl Eng {
             }
             self.touched.insert(id);
         }
-        self.try_finish_bye();
     }
 
     /// 起代理。登录 shell 的 PATH 还没问完：记下来，问完再起，这里不等。
@@ -1376,6 +1881,9 @@ impl Eng {
     fn on_bye(&mut self, tx: Sender<()>) {
         self.closing = true;
         self.bye.push(tx);
+        for r in self.refresh_waiters.drain(..) {
+            r(Err(down()));
+        }
         for id in std::mem::take(&mut self.path_waiting) {
             self.requeue(&id);
             self.touched.insert(id);

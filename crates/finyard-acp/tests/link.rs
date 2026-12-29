@@ -22,7 +22,7 @@ impl Core {
     fn open(&self, name: &str) -> H {
         let me = self.clone();
         let h = H::linked(name, Arc::new(move |cap, method, args, _| me.call(cap, method, args)));
-        h.link.as_ref().unwrap().up(vec!["agy".into(), "freehand".into()]);
+        h.link.as_ref().unwrap().up(vec!["fake-acp".into(), "freehand".into()]);
         h
     }
 
@@ -71,7 +71,7 @@ fn deliver(h: &H, d: Value) {
 }
 
 fn task(h: &H, id: &str, text: &str) -> Value {
-    json!({"id": id, "what": "task", "task_id": "t1", "conv": null, "backend": "agy", "cwd": h.cwd, "ephemeral": true, "text": text,
+    json!({"id": id, "what": "task", "task_id": "t1", "conv": null, "backend": "fake-acp", "cwd": h.cwd, "ephemeral": true, "text": text,
         "coord_env": {"token": "fyc1.aa.bb", "endpoint": "unix:/tmp/x"}})
 }
 
@@ -116,7 +116,7 @@ fn a_task_is_confirmed_before_it_is_said_and_done_once() {
         "核心没记下之前，代理没起、什么都没看到"
     );
     let s = h.summary(&c);
-    assert_eq!((&s["backend"], s["queued"].as_array().unwrap().len()), (&json!("agy"), 1));
+    assert_eq!((&s["backend"], s["queued"].as_array().unwrap().len()), (&json!("fake-acp"), 1));
     drop(shut);
     h.wait_turns(&c, 1);
     assert_eq!(core.wait(&h, "session_end", 1), json!({"conv": c, "stopped": true}), "一次性的，交回就停");

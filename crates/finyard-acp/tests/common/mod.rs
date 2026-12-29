@@ -1,9 +1,9 @@
 //! 用 `fake-acp`（或者一段脚本）当外部代理测引擎：起 `Agent`，收订阅事件、插件日志、报给核心的事实，查进程。
 #![allow(dead_code)]
-use finyard_acp::backend::{Backend, builtin};
+use finyard_acp::backend::{Backend, SourceKind, builtin_fallback};
 use finyard_acp::driver::Waits;
 use finyard_acp::link::Call;
-use finyard_acp::{Agent, Config, Err, Link, Timing};
+use finyard_acp::{Agent, Config, Err, Link, Timing, acp, registry};
 use finyard_core::reap::{self, Look};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -67,8 +67,30 @@ pub fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// 构造一个供离线引擎测试使用的模拟外部 ACP 后端（不依赖任何内置写死代理）。
+pub fn fake_backend(name: &str, bin: PathBuf, args: Vec<String>) -> Backend {
+    Backend {
+        name: name.into(),
+        title: name.into(),
+        bins: vec![],
+        bin: Some(bin.clone()),
+        args,
+        env_bins: vec![],
+        missing: format!("找不到 {name}"),
+        login: format!("{name} 没登录"),
+        open: acp::open,
+        inside: false,
+        source: SourceKind::Custom,
+        installed: true,
+        enabled: true,
+        bin_path: Some(bin),
+        via: Some("custom".into()),
+        extra: Default::default(),
+    }
+}
+
 impl H {
-    /// `agy` 模板指到 `fake-acp`，带上 `extra` 参数；会话记在 `<目录>/state`，续得上。
+    /// 显式配置模拟后端 `fake-acp`（并设为默认）与末尾兜底 `freehand`；会话记在 `<目录>/state`，续得上。
     pub fn new(name: &str, t: Timing, extra: &[&str]) -> H {
         Self::open(tmp(name), t, extra)
     }
@@ -94,19 +116,23 @@ impl H {
     }
 
     pub fn with(dir: PathBuf, t: Timing, bin: PathBuf, args: Vec<String>) -> H {
-        let backends = builtin()
-            .into_iter()
-            .map(|b| Backend {
-                bin: Some(bin.clone()),
-                args: args.clone(),
-                ..b
-            })
-            .collect();
-        Self::build(dir, t, backends, None)
+        let backends = vec![fake_backend("fake-acp", bin, args), builtin_fallback()];
+        Self::build_cfg(dir, t, backends, Some("fake-acp".into()), false, None, None, None, None)
     }
 
     pub fn build(dir: PathBuf, timing: Timing, backends: Vec<Backend>, login_shell: Option<PathBuf>) -> H {
-        Self::build_with(dir, timing, backends, login_shell, None)
+        Self::build_cfg(dir, timing, backends, None, false, None, None, login_shell, None)
+    }
+
+    /// 三源目录模式（`catalog_mode = true`，默认 `default_backend = None`），用于 W1 目录与热重载集成测试。
+    pub fn catalog(
+        dir: PathBuf,
+        timing: Timing,
+        login_shell: Option<PathBuf>,
+        fetcher: Option<Arc<dyn registry::RegistryFetcher>>,
+        on_backends: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
+    ) -> H {
+        Self::build_cfg(dir, timing, vec![], None, true, on_backends, fetcher, login_shell, None)
     }
 
     /// 和 [`H::new`] 一样，另外照插件的接法接上协调通道，核心由 `call` 扮。
@@ -123,18 +149,22 @@ impl H {
                 }
             })
             .collect();
-        let backends = builtin()
-            .into_iter()
-            .map(|b| Backend {
-                bin: Some(fake()),
-                args: args.clone(),
-                ..b
-            })
-            .collect();
-        Self::build_with(dir, quick(), backends, None, Some(call))
+        let backends = vec![fake_backend("fake-acp", fake(), args), builtin_fallback()];
+        Self::build_cfg(dir, quick(), backends, Some("fake-acp".into()), false, None, None, None, Some(call))
     }
 
-    fn build_with(dir: PathBuf, timing: Timing, backends: Vec<Backend>, login_shell: Option<PathBuf>, call: Option<Call>) -> H {
+    #[allow(clippy::too_many_arguments)]
+    fn build_cfg(
+        dir: PathBuf,
+        timing: Timing,
+        backends: Vec<Backend>,
+        default_backend: Option<String>,
+        catalog_mode: bool,
+        on_backends: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
+        fetcher: Option<Arc<dyn registry::RegistryFetcher>>,
+        login_shell: Option<PathBuf>,
+        call: Option<Call>,
+    ) -> H {
         let cwd = dir.join("work");
         let (logs, facts, ev) = (
             Arc::<Mutex<Vec<String>>>::default(),
@@ -154,6 +184,12 @@ impl H {
         let cfg = Config {
             data_dir: dir.join("data"),
             backends,
+            default_backend,
+            catalog_mode,
+            agents_file: None,
+            apply_env_overrides: false,
+            on_backends,
+            fetcher,
             login_shell,
             bridges: vec![dir.join("finyard-mcp")],
             timing,

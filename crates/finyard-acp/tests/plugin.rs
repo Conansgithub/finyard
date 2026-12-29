@@ -29,18 +29,29 @@ impl Plugin {
         Self::with(name, fake())
     }
 
-    /// 像核心那样起它：自己一组、同样的环境变量、标准错误进日志文件、先发 `hello`。`agent` 当 `agy` 用。
+    /// 像核心那样起它：自己一组、同样的环境变量、标准错误进日志文件、先发 `hello`。
+    /// 在隔离数据目录的 `agents.json` 里显式注册模拟代理 `fake-acp` 并设为默认，同时清空 `PATH` 隔离宿主机已装 CLI。
     fn with(name: &str, agent: PathBuf) -> Plugin {
         let dir = tmp(name);
-        let args = json!(["--fake-state", dir.join("state"), "--fake-log", dir.join("fake.log")]);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let agents_cfg = json!({
+            "default_backend": "fake-acp",
+            "agents": [{
+                "id": "fake-acp",
+                "name": "Fake ACP",
+                "command": agent,
+                "args": ["--fake-state", dir.join("state"), "--fake-log", dir.join("fake.log")]
+            }]
+        });
+        std::fs::write(data.join("agents.json"), agents_cfg.to_string()).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_finyard-acp"));
         cmd.env("FINYARD_PLUGIN_ID", "finyard.acp")
             .env("FINYARD_PLUGIN_DIR", &dir)
-            .env("FINYARD_DATA_DIR", dir.join("data"))
+            .env("FINYARD_DATA_DIR", &data)
             .env("FINYARD_PROTOCOL", "1")
-            .env("FINYARD_ACP_AGY_BIN", agent)
-            .env("FINYARD_ACP_AGY_ARGS", args.to_string())
-            // 不等本机登录 shell 的启动脚本
+            // 隔离宿主机 PATH，且不等本机登录 shell 启动脚本
+            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "")
             .current_dir(&dir)
             .stdin(Stdio::piped())
@@ -274,7 +285,7 @@ fn coord_token_stays_inside() {
     // 头一次没准备好的隔 250 毫秒再报
     std::thread::sleep(Duration::from_millis(600));
     p.serve("list", json!({}), false);
-    let up = json!({"backends": ["agy", "freehand"]});
+    let up = json!({"backends": ["fake-acp", "freehand"]});
     assert_eq!(p.calls("watch"), [&up, &up]);
     let ends: Vec<&Value> = p.calls("turn_end").iter().map(|a| &a["turn_seq"]).collect();
     assert_eq!(ends, [&json!(1), &json!(1), &json!(2)], "第一轮的报了两次，第二轮的照报");

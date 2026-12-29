@@ -941,8 +941,8 @@ fn coord() -> Coord {
 
 /// `agent` 契约里的全部方法和订阅。
 fn agent_methods() -> impl Iterator<Item = &'static str> {
-    use finyard_plugin::agent::{SUBS, V1_1_METHODS, V1_METHODS};
-    [V1_METHODS, V1_1_METHODS, SUBS].into_iter().flatten().copied()
+    use finyard_plugin::agent::{SUBS, V1_1_METHODS, V1_2_METHODS, V1_METHODS};
+    [V1_METHODS, V1_1_METHODS, V1_2_METHODS, SUBS].into_iter().flatten().copied()
 }
 
 /// 使用方写的 `coord_env` 不管写在哪个方法、哪个订阅里都被拿掉；代理通道没在听、提供方没声明要的，都不下发。

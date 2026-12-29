@@ -404,7 +404,7 @@ pub struct Limits {
 }
 
 /// 从网上拿东西。测试里换成假的，不联网。
-pub trait RegistryFetcher {
+pub trait RegistryFetcher: Send + Sync {
     /// 把 `url` 的内容写进 `to`（空文件）。
     fn fetch(&self, url: &str, to: &File, max: Limits) -> Result<(), String>;
 }
@@ -552,12 +552,17 @@ impl Cached {
 
 /// 要一份注册表：缓存没过期就用它，不联网；过期了去拿新的存下来；拿不到接着用旧的；旧的也没有是 `None`。
 pub fn refresh(dir: &Path, fetch: &dyn RegistryFetcher, now: u64, log: &Log) -> Option<Cached> {
+    refresh_now(dir, fetch, now, false, log).0
+}
+
+/// 刷新官方注册表缓存。`force == false` 时遵循 24 小时 TTL；`force == true` 时主动联网拉取（失败则降级保留旧缓存并返回错误说明）。
+pub fn refresh_now(dir: &Path, fetch: &dyn RegistryFetcher, now: u64, force: bool, log: &Log) -> (Option<Cached>, Option<String>) {
     let old = Cached::load(dir).unwrap_or_else(|e| {
         log(&e);
         None
     });
-    if old.as_ref().is_some_and(|c| c.fresh(now)) {
-        return old;
+    if !force && old.as_ref().is_some_and(|c| c.fresh(now)) {
+        return (old, None);
     }
     let get = || -> Result<Cached, String> {
         let tmp = Scratch::new(dir).map_err(|e| e.to_string())?;
@@ -580,13 +585,47 @@ pub fn refresh(dir: &Path, fetch: &dyn RegistryFetcher, now: u64, log: &Log) -> 
     match get() {
         Ok(c) => {
             log(&format!("拿到了新的 ACP 注册表：{} 个代理", c.doc.agents.len()));
-            Some(c)
+            (Some(c), None)
         }
         Err(e) => {
             log(&format!("拿不到 ACP 注册表（{e}），{}", if old.is_some() { "接着用旧的" } else { "先不用它" }));
-            old
+            (old, Some(e))
         }
     }
+}
+
+/// 读现有 `agents.json` 为 JSON 对象（不存在时返回空对象 `{}`）。
+pub fn read_agents_raw(path: &Path) -> Result<Map<String, Value>, String> {
+    let Some(b) = read_small(path, 1 << 20, 0).map_err(|e| format!("读不了 {}：{e}", path.display()))? else {
+        return Ok(Map::new());
+    };
+    let v: Value = serde_json::from_slice(&b).map_err(|e| format!("{} 不是合法 JSON：{e}", path.display()))?;
+    v.as_object().cloned().ok_or_else(|| format!("{} 顶层不是 JSON 对象", path.display()))
+}
+
+/// 原子写回 `agents.json`（临时文件 `0o600` + `sync_data` + `rename`）。
+pub fn write_agents_file(path: &Path, doc: &Value) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| format!("建不了目录 {}：{e}", parent.display()))?;
+    let tmp = parent.join(format!(".agents-tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let bytes = serde_json::to_vec_pretty(doc).map_err(|e| format!("序列化 {AGENTS} 失败：{e}"))?;
+    let write = || -> io::Result<()> {
+        let mut f = new_file(&tmp, 0o600)?;
+        f.write_all(&bytes)?;
+        f.write_all(b"\n")?;
+        f.sync_data()?;
+        fs::rename(&tmp, path)
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写不进 {}：{e}", path.display()));
+    }
+    Ok(())
 }
 
 // ───────────── 人自己写的 agents.json
@@ -608,6 +647,8 @@ pub struct LocalAgent {
 
 #[derive(Debug, Clone, Default)]
 pub struct Local {
+    /// 用户显式保存的默认代理名；不写或为 `null` 时是 `None`（绝不隐式假设首项为默认）
+    pub default_backend: Option<String>,
     /// 缓存旧了就在后台去拿新的注册表。不写就不联网
     pub refresh: bool,
     /// 注册表里的全列出来，不只是装好的和点名的
@@ -626,15 +667,22 @@ impl Local {
                 warn.push(format!("{at}有不认识的字段 {:?}", cut_chars(k, 40)));
             }
         };
-        odd(&o, "", &["registry", "agents"]);
+        odd(&o, "", &["default_backend", "registry", "agents"]);
         let mut l = Local::default();
+        let mut bad = vec![];
+        if let Some(def) = o.str("default_backend")? {
+            if id_ok(&def) {
+                l.default_backend = Some(def);
+            } else {
+                bad.push(format!("default_backend {:?} 不合规矩，忽略", cut_chars(&def, 80)));
+            }
+        }
         if let Some(r) = o.get("registry") {
             let r = Obj::new(r, "registry")?;
             odd(&r, "registry 里", &["refresh", "all"]);
             (l.refresh, l.all) = (r.flag("refresh", false)?, r.flag("all", false)?);
         }
         let list = o.get("agents").map(|a| a.as_array().ok_or("agents 不是数组")).transpose()?;
-        let mut bad = vec![];
         for (i, a) in list.into_iter().flatten().enumerate() {
             let at = format!("第 {} 个代理", i + 1);
             let id = match Obj::new(a, &at).and_then(|o| o.need("id")) {
@@ -673,7 +721,7 @@ impl Local {
 }
 
 impl LocalAgent {
-    fn parse(id: &str, v: &Value) -> Result<LocalAgent, String> {
+    pub fn parse(id: &str, v: &Value) -> Result<LocalAgent, String> {
         let o = Obj::new(v, "这一条")?;
         let mut command = o.str("command")?;
         if let Some(c) = &mut command {
@@ -703,7 +751,7 @@ impl LocalAgent {
     }
 
     /// 改一个后端。
-    fn put(&self, b: &mut Backend) {
+    pub(crate) fn put(&self, b: &mut Backend) {
         if let Some(n) = &self.name {
             b.title = n.clone();
         }
@@ -795,6 +843,22 @@ const NOT_AGENTS: &[&str] = &[
     "node", "npx", "bun", "deno", "python", "python3", "uv", "uvx", "ruby", "java", "sh", "bash", "zsh", "env",
 ];
 
+/// 判断程序名是否属于解释器等非代理黑名单。
+pub fn is_not_agent(name: &str) -> bool {
+    NOT_AGENTS.contains(&name)
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Installed => "installed",
+            Via::Path => "path",
+            Via::Npx => "npx",
+            Via::Uvx => "uvx",
+        }
+    }
+}
+
 impl RegistryAgent {
     /// 按先后挑：装好的 → `PATH` 里有的 → `npx` → `uvx`。只看本机有什么，不下载、不运行。
     /// `path` 是要找的 `PATH`；`local` 是 `agents.json` 里改它的那一条。
@@ -856,7 +920,7 @@ impl RegistryAgent {
 
     /// 装好的可执行文件。先看注册表现在的版本；它出了新版、还没装的，接着用装得最晚的那个。
     /// `Err`：有，可是经符号链接指到外面去了。
-    fn installed(&self, dir: &Path, t: &BinaryTarget) -> Result<Option<PathBuf>, String> {
+    pub(crate) fn installed(&self, dir: &Path, t: &BinaryTarget) -> Result<Option<PathBuf>, String> {
         let Ok(home) = dir.canonicalize().map(|d| self.home(&d)) else {
             return Ok(None);
         };
@@ -884,9 +948,15 @@ impl RegistryAgent {
 
 impl BinaryTarget {
     /// `PATH` 里有没有同名的程序。
-    fn on_path(&self, path: &str) -> Option<PathBuf> {
+    pub(crate) fn on_path(&self, path: &str) -> Option<PathBuf> {
         let name = self.cmd.file_name().and_then(OsStr::to_str).filter(|n| !NOT_AGENTS.contains(n))?;
         proc::find_in_path(name, path)
+    }
+}
+
+impl Distribution {
+    pub(crate) fn target_for(&self, platforms: &[String]) -> Option<&BinaryTarget> {
+        self.target(platforms)
     }
 }
 
@@ -906,21 +976,23 @@ pub struct Dist {
     dir: PathBuf,
     id: String,
     platforms: Vec<String>,
-    /// 人点过名的，或者开了 `all`。不是的只许起装好的那个
+    /// 人点过名的，或者开了 `all`。不是的只许起装好的或本机 `PATH` 命中的（绝不自动起 `npx`/`uvx`）
     named: bool,
+    /// 允许起本机 `PATH` 探测命中的同名二进制（非 `npx`/`uvx`）
+    allow_path: bool,
     local: Option<LocalAgent>,
 }
 
 impl Dist {
     pub fn launch(&self, path: &str) -> Result<Launch, String> {
         let id = &self.id;
-        let c = Cached::load(&self.dir)?.ok_or_else(|| {
-            format!("本机还没有 ACP 注册表，不知道 {id} 怎么起。在 {AGENTS} 里写 \"registry\": {{\"refresh\": true}} 再重启插件，或者给 {id} 写 command")
-        })?;
+        let c = Cached::load(&self.dir)?
+            .ok_or_else(|| format!("本机还没有 ACP 注册表，不知道 {id} 怎么起。请在代理管理中刷新官方注册表，或在 {AGENTS} 里给 {id} 写 command"))?;
         let a = c.doc.get(id);
         let a = a.ok_or_else(|| format!("ACP 注册表里没有能用的 {id}，{AGENTS} 里也没有给它写 command"))?;
         let l = a.resolve(&self.dir, &self.platforms, path, self.local.as_ref()).map_err(|m| m.to_string())?;
-        if !self.named && l.via != Via::Installed {
+        let allowed = self.named || l.via == Via::Installed || (self.allow_path && l.via == Via::Path);
+        if !allowed {
             return Err(format!(
                 "装好的 {id} 不在了。要用 PATH 里的、经 npx 或 uvx 起，先在 {AGENTS} 里点名：{{\"id\": {id:?}}}"
             ));
@@ -953,9 +1025,18 @@ pub struct Catalog {
     platforms: Vec<String>,
     pub local: Local,
     pub registry: Vec<RegistryAgent>,
+    pub registry_fetched_at: Option<u64>,
 }
 
 impl Catalog {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn platforms(&self) -> &[String] {
+        &self.platforms
+    }
+
     /// 读数据目录里的缓存，和 `agents` 这个文件。不联网。
     /// `agents.json` 整个读不懂的，当作没写，注册表也不用：分不清人停用了哪些。
     pub fn load(dir: &Path, agents: &Path, log: &Log) -> Catalog {
@@ -976,7 +1057,7 @@ impl Catalog {
         match read() {
             Ok(l) => c.local = l,
             Err(e) => {
-                log(&format!("{} 用不了（{e}），只用内置的代理", agents.display()));
+                log(&format!("{} 用不了（{e}），只用内置兜底代理", agents.display()));
                 return c;
             }
         }
@@ -986,6 +1067,7 @@ impl Catalog {
                 if !r.doc.skipped.is_empty() {
                     log(&format!("ACP 注册表里有几个不用：{}", cut_chars(&r.doc.skipped.join("；"), 1000)));
                 }
+                c.registry_fetched_at = Some(r.fetched_at);
                 c.registry = r.doc.agents;
             }
             Err(e) => log(&e),
@@ -1006,7 +1088,7 @@ impl Catalog {
         c
     }
 
-    /// 按 `agents.json` 改内置的：停用的去掉，写得不对的留着名字、说清为什么起不了。
+    /// 按 `agents.json` 改基础后端列表（例如末尾兜底 `freehand`）：停用的去掉，写得不对的留着名字、说清为什么起不了。
     pub fn overlay(&self, all: Vec<Backend>) -> Vec<Backend> {
         let one = |mut b: Backend| match self.local.get(&b.name) {
             None => Some(b),
@@ -1014,39 +1096,18 @@ impl Catalog {
             Some(Ok(l)) if !l.enabled => None,
             Some(Ok(l)) => {
                 l.put(&mut b);
+                if l.command.is_some() {
+                    b.source = crate::backend::SourceKind::Custom;
+                    b.via = Some("custom".into());
+                }
                 Some(b)
             }
         };
         all.into_iter().filter_map(one).collect()
     }
 
-    /// 在内置的后面接上：`agents.json` 里的，再是注册表里装好的（`all` 开了就是全部），凑到 [`MAX_BACKENDS`] 个为止。
-    pub fn append(&self, all: &mut Vec<Backend>, log: &Log) {
-        let installed = |a: &RegistryAgent| a.distribution.target(&self.platforms).map(|t| a.installed(&self.dir, t));
-        let here = |a: &&RegistryAgent| self.local.all || matches!(installed(a), Some(Ok(Some(_))));
-        let named = self.local.agents.iter().map(|(id, _)| id);
-        let mut left = vec![];
-        for id in named.chain(self.registry.iter().filter(here).map(|a| &a.id)) {
-            if all.iter().any(|b| b.name == *id) || left.contains(id) {
-                continue;
-            }
-            let Some(b) = self.get(id) else { continue };
-            if all.len() < MAX_BACKENDS {
-                all.push(b);
-            } else {
-                left.push(id.clone());
-            }
-        }
-        if !left.is_empty() {
-            log(&format!(
-                "代理最多列 {MAX_BACKENDS} 个，这些没列：{}。要用哪个，在 {AGENTS} 里点名",
-                left.join("、")
-            ));
-        }
-    }
-
-    /// 按号找一个不是内置的。停用了的、哪都没有的是 `None`。
-    pub fn get(&self, id: &str) -> Option<Backend> {
+    /// 构造一个带 `allow_path` 控制的注册表/本地合并后端（供三源目录合并使用）。
+    pub(crate) fn get_with_path(&self, id: &str, allow_path: bool) -> Option<Backend> {
         let local = match self.local.get(id) {
             Some(Err(why)) => return Some(broken(id, why)),
             Some(Ok(l)) if !l.enabled => return None,
@@ -1059,6 +1120,7 @@ impl Catalog {
         let mut b = blank(id);
         if let Some(a) = known {
             b.title = a.name.clone();
+            b.source = crate::backend::SourceKind::Registry;
             if let Some(at) = a.repository.as_ref().or(a.website.as_ref()) {
                 b.login = format!("{} 没登录：照 {} 说的登录，再发一次", a.name, clean(at, 200));
             }
@@ -1066,6 +1128,8 @@ impl Catalog {
         match local.filter(|l| l.command.is_some()) {
             // 人自己给了程序：参数、环境变量没写的照注册表里的
             Some(l) => {
+                b.source = crate::backend::SourceKind::Custom;
+                b.via = Some("custom".into());
                 if let Some(d) = known.map(|a| &a.distribution) {
                     let own = d.target(&self.platforms).map(|t| (&t.args, &t.env));
                     let own = own.or_else(|| d.npx.as_ref().or(d.uvx.as_ref()).map(|p| (&p.args, &p.env)));
@@ -1085,15 +1149,59 @@ impl Catalog {
                     id: id.into(),
                     platforms: self.platforms.clone(),
                     named: local.is_some() || self.local.all,
+                    allow_path,
                     local: local.cloned(),
                 }));
             }
         }
         Some(b)
     }
+
+    /// 合并外部代理并保持 `builtin_fallback`（`freehand`）永远排在末尾，总量不超过 [`MAX_BACKENDS`]。
+    pub fn append(&self, all: &mut Vec<Backend>, log: &Log) {
+        // 先把尾部兜底（builtin_fallback）暂存，外部代理排在其前，最后再放回末尾
+        let mut fallbacks = vec![];
+        let mut external = vec![];
+        for b in all.drain(..) {
+            if b.source == crate::backend::SourceKind::BuiltinFallback {
+                fallbacks.push(b);
+            } else {
+                external.push(b);
+            }
+        }
+        let max_ext = MAX_BACKENDS.saturating_sub(fallbacks.len());
+        let installed = |a: &RegistryAgent| a.distribution.target(&self.platforms).map(|t| a.installed(&self.dir, t));
+        let here = |a: &&RegistryAgent| self.local.all || matches!(installed(a), Some(Ok(Some(_))));
+        let named = self.local.agents.iter().map(|(id, _)| id);
+        let mut left = vec![];
+        for id in named.chain(self.registry.iter().filter(here).map(|a| &a.id)) {
+            if external.iter().any(|b| b.name == *id) || fallbacks.iter().any(|b| b.name == *id) || left.contains(id) {
+                continue;
+            }
+            let Some(b) = self.get(id) else { continue };
+            if external.len() < max_ext {
+                external.push(b);
+            } else {
+                left.push(id.clone());
+            }
+        }
+        if !left.is_empty() {
+            log(&format!(
+                "代理最多列 {MAX_BACKENDS} 个，这些没列：{}。要用哪个，在 {AGENTS} 里点名",
+                left.join("、")
+            ));
+        }
+        external.extend(fallbacks);
+        *all = external;
+    }
+
+    /// 按号找一个不是内置的。停用了的、哪都没有的是 `None`。
+    pub fn get(&self, id: &str) -> Option<Backend> {
+        self.get_with_path(id, false)
+    }
 }
 
-fn blank(id: &str) -> Backend {
+pub(crate) fn blank(id: &str) -> Backend {
     Backend {
         name: id.into(),
         title: id.into(),
@@ -1105,12 +1213,17 @@ fn blank(id: &str) -> Backend {
         login: format!("{id} 没登录：照它自己的说明在终端里登录，再发一次"),
         open: acp::open,
         inside: false,
+        source: crate::backend::SourceKind::Custom,
+        installed: false,
+        enabled: true,
+        bin_path: None,
+        via: None,
         extra: Extra::default(),
     }
 }
 
 /// 留着名字，起的时候说为什么不行。
-fn broken(id: &str, why: &str) -> Backend {
+pub(crate) fn broken(id: &str, why: &str) -> Backend {
     Backend {
         missing: format!("{AGENTS} 里 {id} 那一条不能用：{why}"),
         ..blank(id)

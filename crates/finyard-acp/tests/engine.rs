@@ -51,10 +51,17 @@ fn turn_streams_and_reports() {
     let s = h.wait_state(&c, "idle");
     assert_eq!((&s["state"], &s["turns"], &s["title"]), (&json!("idle"), &json!(1), &json!("fake:text 95")));
     let x = SummaryExt::from_summary(&s);
-    assert_eq!((x.provider.as_deref(), x.backend.as_deref()), (Some("acp"), Some("agy")), "默认是第一个");
+    assert_eq!(
+        (x.provider.as_deref(), x.backend.as_deref()),
+        (Some("acp"), Some("fake-acp")),
+        "显式设置的默认代理"
+    );
     let info = h.events(1).into_iter().rfind(|e| e.0 == "info").unwrap().1;
     let x = InfoExt::from_info(&info);
-    assert_eq!((x.provider.as_deref(), x.backends), (Some("acp"), vec!["agy".into(), "freehand".into()]));
+    assert_eq!(
+        (x.provider.as_deref(), x.backends, x.default_backend.as_deref()),
+        (Some("acp"), vec!["fake-acp".into(), "freehand".into()], Some("fake-acp"))
+    );
     let want = Capabilities {
         resume: true,
         set_model: true,
@@ -64,7 +71,7 @@ fn turn_streams_and_reports() {
         idle_stop_cfg: true,
     };
     assert_eq!(x.capabilities, want);
-    assert!(info["version"].as_str().unwrap().starts_with("agy 0."), "{info}");
+    assert!(info["version"].as_str().unwrap().starts_with("fake-acp 0."), "{info}");
     h.send(&c, "第二句");
     let items = h.wait_turns(&c, 2);
     assert_eq!(texts(&items)[1], "echo: 第二句");
@@ -83,18 +90,11 @@ fn start_options_and_bad_args() {
         "--fake-log".into(),
         dir.join("fake.log").display().to_string(),
     ];
-    let mut backends: Vec<finyard_acp::backend::Backend> = finyard_acp::backend::builtin()
-        .into_iter()
-        .map(|b| finyard_acp::backend::Backend {
-            bin: Some(fake()),
-            args: args.clone(),
-            ..b
-        })
-        .collect();
-    let mut alt = backends[0].clone();
-    alt.name = "worker".into();
-    alt.title = "worker".into();
-    backends.push(alt);
+    let backends = vec![
+        fake_backend("fake-acp", fake(), args.clone()),
+        fake_backend("worker", fake(), args),
+        finyard_acp::backend::builtin_fallback(),
+    ];
     let h = H::build(dir, quick(), backends, None);
     let c = h.start_with("fake:think", json!({"backend": "worker", "worktree": "wt-00112233aabbccdd"}));
     let items = h.wait_turns(&c, 1);
@@ -432,7 +432,7 @@ fn survives_plugin_restart() {
     let s = h.summary(&c);
     assert_eq!(
         (&s["state_5"], &s["title"], &s["backend"]),
-        (&json!("stopped"), &json!("第一句"), &json!("agy"))
+        (&json!("stopped"), &json!("第一句"), &json!("fake-acp"))
     );
     assert_eq!(last(&h.items(&c), "permit")["state"], "withdrawn");
     let n = h.items(&c).len();
@@ -629,20 +629,23 @@ fn waits_for_login_path_and_cleans_env() {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
-    // 登录 shell 给的 PATH 里才有 agy；它把自己的环境记下来，再换成 fake-acp
+    // 登录 shell 给的 PATH 里才有 pi-acp；它把自己的环境记下来，再换成 fake-acp
     let shell = write(
         "shell",
         &format!("#!/bin/sh\n/bin/sleep 0.5\nPATH={}/bin:/usr/bin:/bin\neval \"$4\"\n", dir.display()),
     );
     let env = dir.join("env.txt");
-    write("bin/agy", &format!("#!/bin/sh\nenv > {}\nexec {} \"$@\"\n", env.display(), fake().display()));
+    write("bin/pi-acp", &format!("#!/bin/sh\nenv > {}\nexec {} \"$@\"\n", env.display(), fake().display()));
     // SAFETY: 这一项里别的线程不读这两个变量。
     unsafe {
         std::env::set_var("ORCA_FYA_TEST", "1");
         std::env::set_var("CLAUDE_CODE_FYA_TEST", "1");
     }
-    let h = H::build(dir, quick(), finyard_acp::backend::builtin(), Some(shell));
-    let c = h.start("你好");
+    let mut b = fake_backend("pi-acp", std::path::PathBuf::new(), vec![]);
+    b.bin = None;
+    b.bins = vec!["pi-acp".into()];
+    let h = H::build(dir, quick(), vec![b, finyard_acp::backend::builtin_fallback()], Some(shell));
+    let c = h.start_with("你好", json!({"backend": "pi-acp"}));
     assert_eq!(h.summary(&c)["state_5"], "working", "在等 PATH");
     assert_eq!(texts(&h.wait_turns(&c, 1)), ["echo: 你好"]);
     let got = std::fs::read_to_string(&env).unwrap();
