@@ -22,7 +22,7 @@ use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{DeclOpenView, ShellCommand};
 use finyard_shell::theme::Theme;
 use finyard_shell::workbench::{
-    self, MainView, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SLOT_TERM_BASE, SettingsTab, TerminalDock,
+    self, MainView, SLOT_AGENTS, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SLOT_TERM_BASE, SettingsTab, TerminalDock,
     WorkbenchSaved,
 };
 use gpui_kit::base::Root;
@@ -299,11 +299,12 @@ fn fixed_workbench_navigation_sidebar_terminal_and_zero_legacy_chrome(cx: &mut T
         window.render_frame(cx);
         assert_eq!(app.read(cx).engine.workbench.main_view, MainView::NeedsQueue);
 
-        // 点击顶栏「未设默认代理」跳至代理管理页
+        // 点击顶栏「未设默认代理」跳至代理管理页（按需打开 SLOT_AGENTS 复用 finyard.workspaces 声明式视图）
+        assert!(!app.read(cx).engine.open.contains_key(&SLOT_AGENTS));
         window.click("wb-default-agent", cx);
         window.render_frame(cx);
         assert_eq!(app.read(cx).engine.workbench.main_view, MainView::AgentManager);
-        assert!(window.try_find("wb-agent-manager-page").is_some());
+        assert!(app.read(cx).engine.open.contains_key(&SLOT_AGENTS));
 
         // 切入设置 -> 常规与回收 -> 插件管理 -> 示例与调试
         window.click("wb-nav-settings", cx);

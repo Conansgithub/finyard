@@ -1656,6 +1656,7 @@ impl Eng {
                     .and_then(Value::as_str)
                     .filter(|s| registry::id_ok(s))
                     .ok_or_else(|| err("bad_args", "id 必须是合法的代理标识"))?;
+                let preserve_env = a.get("preserve_env").and_then(Value::as_bool).unwrap_or(false);
                 let mut entry = Map::new();
                 entry.insert("id".into(), id.into());
                 for k in ["enabled", "name", "command", "args", "extra_args", "env"] {
@@ -1664,6 +1665,16 @@ impl Eng {
                     {
                         entry.insert(k.into(), v.clone());
                     }
+                }
+                if preserve_env
+                    && !entry.contains_key("env")
+                    && let Some(prev_env) = doc
+                        .get("agents")
+                        .and_then(Value::as_array)
+                        .and_then(|list| find_idx(list, id).and_then(|i| list[i].get("env")))
+                        .filter(|v| v.is_object())
+                {
+                    entry.insert("env".into(), prev_env.clone());
                 }
                 let entry_val = Value::Object(entry);
                 let parsed = registry::LocalAgent::parse(id, &entry_val).map_err(|e| err("bad_args", e))?;

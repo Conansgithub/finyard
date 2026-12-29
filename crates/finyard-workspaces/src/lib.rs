@@ -7,6 +7,7 @@ use finyard_plugin::agent::{State5, SummaryExt};
 use finyard_plugin::serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub mod agents;
 pub mod repos;
 pub mod ui;
 

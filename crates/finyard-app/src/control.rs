@@ -259,6 +259,10 @@ pub fn dispatch<S: CoreSession + 'static>(
             });
             Ok(format!("WB_CANVAS_METRICS {payload}"))
         }
+        ControlCommand::WbIdle(secs) => {
+            app.run_shell_command(ShellCommand::SetIdleStopSecs(secs), window, cx)?;
+            Ok(format!("WB_IDLE {}", app.engine.workbench.idle_stop_secs))
+        }
         ControlCommand::WbView(view) => {
             app.run_shell_command(ShellCommand::SwitchMainView(view), window, cx)?;
             Ok(format!("WB_VIEW {}", view.key()))

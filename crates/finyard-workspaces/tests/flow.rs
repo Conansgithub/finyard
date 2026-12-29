@@ -529,3 +529,107 @@ fn registrations_survive_and_can_be_dropped() {
     r.cb(1, "show", json!([1]));
     wait(&mut r, "登记还在", 5000, |r| rows(r, 1) == ["#app 1", "main||干净"]);
 }
+
+/// W4「代理管理」视图进程级回归：验证 `catalog` 加载、无 SHA-256 安装前强制模态确认、离线本机探测与设默认热联动。
+#[test]
+fn agent_manager_unverified_install_confirm_and_refresh_flow() {
+    let tmp = Tmp::new("w4-agents-flow");
+    let mut r = start(&tmp);
+    // 打开带 context.mode == "agents" 的声明式视图
+    r.send(json!({
+        "t": "view_open",
+        "view": 5,
+        "w": 960,
+        "h": 720,
+        "context": { "mode": "agents" }
+    }));
+    r.drain(150);
+
+    // 模拟 finyard.acp 上线并响应 catalog
+    let caps = json!({"resume": true, "set_model": true, "budget_usd": false, "choices": false, "mcp_inject": true, "idle_stop_cfg": true});
+    r.peer(ACP, "外部代理", "up");
+    let l = r.call(ACP, "list");
+    r.ok(&l, json!({"list": [], "rev": 1, "more": false}));
+    let s = r.call(ACP, "sessions");
+    r.ok(&s, json!(null));
+    r.emit(
+        ACP,
+        "info",
+        json!({"provider": "acp", "backends": ["pi-acp", "freehand"], "today_usd": 0, "models": [], "capabilities": caps}),
+    );
+
+    let cat_req = r.call(ACP, "catalog");
+    let sample_catalog = json!({
+        "default_backend": null,
+        "path_ready": true,
+        "registry_cached_at": 1766979000u64,
+        "max_backends": 32,
+        "active_count": 2,
+        "items": [
+            {
+                "id": "pi-acp",
+                "title": "Pi",
+                "source": "path_detected",
+                "installed": true,
+                "enabled": true,
+                "bin_path": "/usr/local/bin/pi-acp",
+                "is_default": false,
+                "can_install": false,
+                "has_sha256": false
+            },
+            {
+                "id": "goose",
+                "title": "Goose",
+                "source": "registry",
+                "installed": false,
+                "enabled": false,
+                "version": "1.0.0",
+                "can_install": true,
+                "has_sha256": false
+            },
+            {
+                "id": "freehand",
+                "title": "freehand",
+                "source": "builtin_fallback",
+                "installed": true,
+                "enabled": true,
+                "is_default": false
+            }
+        ]
+    });
+    r.ok(&cat_req, sample_catalog.clone());
+    r.drain(150);
+
+    // 1. 安装无 SHA-256 的注册表项：必须先弹模态确认框，未确认绝不调 install_backend
+    r.cb(5, "ag-install", json!(["goose", false]));
+    wait(&mut r, "无 SHA-256 确认框", 3000, |r| r.confirms() == 1);
+    r.no_call(ACP, "install_backend", 250);
+    // 点取消（按钮 1）：不安装
+    let cf_cancel = r.confirm(Some(1));
+    assert!(cf_cancel["title"].as_str().unwrap_or("").contains("SHA-256"), "{cf_cancel}");
+    r.no_call(ACP, "install_backend", 250);
+
+    // 再次点击并确认（按钮 0）：此时才发 install_backend 且显式携带 allow_unverified: true
+    r.cb(5, "ag-install", json!(["goose", false]));
+    wait(&mut r, "二次确认框", 3000, |r| r.confirms() == 2);
+    r.confirm(Some(0));
+    let inst = r.call(ACP, "install_backend");
+    assert_eq!(inst["args"], json!({"id": "goose", "allow_unverified": true}));
+    r.ok(&inst, json!({"id": "goose", "bin_path": "/tmp/goose", "catalog": sample_catalog}));
+    r.drain(100);
+
+    // 2. 离线本机探测：必须传 fetch_registry: false
+    r.cb(5, "ag-refresh-local", json!([]));
+    let ref_req = r.call(ACP, "refresh_catalog");
+    assert_eq!(ref_req["args"], json!({"fetch_registry": false}));
+    r.ok(&ref_req, json!({"fetched_registry": false, "catalog": sample_catalog}));
+    r.drain(100);
+
+    // 3. 设默认代理：发 configure_backend(set_default)
+    r.cb(5, "ag-set-default", json!(["pi-acp"]));
+    let cfg_req = r.call(ACP, "configure_backend");
+    assert_eq!(cfg_req["args"], json!({"op": "set_default", "id": "pi-acp"}));
+    r.ok(&cfg_req, json!({"op": "set_default", "default_backend": "pi-acp", "catalog": sample_catalog}));
+    r.drain(100);
+    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+}

@@ -50,6 +50,7 @@ pub enum ControlCommand {
     WbSelectWorkspace(ActiveContext),
     WbTermTab(TermTabAction),
     WbCanvasMetrics,
+    WbIdle(u64),
     Panic,
     Status,
     Type(String),
@@ -159,6 +160,13 @@ pub fn parse_command(line: &str) -> Result<ControlCommand, String> {
         }
         "wb_context" => ControlCommand::WbContext,
         "wb_canvas_metrics" => ControlCommand::WbCanvasMetrics,
+        "wb_idle" => {
+            let secs = w.get(1).and_then(|s| s.parse::<u64>().ok()).ok_or("缺空闲回收秒数（300|900|1800|3600）")?;
+            if !crate::workbench::IDLE_STOP_PRESETS_SECS.contains(&secs) {
+                return Err(format!("不支持的空闲回收档位：{secs}（仅支持 300/900/1800/3600）"));
+            }
+            ControlCommand::WbIdle(secs)
+        }
         "wb_select_workspace" => {
             let rest = line
                 .split_once(' ')

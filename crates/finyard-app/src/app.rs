@@ -19,8 +19,8 @@ use finyard_shell::session::CoreSession;
 use finyard_shell::sink::{CanvasFrameCommit, ShellCommand, ShellEngine, ShellSink};
 use finyard_shell::theme::Theme;
 use finyard_shell::workbench::{
-    IDLE_STOP_PRESETS_SECS, MainView, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_TOP_HEIGHT, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE, SLOT_SETTINGS_PLUGINS,
-    SLOT_SIDEBAR, SettingsTab, TERM_HEADER_HEIGHT, TerminalDock, WORKBENCH_DIVIDER_SIZE, WORKBENCH_TOP_BAR_HEIGHT, WorkbenchSaved,
+    IDLE_STOP_PRESETS_SECS, MainView, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_TOP_HEIGHT, SLOT_AGENTS, SLOT_CHAT, SLOT_NEEDS, SLOT_SETTINGS_EXAMPLE,
+    SLOT_SETTINGS_PLUGINS, SLOT_SIDEBAR, SettingsTab, TERM_HEADER_HEIGHT, TerminalDock, WORKBENCH_DIVIDER_SIZE, WORKBENCH_TOP_BAR_HEIGHT, WorkbenchSaved,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable;
@@ -1437,179 +1437,6 @@ impl<S: CoreSession + 'static> FinyardApp<S> {
             )
     }
 
-    fn render_agent_manager_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = &self.palette;
-        let summary = &self.engine.agents_summary;
-        let default_name = self.engine.workbench.default_backend.as_deref();
-        let acp_state = self.engine.reg.state("finyard.acp");
-        let acp_badge = match acp_state {
-            "running" => ("运行中", p.call),
-            "starting" => ("启动中", p.border_strong),
-            "error" => ("异常", p.alert),
-            "" => ("未接入核心", p.text_3),
-            other => (other, p.text_2),
-        };
-        let custom_desc = if summary.custom_agents.is_empty() {
-            "暂无自定义条目（可通过 agents.json 或 W4 面板添加）".to_string()
-        } else {
-            summary.custom_agents.join("、")
-        };
-        let freehand_desc = if summary.freehand_disabled {
-            "已在 agents.json 中停用"
-        } else {
-            "已就绪（末尾普通可选兜底，绝不抢占默认位）"
-        };
-
-        div()
-            .id("wb-agent-manager-page")
-            .test_support()
-            .size_full()
-            .p(px(24.0))
-            .bg(p.sheet_focus)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(p.font_title)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("代理管理"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(p.font_size)
-                                    .text_color(p.text_2)
-                                    .child("所有外部编程代理统一通过 ACP 协议三源平等接入，零内置外部一等公民。"),
-                            ),
-                    )
-                    .child(
-                        Button::new("wb-agents-goto-plugins")
-                            .label("前往设置查看插件状态")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let _ = this.run_shell_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::Plugins)), window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(p.radius_card)
-                    .bg(p.card)
-                    .border(p.line_width)
-                    .border_color(p.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(p.font_strong)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("当前代理底座状态（W1 契约摘要）"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(p.radius_ctl)
-                                    .bg(p.well)
-                                    .text_size(p.font_small)
-                                    .text_color(acp_badge.1)
-                                    .child(format!("finyard.acp · {}", acp_badge.0)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .py(px(6.0))
-                            .border_t(p.line_width)
-                            .border_color(p.border)
-                            .child(div().text_size(p.font_size).text_color(p.text_2).child("当前默认代理"))
-                            .child(
-                                div()
-                                    .text_size(p.font_size)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if default_name.is_some() { p.call } else { p.text_2 })
-                                    .child(default_name.unwrap_or("未设默认代理（严格显式选择，不猜首项）").to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .py(px(6.0))
-                            .border_t(p.line_width)
-                            .border_color(p.border)
-                            .child(div().text_size(p.font_size).text_color(p.text_2).child("本地 agents.json 自定义代理"))
-                            .child(div().text_size(p.font_small).font_family(p.font_mono.clone()).text_color(p.text).child(custom_desc)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .py(px(6.0))
-                            .border_t(p.line_width)
-                            .border_color(p.border)
-                            .child(div().text_size(p.font_size).text_color(p.text_2).child("内置兜底 freehand"))
-                            .child(div().text_size(p.font_small).text_color(p.text_2).child(freehand_desc)),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(p.radius_card)
-                    .bg(p.well)
-                    .border(p.line_width)
-                    .border_color(p.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(p.font_size)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child("代理管理完整面板将在 W4 接入"),
-                    )
-                    .child(
-                        div()
-                            .text_size(p.font_size)
-                            .line_height(p.line_size)
-                            .text_color(p.text_2)
-                            .child("底层 agent v1.2 协议（catalog / refresh_catalog / install_backend / configure_backend）已就绪；W4 将在此面板接入本机 PATH 一键重扫、官方 ACP 注册表校验安装与自定义代理热重载编辑。"),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_settings_general(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let current_theme_id = self.engine.theme.id.as_str();
@@ -2104,7 +1931,7 @@ impl<S: CoreSession + 'static> Render for FinyardApp<S> {
         let stage_body = match main_view {
             MainView::WorkspaceChat => self.render_slot(SLOT_CHAT, lay.stage_rect, p.sheet_focus, &cbs, window, cx),
             MainView::NeedsQueue => self.render_slot(SLOT_NEEDS, lay.stage_rect, p.sheet_focus, &cbs, window, cx),
-            MainView::AgentManager => self.render_agent_manager_page(cx),
+            MainView::AgentManager => self.render_slot(SLOT_AGENTS, lay.stage_rect, p.sheet_focus, &cbs, window, cx),
             MainView::Settings(tab) => self.render_settings_page(tab, lay.stage_rect, &cbs, window, cx),
         };
 

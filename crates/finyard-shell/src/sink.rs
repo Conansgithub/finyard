@@ -25,7 +25,7 @@ use crate::session::CoreSession;
 use crate::theme::{self, Theme};
 use crate::wire::{self, BUDGET, BUSY_FOR, ErrNote, OpenArrivalInfo, PUMP_BUSY, PUMP_EVERY, PaneVisual, PluginRegistry, TICK_EVERY, Warned};
 use crate::workbench::{
-    self, ActiveContext, AgentSummary, MainView, PLUGIN_CHAT, PLUGIN_WORKSPACES, SIDEBAR_MIN_WIDTH, SLOT_CHAT, SLOT_NEEDS, SLOT_SIDEBAR,
+    self, ActiveContext, AgentSummary, MainView, PLUGIN_CHAT, PLUGIN_WORKSPACES, SIDEBAR_MIN_WIDTH, SLOT_AGENTS, SLOT_CHAT, SLOT_NEEDS, SLOT_SIDEBAR,
     TERM_BOTTOM_DEFAULT_RATIO, TerminalDock, WorkbenchLayout, WorkbenchSaved, WorkbenchState,
 };
 
@@ -420,6 +420,9 @@ impl<S: CoreSession> ShellEngine<S> {
         if pane == SLOT_CHAT {
             return Some(self.chat_context_json("init", None));
         }
+        if pane == SLOT_AGENTS {
+            return Some(json!({ "mode": "agents" }));
+        }
         if WorkbenchState::is_term_slot(pane) {
             let (group_key, cwd) = self
                 .workbench
@@ -521,6 +524,29 @@ impl<S: CoreSession> ShellEngine<S> {
             "open_agents" => {
                 self.workbench.switch_main_view(MainView::AgentManager);
                 self.refresh_agents_summary();
+                self.sync_workbench_slots(sink);
+                self.send_host_context(SLOT_AGENTS, json!({ "mode": "agents", "action": "refresh_view" }));
+                self.focus(SLOT_AGENTS, sink);
+                sink.schedule_layout_save();
+            }
+            "default_backend_changed" => {
+                let def = str_opt("default_backend");
+                self.agents_summary = workbench::read_agents_summary(&self.root);
+                self.workbench.default_backend = def;
+                sink.on_layout_changed();
+            }
+            "idle_policy_synced" => {
+                if let Some(secs) = payload.get("idle_stop_secs").and_then(J::as_u64)
+                    && workbench::IDLE_STOP_PRESETS_SECS.contains(&secs)
+                    && self.workbench.idle_stop_secs != secs
+                {
+                    self.workbench.idle_stop_secs = secs;
+                    sink.on_layout_changed();
+                    sink.schedule_layout_save();
+                }
+            }
+            "open_settings_plugins" => {
+                self.workbench.switch_main_view(MainView::Settings(workbench::SettingsTab::Plugins));
                 self.sync_workbench_slots(sink);
                 sink.schedule_layout_save();
             }
@@ -632,6 +658,9 @@ impl<S: CoreSession> ShellEngine<S> {
                     self.refresh_agents_summary();
                 }
                 self.sync_workbench_slots(sink);
+                if matches!(view, MainView::AgentManager) {
+                    self.send_host_context(SLOT_AGENTS, json!({ "mode": "agents", "action": "refresh_view" }));
+                }
                 if let Some(slot) = view.stage_slot() {
                     self.focus(slot, sink);
                 }
@@ -720,6 +749,14 @@ impl<S: CoreSession> ShellEngine<S> {
             ShellCommand::SetIdleStopSecs(secs) => {
                 if workbench::IDLE_STOP_PRESETS_SECS.contains(&secs) {
                     self.workbench.idle_stop_secs = secs;
+                    self.send_host_context(
+                        SLOT_CHAT,
+                        json!({
+                            "mode": "workbench",
+                            "action": "set_idle_stop",
+                            "idle_stop_secs": secs,
+                        }),
+                    );
                     sink.on_layout_changed();
                     sink.schedule_layout_save();
                 }
@@ -2792,5 +2829,89 @@ mod tests {
         let sent = engine.session.as_ref().unwrap().sent.borrow();
         assert!(sent.iter().any(|(_, _, m)| matches!(m, HostMsg::CloseCheck { view, .. } if *view == a1_view)));
         assert!(sent.iter().any(|(_, _, m)| matches!(m, HostMsg::CloseCheck { view, .. } if *view == a2_view)));
+    }
+
+    #[test]
+    fn workbench_w4_agent_manager_slot_default_sync_and_idle_policy_hot_link() {
+        let mut engine = ShellEngine::new_workbench(PathBuf::from("/tmp/fy-w4-test"), Theme::builtin_light(), WorkbenchSaved::default());
+        let mut session = MockSession::new();
+        for (key, pid) in [("b/ws", "finyard.workspaces"), ("b/chat", "finyard.chat"), ("b/needs", "finyard.needs")] {
+            session.events.push_back(Event::Changed(json!({
+                "key": key,
+                "id": pid,
+                "name": pid,
+                "kind": "ui",
+                "state": "running",
+                "generation": 1
+            })));
+            session.events.push_back(Event::Host(host::Event::Handshake {
+                id: pid.into(),
+                generation: 1,
+                dir: PathBuf::from("/nonexistent"),
+                close_check: false,
+                ms: 0.0,
+            }));
+        }
+        let mut sink = MockSink::default();
+        engine.attach_session(session, &mut sink);
+        engine.pump(&mut sink);
+
+        // 1. 初始首屏不应预开 SLOT_AGENTS；切入 AgentManager 后按需打开并注入 context.mode == "agents"
+        assert!(!engine.open.contains_key(&SLOT_AGENTS));
+        engine.handle_command(ShellCommand::SwitchMainView(MainView::AgentManager), &mut sink).unwrap();
+        assert!(engine.open.contains_key(&SLOT_AGENTS));
+        {
+            let ag_view = engine.open[&SLOT_AGENTS].view;
+            let sent = engine.session.as_ref().unwrap().sent.borrow();
+            assert!(sent.iter().any(|(id, _, m)| id == "finyard.workspaces"
+                && matches!(m, HostMsg::ViewOpen { view, context: Some(ctx), .. } if *view == ag_view && ctx["mode"] == "agents")));
+        }
+
+        // 2. 插件发 default_backend_changed -> 主壳顶栏 default_backend 即时同步与清空
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.workspaces".into(),
+            1,
+            PluginMsg::Navigate {
+                action: "default_backend_changed".into(),
+                payload: json!({ "default_backend": "w4-demo" }),
+            },
+        ));
+        engine.pump(&mut sink);
+        assert_eq!(engine.workbench.default_backend.as_deref(), Some("w4-demo"));
+
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.workspaces".into(),
+            1,
+            PluginMsg::Navigate {
+                action: "default_backend_changed".into(),
+                payload: json!({ "default_backend": J::Null }),
+            },
+        ));
+        engine.pump(&mut sink);
+        assert_eq!(engine.workbench.default_backend, None);
+
+        // 3. 设置空闲回收档位 -> 主壳更新并经 _host_context 下发给 finyard.chat 热调用 set_policy
+        engine.handle_command(ShellCommand::SetIdleStopSecs(1800), &mut sink).unwrap();
+        assert_eq!(engine.workbench.idle_stop_secs, 1800);
+        {
+            let sent = engine.session.as_ref().unwrap().sent.borrow();
+            assert!(sent.iter().any(|(id, _, m)| {
+                id == "finyard.chat"
+                    && matches!(m, HostMsg::Cb { name, args, .. }
+                        if name == HOST_CONTEXT_CB && args[0]["action"] == "set_idle_stop" && args[0]["idle_stop_secs"] == 1800)
+            }));
+        }
+
+        // 4. finyard.chat 回传 idle_policy_synced -> 同步壳层空闲档位
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.chat".into(),
+            1,
+            PluginMsg::Navigate {
+                action: "idle_policy_synced".into(),
+                payload: json!({ "idle_stop_secs": 3600 }),
+            },
+        ));
+        engine.pump(&mut sink);
+        assert_eq!(engine.workbench.idle_stop_secs, 3600);
     }
 }

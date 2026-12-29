@@ -10,11 +10,11 @@ use finyard_chat::fleet::{self, Fleet, Moved, Owner};
 use finyard_chat::jump::{self, Jump};
 use finyard_chat::place::git_root;
 use finyard_chat::{code, now_ms, s, why};
-use finyard_plugin::agent::State5;
+use finyard_plugin::agent::{CAP as AGENT_CAP, State5};
 use finyard_plugin::proto::{HOST_CONTEXT_CB, Level};
 use finyard_plugin::serde_json::{Value, json};
 use finyard_plugin::{Answer, App, Ctx, Error};
-use finyard_workspaces::{Board, Key, Repo, Since, Status, Wt, name_all, repos, ui};
+use finyard_workspaces::{Board, Key, Repo, Since, Status, Wt, agents, name_all, repos, ui};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -63,6 +63,8 @@ struct Form {
 struct View {
     /// 固定工作台左侧边栏紧凑折叠树模式（由壳层 `ViewOpen.context.mode == "sidebar"` 开启）
     sidebar: bool,
+    /// 固定工作台「代理管理」完整面板模式（由壳层 `ViewOpen.context.mode == "agents"` 开启）
+    agents_mode: bool,
     collapsed_repos: HashSet<String>,
     collapsed_wts: HashSet<String>,
     active_wt: Option<String>,
@@ -81,6 +83,7 @@ impl View {
     fn apply_context(&mut self, ctx: &Value) {
         if let Some(mode) = ctx.get("mode").and_then(Value::as_str) {
             self.sidebar = mode == "sidebar";
+            self.agents_mode = mode == "agents";
         }
         if let Some(v) = ctx.get("active_wt") {
             self.active_wt = v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
@@ -113,6 +116,10 @@ struct Ws {
     /// 上次因为有东西变了而画的时刻。每秒走字的那次不算：不然正好撞上的变化要白等一轮
     changed_at: Option<Instant>,
     jumped: Option<(PathBuf, Instant)>,
+    /// 「代理管理」面板运行态（复用本进程 `SLOT_AGENTS`，不新增第 9 个进程）
+    agent_mgr: agents::AgentMgrState,
+    /// 最近一次已同步给主壳的显式默认代理，避免重复导航消息
+    last_synced_default: Option<Option<String>>,
 }
 
 impl Owner for Ws {
@@ -129,6 +136,15 @@ impl Owner for Ws {
             for p in paths {
                 self.look(cx, p)?;
             }
+        }
+        if let Some(prov) = self.acp_provider()
+            && let Some(p) = self.fleet.get(&prov)
+            && p.v1_1
+        {
+            self.sync_default_to_shell(cx, p.ext.default_backend.clone(), false)?;
+        }
+        if self.has_agents_view() && self.acp_provider().is_some() && !self.agent_mgr.loaded && !self.agent_mgr.loading {
+            self.load_catalog(cx)?;
         }
         self.changed(cx)
     }
@@ -153,6 +169,7 @@ impl Ws {
             return Ok(());
         }
         self.drawn = Some(Instant::now());
+        let acp_up = self.acp_provider().is_some();
         let b = Board::new(&self.fleet, &self.repos, &self.since, now_ms());
         let (counts, banner) = (b.counts(), self.fleet.banner(None));
         for (view, v) in &mut self.views {
@@ -165,7 +182,9 @@ impl Ws {
                 err: &f.err,
                 seq: v.form_seq,
             });
-            let tree = if v.sidebar {
+            let tree = if v.agents_mode {
+                agents::agents_page(&self.agent_mgr, acp_up, &banner)
+            } else if v.sidebar {
                 let items = b.sidebar_tree(&v.collapsed_repos, &v.collapsed_wts, v.active_wt.as_deref(), v.active_conv.as_deref());
                 ui::sidebar_page(&ui::SidebarPage {
                     banner: &banner,
@@ -721,6 +740,297 @@ impl Ws {
         )?;
         self.draw(cx)
     }
+    fn has_agents_view(&self) -> bool {
+        self.views.values().any(|v| v.agents_mode)
+    }
+
+    fn acp_provider(&self) -> Option<String> {
+        if self.fleet.up("finyard.acp") {
+            return Some("finyard.acp".to_string());
+        }
+        self.fleet
+            .provs
+            .iter()
+            .find(|(_, p)| p.up() && p.ext.provider.as_deref() == Some("acp"))
+            .map(|(k, _)| k.clone())
+    }
+
+    fn sync_default_to_shell(&mut self, cx: &Ctx<Ws>, def: Option<String>, force: bool) -> Result<(), Error> {
+        if !force && self.last_synced_default.as_ref() == Some(&def) {
+            return Ok(());
+        }
+        self.last_synced_default = Some(def.clone());
+        cx.navigate("default_backend_changed", json!({ "default_backend": def }))
+    }
+
+    fn apply_catalog_value(&mut self, cx: &Ctx<Ws>, val: &Value, force_sync: bool) -> Result<(), Error> {
+        let snap = agents::CatalogSnap::from_value(val);
+        let def = snap.default_backend.clone();
+        self.agent_mgr.snap = snap;
+        self.agent_mgr.loaded = true;
+        self.sync_default_to_shell(cx, def, force_sync)
+    }
+
+    fn load_catalog(&mut self, cx: &Ctx<Ws>) -> Result<(), Error> {
+        if self.agent_mgr.loading {
+            return Ok(());
+        }
+        let Some(prov) = self.acp_provider() else {
+            self.agent_mgr.loaded = false;
+            return self.draw(cx);
+        };
+        self.agent_mgr.loading = true;
+        cx.call_to_then(&prov, AGENT_CAP, "catalog", json!({}), move |m: &mut Ws, cx, r| {
+            m.agent_mgr.loading = false;
+            match r {
+                Ok(v) => {
+                    m.agent_mgr.err.clear();
+                    m.apply_catalog_value(cx, &v, false)?;
+                }
+                Err(e) => {
+                    m.agent_mgr.err = format!("读取代理目录失败：{}", why(&e));
+                }
+            }
+            m.draw(cx)
+        })?;
+        Ok(())
+    }
+
+    fn refresh_catalog(&mut self, cx: &Ctx<Ws>, fetch_registry: bool) -> Result<(), Error> {
+        if self.agent_mgr.refreshing {
+            return Ok(());
+        }
+        let Some(prov) = self.acp_provider() else {
+            self.agent_mgr.err = "finyard.acp 代理底座未运行，请前往设置检查插件状态。".into();
+            return self.draw(cx);
+        };
+        self.agent_mgr.refreshing = true;
+        self.agent_mgr.err.clear();
+        self.agent_mgr.notice = if fetch_registry {
+            "正在按需刷新官方 ACP 注册表…".into()
+        } else {
+            "正在离线重新探测登录 shell PATH…".into()
+        };
+        self.draw(cx)?;
+        cx.call_to_then_timeout(
+            &prov,
+            AGENT_CAP,
+            "refresh_catalog",
+            json!({ "fetch_registry": fetch_registry }),
+            Duration::from_secs(45),
+            move |m: &mut Ws, cx, r| {
+                m.agent_mgr.refreshing = false;
+                match r {
+                    Ok(v) => {
+                        if let Some(cat) = v.get("catalog") {
+                            m.apply_catalog_value(cx, cat, true)?;
+                        }
+                        if let Some(ferr) = v.get("fetch_error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            m.agent_mgr.notice.clear();
+                            m.agent_mgr.err = format!("刷新官方 ACP 注册表失败（已保留旧缓存）：{ferr}");
+                        } else {
+                            m.agent_mgr.err.clear();
+                            m.agent_mgr.notice = if fetch_registry {
+                                "官方 ACP 注册表缓存与本机探测均已刷新。".into()
+                            } else {
+                                "已完成本机 PATH 探测（纯离线，未联网）。".into()
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        m.agent_mgr.notice.clear();
+                        m.agent_mgr.err = format!("刷新代理目录失败：{}", why(&e));
+                    }
+                }
+                m.draw(cx)
+            },
+        )?;
+        Ok(())
+    }
+
+    fn request_install_backend(&mut self, cx: &Ctx<Ws>, view: u64, id: String, has_sha256: bool) -> Result<(), Error> {
+        if id.is_empty() || self.agent_mgr.installing.contains(&id) {
+            return Ok(());
+        }
+        if !has_sha256 {
+            let title = self.agent_mgr.snap.find(&id).map(|it| it.title.clone()).unwrap_or_else(|| id.clone());
+            let id_confirm = id.clone();
+            cx.confirm(
+                view,
+                &format!("无 SHA-256 校验和，仍要安装 {title}？"),
+                &format!("官方 ACP 注册表中 {title}（{id}）未提供 SHA-256 校验和，无法核验下载包完整性。\n请仅在信任来源时确认继续安装。"),
+                &["仍要安装", "取消"],
+                Some(0),
+                Some(1),
+                move |m: &mut Ws, cx, ans| {
+                    if ans == Answer::Button(0) {
+                        m.do_install_backend(cx, id_confirm, true)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            return Ok(());
+        }
+        self.do_install_backend(cx, id, false)
+    }
+
+    fn do_install_backend(&mut self, cx: &Ctx<Ws>, id: String, allow_unverified: bool) -> Result<(), Error> {
+        let Some(prov) = self.acp_provider() else {
+            self.agent_mgr.err = "finyard.acp 代理底座未运行，无法安装代理。".into();
+            return self.draw(cx);
+        };
+        if !self.agent_mgr.installing.insert(id.clone()) {
+            return Ok(());
+        }
+        self.agent_mgr.err.clear();
+        self.agent_mgr.notice = format!("正在下载并校验安装 {id}…");
+        self.draw(cx)?;
+        let id_done = id.clone();
+        cx.call_to_then_timeout(
+            &prov,
+            AGENT_CAP,
+            "install_backend",
+            json!({ "id": id, "allow_unverified": allow_unverified }),
+            Duration::from_secs(60),
+            move |m: &mut Ws, cx, r| {
+                m.agent_mgr.installing.remove(&id_done);
+                match r {
+                    Ok(v) => {
+                        if let Some(cat) = v.get("catalog") {
+                            m.apply_catalog_value(cx, cat, true)?;
+                        }
+                        m.agent_mgr.err.clear();
+                        m.agent_mgr.notice = format!("已安装代理 {id_done} 并即时热加载。");
+                    }
+                    Err(e) => {
+                        m.agent_mgr.notice.clear();
+                        m.agent_mgr.err = format!("安装 {id_done} 失败：{}", why(&e));
+                    }
+                }
+                m.draw(cx)
+            },
+        )?;
+        Ok(())
+    }
+
+    fn configure_backend(&mut self, cx: &Ctx<Ws>, args: Value, success_msg: String, close_form: bool) -> Result<(), Error> {
+        let Some(prov) = self.acp_provider() else {
+            self.agent_mgr.err = "finyard.acp 代理底座未运行，无法修改配置。".into();
+            if let Some(f) = self.agent_mgr.form.as_mut() {
+                f.err = self.agent_mgr.err.clone();
+                f.busy = false;
+            }
+            return self.draw(cx);
+        };
+        self.agent_mgr.configuring = true;
+        if close_form && let Some(f) = self.agent_mgr.form.as_mut() {
+            f.busy = true;
+            f.err.clear();
+        }
+        self.agent_mgr.err.clear();
+        self.draw(cx)?;
+        cx.call_to_then(&prov, AGENT_CAP, "configure_backend", args, move |m: &mut Ws, cx, r| {
+            m.agent_mgr.configuring = false;
+            match r {
+                Ok(v) => {
+                    if close_form {
+                        m.agent_mgr.form = None;
+                    }
+                    if let Some(cat) = v.get("catalog") {
+                        m.apply_catalog_value(cx, cat, true)?;
+                    } else {
+                        let def = v.get("default_backend").and_then(Value::as_str).map(str::to_string);
+                        m.sync_default_to_shell(cx, def, true)?;
+                    }
+                    let cleared = v.get("cleared_default").and_then(Value::as_bool).unwrap_or(false);
+                    m.agent_mgr.err.clear();
+                    m.agent_mgr.notice = if cleared {
+                        format!("{success_msg}（原默认代理已同步清空，请重新选择默认代理）")
+                    } else {
+                        success_msg
+                    };
+                }
+                Err(e) => {
+                    let msg = format!("保存代理配置失败：{}", why(&e));
+                    if let Some(f) = m.agent_mgr.form.as_mut() {
+                        f.busy = false;
+                        f.err = msg.clone();
+                    }
+                    m.agent_mgr.notice.clear();
+                    m.agent_mgr.err = msg;
+                }
+            }
+            m.draw(cx)
+        })?;
+        Ok(())
+    }
+
+    fn submit_custom_agent(&mut self, cx: &Ctx<Ws>, a: &[Value]) -> Result<(), Error> {
+        let (editing, fallback_id, existing_env_keys) = match &self.agent_mgr.form {
+            Some(f) => (f.editing, f.id.clone(), f.existing_env_keys.clone()),
+            None => (false, String::new(), Vec::new()),
+        };
+        let id_in = arg(a, 0);
+        let id_raw = if id_in.trim().is_empty() && editing { fallback_id.as_str() } else { id_in };
+        let name_raw = arg(a, 1);
+        let cmd_raw = arg(a, 2);
+        let args_raw = arg(a, 3);
+        let extra_raw = arg(a, 4);
+        let env_raw = arg(a, 5);
+
+        if let Some(f) = self.agent_mgr.form.as_mut() {
+            f.id = id_raw.to_string();
+            f.name = name_raw.to_string();
+            f.command = cmd_raw.to_string();
+            f.args = args_raw.to_string();
+            f.extra_args = extra_raw.to_string();
+            f.env_text = env_raw.to_string();
+        }
+
+        match agents::build_upsert_args(editing, id_raw, name_raw, cmd_raw, args_raw, extra_raw, env_raw, &existing_env_keys) {
+            Ok(payload) => {
+                let id_clean = payload["id"].as_str().unwrap_or(id_raw).to_string();
+                let msg = if editing {
+                    format!("已更新自定义代理 {id_clean} 并热重载。")
+                } else {
+                    format!("已添加自定义代理 {id_clean} 并热重载。")
+                };
+                self.configure_backend(cx, payload, msg, true)
+            }
+            Err(err_msg) => {
+                if let Some(f) = self.agent_mgr.form.as_mut() {
+                    f.err = err_msg.clone();
+                }
+                self.agent_mgr.err = err_msg;
+                self.draw(cx)
+            }
+        }
+    }
+
+    fn request_remove_custom(&mut self, cx: &Ctx<Ws>, view: u64, id: String) -> Result<(), Error> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let id_del = id.clone();
+        cx.confirm(
+            view,
+            &format!("删除自定义代理 {id}？"),
+            "删除后将从本地 agents.json 移除该自定义条目并即时热重载；若其为当前默认代理，默认代理会自动清空（运行中的旧会话不受影响）。",
+            &["删除", "取消"],
+            Some(0),
+            Some(1),
+            move |m: &mut Ws, cx, ans| {
+                if ans == Answer::Button(0) {
+                    let msg = format!("已删除自定义代理 {id_del}");
+                    m.configure_backend(cx, json!({ "op": "remove_custom", "id": id_del }), msg, false)
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
+        Ok(())
+    }
 }
 
 /// 这个路径不能用：磁盘上有了（断头的符号链接也算），或者正在建。
@@ -759,21 +1069,80 @@ fn main() {
             if let Some(ctx) = cx.view_context(view) {
                 v.apply_context(&ctx);
             }
+            let is_agents = v.agents_mode;
             m.views.insert(view, v);
             if let Some(t) = m.trouble.take() {
                 cx.notify(Level::Warn, &t)?;
             }
             fleet::start_all(m, cx)?;
-            // 关着的时候没问过 git：现在补上
-            m.refresh(cx)?;
-            m.draw(cx)
-        })
-        .on(HOST_CONTEXT_CB, |m, cx, view, a| {
-            if let (Some(ctx), Some(v)) = (a.first(), m.views.get_mut(&view)) {
-                v.apply_context(ctx);
+            if is_agents {
+                m.load_catalog(cx)?;
+            } else {
+                // 关着的时候没问过 git：现在补上
+                m.refresh(cx)?;
             }
             m.draw(cx)
         })
+        .on(HOST_CONTEXT_CB, |m, cx, view, a| {
+            let mut want_catalog = false;
+            if let (Some(ctx), Some(v)) = (a.first(), m.views.get_mut(&view)) {
+                v.apply_context(ctx);
+                if v.agents_mode && ctx.get("action").and_then(Value::as_str) == Some("refresh_view") {
+                    want_catalog = true;
+                }
+            }
+            if want_catalog {
+                m.load_catalog(cx)?;
+            }
+            m.draw(cx)
+        })
+        .on("ag-refresh-local", |m, cx, _, _| m.refresh_catalog(cx, false))
+        .on("ag-refresh-registry", |m, cx, _, _| m.refresh_catalog(cx, true))
+        .on("ag-set-default", |m, cx, _, a| {
+            let id_val = a.first().cloned().unwrap_or(Value::Null);
+            let msg = match id_val.as_str() {
+                Some(id) => format!("已将默认代理设为 {id}。"),
+                None => "已取消默认代理。".into(),
+            };
+            m.configure_backend(cx, json!({ "op": "set_default", "id": id_val }), msg, false)
+        })
+        .on("ag-set-enabled", |m, cx, _, a| {
+            let id = arg(a, 0).to_string();
+            let enabled = a.get(1).and_then(Value::as_bool).unwrap_or(true);
+            let msg = if enabled {
+                format!("已启用代理 {id}。")
+            } else {
+                format!("已停用代理 {id}。")
+            };
+            m.configure_backend(cx, json!({ "op": "set_enabled", "id": id, "enabled": enabled }), msg, false)
+        })
+        .on("ag-install", |m, cx, view, a| {
+            let id = arg(a, 0).to_string();
+            let has_sha256 = a.get(1).and_then(Value::as_bool).unwrap_or(false);
+            m.request_install_backend(cx, view, id, has_sha256)
+        })
+        .on("ag-form-open", |m, cx, _, _| {
+            m.agent_mgr.open_add_form();
+            m.draw(cx)
+        })
+        .on("ag-form-edit", |m, cx, _, a| {
+            m.agent_mgr.open_edit_form(arg(a, 0));
+            m.draw(cx)
+        })
+        .on("ag-form-close", |m, cx, _, _| {
+            m.agent_mgr.form = None;
+            m.draw(cx)
+        })
+        .on("ag-form-submit", |m, cx, _, a| m.submit_custom_agent(cx, a))
+        .on("ag-remove-custom", |m, cx, view, a| {
+            let id = arg(a, 0).to_string();
+            m.request_remove_custom(cx, view, id)
+        })
+        .on("ag-reg-expand", |m, cx, _, a| {
+            m.agent_mgr.registry_expanded = a.first().and_then(Value::as_bool).unwrap_or(!m.agent_mgr.registry_expanded);
+            m.draw(cx)
+        })
+        .on("ag-goto-plugins", |_, cx, _, _| cx.navigate("open_settings_plugins", json!({})))
         .on("sb-toggle-repo", |m, cx, view, a| {
             let root = arg(a, 0);
             if let Some(v) = m.views.get_mut(&view)

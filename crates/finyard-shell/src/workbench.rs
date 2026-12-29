@@ -177,12 +177,12 @@ impl MainView {
         }
     }
 
-    /// 当前主视图直接承载的声明式逻辑槽位（过渡页与常规设置由壳层原生绘制，返回 `None`）。
+    /// 当前主视图直接承载的声明式逻辑槽位（常规设置由壳层原生绘制，返回 `None`）。
     pub const fn stage_slot(self) -> Option<u64> {
         match self {
             MainView::WorkspaceChat => Some(SLOT_CHAT),
             MainView::NeedsQueue => Some(SLOT_NEEDS),
-            MainView::AgentManager => None,
+            MainView::AgentManager => Some(SLOT_AGENTS),
             MainView::Settings(SettingsTab::General) => None,
             MainView::Settings(SettingsTab::Plugins) => Some(SLOT_SETTINGS_PLUGINS),
             MainView::Settings(SettingsTab::Example) => Some(SLOT_SETTINGS_EXAMPLE),
@@ -380,13 +380,14 @@ pub fn extract_needs_badge(root: &Value) -> Option<u64> {
     None
 }
 
-/// 槽位对应的内置插件 ID（预留槽位 `SLOT_AGENTS` 暂返回 `None`）。
+/// 槽位对应的内置插件 ID（`SLOT_AGENTS` 复用 `finyard.workspaces` 声明式视图，不新增第 9 个进程）。
 pub const fn slot_plugin_id(slot: u64) -> Option<&'static str> {
     match slot {
         SLOT_SIDEBAR => Some(PLUGIN_WORKSPACES),
         SLOT_CHAT => Some(PLUGIN_CHAT),
         SLOT_NEEDS => Some(PLUGIN_NEEDS),
         SLOT_TERM => Some(PLUGIN_TERM),
+        SLOT_AGENTS => Some(PLUGIN_WORKSPACES),
         SLOT_SETTINGS_PLUGINS => Some(PLUGIN_MANAGER),
         SLOT_SETTINGS_EXAMPLE => Some(PLUGIN_EXAMPLE),
         s if s >= SLOT_TERM_BASE => Some(PLUGIN_TERM),
@@ -430,6 +431,8 @@ pub struct WorkbenchState {
     pub last_right_ratio: f32,
     /// 终端一旦打开过，后续切到 `Collapsed` 也保持已建标签槽位存活不杀伪终端进程。
     pub term_ever_opened: bool,
+    /// 「代理管理」是否已按需打开（复用 `finyard.workspaces` 的 `SLOT_AGENTS` 声明式视图）。
+    pub agents_opened: bool,
     /// 「设置 → 插件管理」是否已按需打开。
     pub settings_plugins_opened: bool,
     /// 「设置 → 示例与调试」是否已按需打开（仅点开时创建视图）。
@@ -452,6 +455,7 @@ impl Default for WorkbenchState {
             last_bottom_ratio: TERM_BOTTOM_DEFAULT_RATIO,
             last_right_ratio: TERM_RIGHT_DEFAULT_RATIO,
             term_ever_opened: false,
+            agents_opened: false,
             settings_plugins_opened: false,
             settings_example_opened: false,
             idle_stop_secs: IDLE_STOP_DEFAULT_SECS,
@@ -488,6 +492,7 @@ impl WorkbenchState {
                 _ => TERM_RIGHT_DEFAULT_RATIO,
             },
             term_ever_opened: saved.terminal_dock.is_open(),
+            agents_opened: saved.main_view == MainView::AgentManager,
             settings_plugins_opened: saved.main_view == MainView::Settings(SettingsTab::Plugins),
             settings_example_opened: saved.main_view == MainView::Settings(SettingsTab::Example),
             idle_stop_secs: normalize_idle_stop(saved.idle_stop_secs),
@@ -621,6 +626,7 @@ impl WorkbenchState {
 
     pub fn mark_view_opened(&mut self, view: MainView) {
         match view {
+            MainView::AgentManager => self.agents_opened = true,
             MainView::Settings(SettingsTab::Plugins) => self.settings_plugins_opened = true,
             MainView::Settings(SettingsTab::Example) => self.settings_example_opened = true,
             _ => {}
@@ -674,6 +680,9 @@ impl WorkbenchState {
             for tab in &grp.tabs {
                 map.insert(tab.slot, PLUGIN_TERM.to_string());
             }
+        }
+        if self.agents_opened || self.main_view == MainView::AgentManager {
+            map.insert(SLOT_AGENTS, PLUGIN_WORKSPACES.to_string());
         }
         if self.settings_plugins_opened || self.main_view == MainView::Settings(SettingsTab::Plugins) {
             map.insert(SLOT_SETTINGS_PLUGINS, PLUGIN_MANAGER.to_string());

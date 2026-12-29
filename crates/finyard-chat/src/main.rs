@@ -249,6 +249,10 @@ struct Chat {
     fleet: Fleet,
     /// 提供方的默认空闲时间（秒），新对话没选时显示它。`None` 是问过了、不知道
     idle_defaults: HashMap<String, Option<u64>>,
+    /// 壳层「设置 → 常规与回收」显式下发的目标空闲回收秒数（供 `finyard.acp` 尚未就绪时补发）
+    pending_idle_stop: Option<u64>,
+    /// 本次运行是否已将提供方持久化空闲策略回同步给壳层
+    idle_synced_from_provider: bool,
     /// 给每一份 `Conv` 编号
     next_gen: u64,
     convs: HashMap<Id, Conv>,
@@ -762,27 +766,89 @@ impl Chat {
         for id in convs {
             self.set_idle(cx, &id, None)?;
         }
-        let provs: BTreeSet<String> = self
-            .views
-            .values()
-            .filter(|v| v.mode == Mode::Conv(None))
-            .filter_map(|v| self.agent_of(v))
-            .map(|a| a.prov)
-            .filter(|p| !self.idle_defaults.contains_key(p) && can(&self.fleet, p))
-            .collect();
+        let want_all_provs = self.pending_idle_stop.is_some() || self.views.values().any(|v| v.workbench);
+        let provs: BTreeSet<String> = if want_all_provs {
+            self.fleet
+                .provs
+                .keys()
+                .filter(|p| !self.idle_defaults.contains_key(*p) && can(&self.fleet, p))
+                .cloned()
+                .collect()
+        } else {
+            self.views
+                .values()
+                .filter(|v| v.mode == Mode::Conv(None))
+                .filter_map(|v| self.agent_of(v))
+                .map(|a| a.prov)
+                .filter(|p| !self.idle_defaults.contains_key(p) && can(&self.fleet, p))
+                .collect()
+        };
         for prov in provs {
             self.idle_defaults.insert(prov.clone(), None);
             let ep = self.fleet.epoch(&prov);
-            cx.call_to_then(&prov.clone(), CAP, "set_policy", json!({}), move |m: &mut Chat, cx, r| {
+            let desired = self.pending_idle_stop;
+            let args = match desired {
+                Some(secs) => json!({ "idle_stop_secs": secs }),
+                None => json!({}),
+            };
+            cx.call_to_then(&prov.clone(), CAP, "set_policy", args, move |m: &mut Chat, cx, r| {
                 if m.fleet.epoch(&prov) != ep {
                     return Ok(());
                 }
                 match r {
-                    Ok(v) => drop(m.idle_defaults.insert(prov, v["idle_stop_secs"].as_u64())),
+                    Ok(v) => {
+                        let actual = v["idle_stop_secs"].as_u64();
+                        m.idle_defaults.insert(prov, actual);
+                        if let Some(secs) = actual
+                            && (desired.is_some() || !m.idle_synced_from_provider)
+                        {
+                            m.idle_synced_from_provider = true;
+                            let _ = cx.navigate("idle_policy_synced", json!({ "idle_stop_secs": secs }));
+                        }
+                    }
                     Err(e) => eprintln!("{prov}：问默认空闲多久停没成：{}", why(&e)),
                 }
                 m.render_all(cx)
             })?;
+        }
+        Ok(())
+    }
+
+    /// 将壳层「设置 → 常规与回收」选定的空闲回收时长热同步至所有支持 `idle_stop_cfg` 的代理提供方（如 `finyard.acp`）。
+    fn apply_global_idle_stop(&mut self, cx: &Ctx<Chat>, secs: u64) -> Result<(), Error> {
+        self.pending_idle_stop = Some(secs);
+        let provs: Vec<String> = self
+            .fleet
+            .provs
+            .keys()
+            .filter(|p| self.fleet.up(p) && self.fleet.caps(p).idle_stop_cfg)
+            .cloned()
+            .collect();
+        for prov in provs {
+            let ep = self.fleet.epoch(&prov);
+            cx.call_to_then(
+                &prov.clone(),
+                CAP,
+                "set_policy",
+                json!({ "idle_stop_secs": secs }),
+                move |m: &mut Chat, cx, r| {
+                    if m.fleet.epoch(&prov) != ep {
+                        return Ok(());
+                    }
+                    match r {
+                        Ok(v) => {
+                            let actual = v["idle_stop_secs"].as_u64();
+                            m.idle_defaults.insert(prov, actual);
+                            if let Some(actual_secs) = actual {
+                                m.idle_synced_from_provider = true;
+                                let _ = cx.navigate("idle_policy_synced", json!({ "idle_stop_secs": actual_secs }));
+                            }
+                        }
+                        Err(e) => cx.notify(Level::Error, &format!("更新全局空闲回收策略失败：{}", why(&e)))?,
+                    }
+                    m.render_all(cx)
+                },
+            )?;
         }
         Ok(())
     }
@@ -1358,6 +1424,12 @@ impl Chat {
                     }
                 }
                 self.gc(cx)?;
+            }
+            "set_idle_stop" => {
+                if let Some(secs) = ctx.get("idle_stop_secs").and_then(Value::as_u64) {
+                    self.apply_global_idle_stop(cx, secs)?;
+                }
+                return Ok(());
             }
             _ => {}
         }

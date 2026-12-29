@@ -508,7 +508,34 @@ fn configure_backend_persistence_and_hot_reload_without_interrupting_live_sessio
     assert_eq!(r_rm["cleared_default"], true);
     assert_eq!(r_rm["default_backend"], Value::Null);
 
-    // 设回 alpha 为默认，同步检验 watch 列表与 info 事件
+    // 先给 alpha 写入含密钥的环境变量，再编辑并传 preserve_env=true 但省略 env，验证原有密钥键被保留且回包不泄密值
+    h.ok(
+        "configure_backend",
+        json!({
+            "op": "upsert_custom",
+            "id": "alpha",
+            "name": "Alpha",
+            "command": fake(),
+            "args": ["--fake-state", dir.join("state"), "--fake-log", dir.join("fake.log")],
+            "env": { "CUSTOM_TOKEN": "secret-val" }
+        }),
+    );
+    let r_edit = h.ok(
+        "configure_backend",
+        json!({
+            "op": "upsert_custom",
+            "id": "alpha",
+            "name": "Alpha Renamed",
+            "command": fake(),
+            "args": ["--fake-state", dir.join("state"), "--fake-log", dir.join("fake.log")],
+            "preserve_env": true
+        }),
+    );
+    let alpha_item = r_edit["catalog"]["items"].as_array().unwrap().iter().find(|i| i["id"] == "alpha").unwrap();
+    assert_eq!(alpha_item["title"], "Alpha Renamed");
+    assert_eq!(alpha_item["custom"]["env_keys"], json!(["CUSTOM_TOKEN"]));
+    assert!(!r_edit.to_string().contains("secret-val"), "catalog 回包绝不能泄露密钥值");
+
     h.ok("configure_backend", json!({"op": "set_default", "id": "alpha"}));
     assert_eq!(watched.lock().unwrap().last().unwrap(), &vec!["alpha".to_string()]);
     let latest_info = h.wait(2000, "info 同步", || {
