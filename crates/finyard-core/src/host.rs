@@ -2043,6 +2043,7 @@ fn read_loop(g: &Arc<Gen>, out: OwnedFd) {
                             | "canvas_size"
                             | "clip"
                             | "close_guard"
+                            | "navigate"
                     ) =>
                 {
                     g.drops.unknown.fetch_add(1, Ordering::Relaxed);

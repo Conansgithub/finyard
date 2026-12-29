@@ -1,7 +1,7 @@
 //! 小库的运行部分：接管标准输入输出、握手、主循环、发消息前先查上限、`call`。
 
 use crate::chan;
-use crate::proto::{CallError, Level, Limits, ListOp, Outcome, PluginMsg, json_len, p2p, rows, short_ok};
+use crate::proto::{CallError, HOST_CONTEXT_CB, Level, Limits, ListOp, Outcome, PluginMsg, json_len, p2p, rows, short_ok};
 use crate::proto::{HostMsg, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -183,11 +183,12 @@ impl SubState {
 
 /// 别的线程在等的回包，连同经通道带来的描述符。
 type Answered = (Outcome, Option<OwnedFd>);
+type ViewMeta = (Option<String>, Option<Value>);
 
 struct Shared {
     out: SyncSender<Out>,
-    /// 开着的视图 → 它在哪一块分区（`view_open` 带的「布局号-分区号」，老的主程序不带）
-    views: Mutex<BTreeMap<u64, Option<String>>>,
+    /// 开着的视图 → (`pane`, 初始 `context`)
+    views: Mutex<BTreeMap<u64, ViewMeta>>,
     /// 别的线程在等的 `call`。读到输入结束后是 `None`，新来的 `call` 当场返回 `Closed`。
     /// 回包经通道来的（转交连接），连同带来的描述符一起交过去。
     calls: Mutex<Option<HashMap<u64, mpsc::Sender<Answered>>>>,
@@ -360,7 +361,21 @@ impl Sender {
     /// 这个视图在哪一块分区：「布局号-分区号」。同一块分区换了插件、再换回来，号不变；
     /// 布局坏了重建以后布局号换了，当成新分区。视图没开、老的主程序没带：`None`（当成「不记这一块」）。
     pub fn pane_of(&self, view: u64) -> Option<String> {
-        self.inner.views.lock().unwrap().get(&view).cloned().flatten()
+        self.inner.views.lock().unwrap().get(&view).and_then(|(p, _)| p.clone())
+    }
+
+    /// 视图打开时壳层随 `view_open` 下发的初始上下文。老的主程序或未附带时为 `None`。
+    pub fn view_context(&self, view: u64) -> Option<Value> {
+        self.inner.views.lock().unwrap().get(&view).and_then(|(_, c)| c.clone())
+    }
+
+    /// 向工作台壳层发送定向导航事件（如侧栏选中工作区、打开会话、在工作区新建对话）。
+    pub fn navigate(&self, action: &str, payload: impl Serialize) -> Result<(), Error> {
+        let payload = to_value(payload)?;
+        self.send(&PluginMsg::Navigate {
+            action: action.into(),
+            payload,
+        })
     }
 
     /// 设属性（C4）。
@@ -1319,8 +1334,8 @@ impl<S> App<S> {
         let r = match m {
             HostMsg::Bye => return false,
             HostMsg::Ping { n } => cx.send(&PluginMsg::Pong { n }),
-            HostMsg::ViewOpen { view, w, h, pane } => {
-                cx.inner.views.lock().unwrap().insert(view, pane);
+            HostMsg::ViewOpen { view, w, h, pane, context } => {
+                cx.inner.views.lock().unwrap().insert(view, (pane, context));
                 let r = on_open.as_mut().map_or(Ok(()), |f| f(s, cx, view, w, h));
                 r.and(cx.send(&PluginMsg::ViewReady { view }))
             }
@@ -1331,6 +1346,7 @@ impl<S> App<S> {
             }
             HostMsg::Cb { view, name, args } => match callbacks.get_mut(&name) {
                 Some(f) => f(s, cx, view, &args),
+                None if name == HOST_CONTEXT_CB => Ok(()),
                 None => {
                     eprintln!("finyard-plugin：没有处理函数的回调 {name}");
                     Ok(())

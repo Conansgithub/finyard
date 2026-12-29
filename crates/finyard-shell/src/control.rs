@@ -12,7 +12,7 @@ use serde_json::Value as J;
 
 use crate::layout::{Divider, Rect};
 use crate::notice::{NoticeItem, SHOWN};
-use crate::workbench::{MainView, SidebarState, TERM_BOTTOM_DEFAULT_RATIO, TERM_RIGHT_DEFAULT_RATIO, TerminalDock};
+use crate::workbench::{ActiveContext, MainView, SidebarState, TERM_BOTTOM_DEFAULT_RATIO, TERM_RIGHT_DEFAULT_RATIO, TerminalDock};
 
 /// 工作台侧边栏控制动作。
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +21,14 @@ pub enum SidebarAction {
     Show,
     Hide,
     Width(f32),
+}
+
+/// 多标签终端控制动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermTabAction {
+    New,
+    Switch(u64),
+    Close(u64),
 }
 
 /// 解析后的控制协议命令。
@@ -38,6 +46,10 @@ pub enum ControlCommand {
     WbView(MainView),
     WbTerm(TerminalDock),
     WbSidebar(SidebarAction),
+    WbContext,
+    WbSelectWorkspace(ActiveContext),
+    WbTermTab(TermTabAction),
+    WbCanvasMetrics,
     Panic,
     Status,
     Type(String),
@@ -144,6 +156,45 @@ pub fn parse_command(line: &str) -> Result<ControlCommand, String> {
                 }
             };
             ControlCommand::WbSidebar(action)
+        }
+        "wb_context" => ControlCommand::WbContext,
+        "wb_canvas_metrics" => ControlCommand::WbCanvasMetrics,
+        "wb_select_workspace" => {
+            let rest = line
+                .split_once(' ')
+                .map(|x| x.1.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or("缺工作区参数（JSON 或 wt_id [cwd] [branch] [repo_root]）")?;
+            let ctx = if rest.starts_with('{') {
+                serde_json::from_str::<ActiveContext>(rest).map_err(|e| format!("wb_select_workspace JSON 解析失败：{e}"))?
+            } else {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let opt = |i: usize| parts.get(i).copied().filter(|s| !s.is_empty() && *s != "-").map(str::to_string);
+                ActiveContext {
+                    wt_id: opt(0),
+                    cwd: opt(1),
+                    branch: opt(2),
+                    repo_root: opt(3),
+                    conv: None,
+                    active_agent: None,
+                }
+            };
+            ControlCommand::WbSelectWorkspace(ctx)
+        }
+        "wb_term_tab" => {
+            let arg = w.get(1).copied().ok_or("缺终端标签动作（new|switch:<slot>|close:<slot>）")?;
+            let act = if arg == "new" {
+                TermTabAction::New
+            } else if let Some(s) = arg.strip_prefix("switch:") {
+                let slot = s.parse::<u64>().map_err(|_| format!("槽位号不对：{s}"))?;
+                TermTabAction::Switch(slot)
+            } else if let Some(s) = arg.strip_prefix("close:") {
+                let slot = s.parse::<u64>().map_err(|_| format!("槽位号不对：{s}"))?;
+                TermTabAction::Close(slot)
+            } else {
+                return Err(format!("不认识的终端标签动作：{arg}"));
+            };
+            ControlCommand::WbTermTab(act)
         }
         "panic" => ControlCommand::Panic,
         "status" => ControlCommand::Status,
@@ -320,6 +371,28 @@ mod tests {
         assert_eq!(parse_command("wb_term collapsed").unwrap(), ControlCommand::WbTerm(TerminalDock::Collapsed));
         assert_eq!(parse_command("wb_sidebar toggle").unwrap(), ControlCommand::WbSidebar(SidebarAction::Toggle));
         assert_eq!(parse_command("wb_sidebar 320").unwrap(), ControlCommand::WbSidebar(SidebarAction::Width(320.0)));
+        assert_eq!(parse_command("wb_context").unwrap(), ControlCommand::WbContext);
+        assert_eq!(parse_command("wb_canvas_metrics").unwrap(), ControlCommand::WbCanvasMetrics);
+        assert_eq!(parse_command("wb_term_tab new").unwrap(), ControlCommand::WbTermTab(TermTabAction::New));
+        assert_eq!(
+            parse_command("wb_term_tab switch:101").unwrap(),
+            ControlCommand::WbTermTab(TermTabAction::Switch(101))
+        );
+        assert_eq!(
+            parse_command("wb_term_tab close:102").unwrap(),
+            ControlCommand::WbTermTab(TermTabAction::Close(102))
+        );
+        assert_eq!(
+            parse_command("wb_select_workspace wt-a /tmp/a main /tmp/repo").unwrap(),
+            ControlCommand::WbSelectWorkspace(ActiveContext {
+                repo_root: Some("/tmp/repo".into()),
+                wt_id: Some("wt-a".into()),
+                cwd: Some("/tmp/a".into()),
+                branch: Some("main".into()),
+                conv: None,
+                active_agent: None,
+            })
+        );
         assert!(parse_command("unknown_cmd").is_err());
     }
 

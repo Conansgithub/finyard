@@ -30,8 +30,37 @@ pub const SLOT_AGENTS: u64 = 5;
 pub const SLOT_SETTINGS_PLUGINS: u64 = 6;
 /// 收拢在「设置 → 示例与调试」中的 `finyard.example`（仅点开时按需打开）。
 pub const SLOT_SETTINGS_EXAMPLE: u64 = 7;
-/// 预留给 W3 按工作区扩展多终端标签的槽位起始编号。
+/// 按工作区扩展多终端标签的槽位起始编号（每个新建标签从 100 递增分配）。
 pub const SLOT_TERM_BASE: u64 = 100;
+/// 尚未绑定具体工作区时的默认终端标签组键。
+pub const DEFAULT_TERM_GROUP: &str = "__default__";
+
+/// 单个终端标签的元数据（槽位号、标签名、绑定目录）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermTab {
+    pub slot: u64,
+    pub title: String,
+    pub cwd: Option<String>,
+}
+
+/// 单个工作区（按 `wt_id` 隔离）的终端标签组。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeTermGroup {
+    pub tabs: Vec<TermTab>,
+    pub active: usize,
+    #[serde(default)]
+    pub next_label: usize,
+}
+
+impl WorktreeTermGroup {
+    pub fn active_tab(&self) -> Option<&TermTab> {
+        self.tabs.get(self.active).or_else(|| self.tabs.first())
+    }
+
+    pub fn active_slot(&self) -> Option<u64> {
+        self.active_tab().map(|t| t.slot)
+    }
+}
 
 pub const PLUGIN_WORKSPACES: &str = "finyard.workspaces";
 pub const PLUGIN_CHAT: &str = "finyard.chat";
@@ -360,6 +389,7 @@ pub const fn slot_plugin_id(slot: u64) -> Option<&'static str> {
         SLOT_TERM => Some(PLUGIN_TERM),
         SLOT_SETTINGS_PLUGINS => Some(PLUGIN_MANAGER),
         SLOT_SETTINGS_EXAMPLE => Some(PLUGIN_EXAMPLE),
+        s if s >= SLOT_TERM_BASE => Some(PLUGIN_TERM),
         _ => None,
     }
 }
@@ -391,10 +421,14 @@ pub struct WorkbenchState {
     pub terminal_dock: TerminalDock,
     pub sidebar: SidebarState,
     pub context: ActiveContext,
+    /// 按工作区 `wt_id` 隔离的多终端标签组（无激活工作区时键为 `DEFAULT_TERM_GROUP`）。
+    pub worktree_terms: BTreeMap<String, WorktreeTermGroup>,
+    /// 下一个分配给新建终端标签的槽位号（从 `SLOT_TERM_BASE = 100` 递增）。
+    pub next_term_slot: u64,
     /// 记录最近一次展开终端时使用的比例，供再次展开或切位复用。
     pub last_bottom_ratio: f32,
     pub last_right_ratio: f32,
-    /// 终端一旦打开过，后续切到 `Collapsed` 也保持 `SLOT_TERM` 存活不杀伪终端进程。
+    /// 终端一旦打开过，后续切到 `Collapsed` 也保持已建标签槽位存活不杀伪终端进程。
     pub term_ever_opened: bool,
     /// 「设置 → 插件管理」是否已按需打开。
     pub settings_plugins_opened: bool,
@@ -413,6 +447,8 @@ impl Default for WorkbenchState {
             terminal_dock: TerminalDock::Collapsed,
             sidebar: SidebarState::default(),
             context: ActiveContext::default(),
+            worktree_terms: BTreeMap::new(),
+            next_term_slot: SLOT_TERM_BASE,
             last_bottom_ratio: TERM_BOTTOM_DEFAULT_RATIO,
             last_right_ratio: TERM_RIGHT_DEFAULT_RATIO,
             term_ever_opened: false,
@@ -425,6 +461,11 @@ impl Default for WorkbenchState {
 }
 
 impl WorkbenchState {
+    /// 判断某逻辑槽位是否属于终端槽位（含兼容槽位 `SLOT_TERM` 与多标签槽位 `SLOT_TERM_BASE..`）。
+    pub const fn is_term_slot(slot: u64) -> bool {
+        slot == SLOT_TERM || slot >= SLOT_TERM_BASE
+    }
+
     /// 从持久化快照构造运行态，自动按需标记已激活槽位。
     pub fn from_saved(saved: &WorkbenchSaved) -> Self {
         let mut st = Self {
@@ -436,6 +477,8 @@ impl WorkbenchState {
                 pending_needs_count: 0,
             },
             context: ActiveContext::default(),
+            worktree_terms: BTreeMap::new(),
+            next_term_slot: SLOT_TERM_BASE,
             last_bottom_ratio: match saved.terminal_dock {
                 TerminalDock::BottomDrawer { ratio } => TerminalDock::clamp_ratio(ratio, TERM_BOTTOM_DEFAULT_RATIO),
                 _ => TERM_BOTTOM_DEFAULT_RATIO,
@@ -450,8 +493,130 @@ impl WorkbenchState {
             idle_stop_secs: normalize_idle_stop(saved.idle_stop_secs),
             default_backend: None,
         };
+        if st.terminal_dock.is_open() {
+            st.ensure_active_term_tab();
+        }
         st.mark_view_opened(saved.main_view);
         st
+    }
+
+    /// 当前激活工作区对应的终端标签组键。
+    pub fn active_term_group_key(&self) -> String {
+        self.context
+            .wt_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TERM_GROUP)
+            .to_string()
+    }
+
+    pub fn active_term_group(&self) -> Option<&WorktreeTermGroup> {
+        let key = self.active_term_group_key();
+        self.worktree_terms.get(&key)
+    }
+
+    /// 当前工作区组的活跃终端标签（如有）。
+    pub fn active_term_tab(&self) -> Option<&TermTab> {
+        self.active_term_group().and_then(WorktreeTermGroup::active_tab)
+    }
+
+    /// 当前工作区组的活跃终端槽位号（如有）。
+    pub fn active_term_slot(&self) -> Option<u64> {
+        self.active_term_tab().map(|t| t.slot)
+    }
+
+    /// 查找指定槽位号对应的 `(group_key, TermTab)`。
+    pub fn term_tab_info(&self, slot: u64) -> Option<(&str, &TermTab)> {
+        for (key, grp) in &self.worktree_terms {
+            if let Some(tab) = grp.tabs.iter().find(|t| t.slot == slot) {
+                return Some((key.as_str(), tab));
+            }
+        }
+        None
+    }
+
+    /// 列出全部工作区中所有保活的终端槽位号。
+    pub fn all_term_slots(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for grp in self.worktree_terms.values() {
+            for tab in &grp.tabs {
+                out.push(tab.slot);
+            }
+        }
+        out
+    }
+
+    /// 确保当前工作区组至少有 1 个终端标签；若为空则自动新建并绑定当前 `context.cwd`。
+    pub fn ensure_active_term_tab(&mut self) -> u64 {
+        let key = self.active_term_group_key();
+        if let Some(slot) = self.worktree_terms.get(&key).and_then(WorktreeTermGroup::active_slot) {
+            self.term_ever_opened = true;
+            return slot;
+        }
+        self.open_term_tab(None).slot
+    }
+
+    /// 在当前工作区组新建一个同目录终端标签，切换到新标签并返回其描述。
+    pub fn open_term_tab(&mut self, cwd: Option<String>) -> TermTab {
+        let key = self.active_term_group_key();
+        let slot = self.next_term_slot;
+        self.next_term_slot = self.next_term_slot.saturating_add(1);
+        let bound_cwd = cwd.or_else(|| self.context.cwd.clone());
+        let grp = self.worktree_terms.entry(key).or_default();
+        grp.next_label += 1;
+        let title = format!("终端 {}", grp.next_label);
+        let tab = TermTab { slot, title, cwd: bound_cwd };
+        grp.tabs.push(tab.clone());
+        grp.active = grp.tabs.len() - 1;
+        self.term_ever_opened = true;
+        tab
+    }
+
+    /// 在当前工作区组（或跨组定位）切换到指定终端标签槽位。
+    pub fn switch_term_tab(&mut self, slot: u64) -> bool {
+        let key = self.active_term_group_key();
+        if let Some(grp) = self.worktree_terms.get_mut(&key)
+            && let Some(idx) = grp.tabs.iter().position(|t| t.slot == slot)
+        {
+            grp.active = idx;
+            return true;
+        }
+        for grp in self.worktree_terms.values_mut() {
+            if let Some(idx) = grp.tabs.iter().position(|t| t.slot == slot) {
+                grp.active = idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 在关闭确认通过后移除指定终端标签；返回 `(所属组键, 被删标签)`。
+    pub fn remove_term_tab(&mut self, slot: u64) -> Option<(String, TermTab)> {
+        let mut hit_key = None;
+        for (key, grp) in &self.worktree_terms {
+            if grp.tabs.iter().any(|t| t.slot == slot) {
+                hit_key = Some(key.clone());
+                break;
+            }
+        }
+        let key = hit_key?;
+        let grp = self.worktree_terms.get_mut(&key)?;
+        let pos = grp.tabs.iter().position(|t| t.slot == slot)?;
+        let removed = grp.tabs.remove(pos);
+        if grp.tabs.is_empty() {
+            grp.active = 0;
+        } else if grp.active >= grp.tabs.len() {
+            grp.active = grp.tabs.len() - 1;
+        }
+        Some((key, removed))
+    }
+
+    /// 切换当前工作区上下文：若终端已展开，自动切换到目标工作区的终端标签组（其余工作区终端后台保活）。
+    pub fn select_context(&mut self, ctx: ActiveContext) {
+        self.context = ctx;
+        if self.terminal_dock.is_open() {
+            self.ensure_active_term_tab();
+        }
     }
 
     pub fn mark_view_opened(&mut self, view: MainView) {
@@ -473,11 +638,11 @@ impl WorkbenchState {
             TerminalDock::Collapsed => {}
             TerminalDock::BottomDrawer { ratio } => {
                 self.last_bottom_ratio = ratio;
-                self.term_ever_opened = true;
+                self.ensure_active_term_tab();
             }
             TerminalDock::RightSplit { ratio } => {
                 self.last_right_ratio = ratio;
-                self.term_ever_opened = true;
+                self.ensure_active_term_tab();
             }
         }
         self.terminal_dock = clamped;
@@ -495,18 +660,20 @@ impl WorkbenchState {
         self.sidebar.collapsed = collapsed;
     }
 
-    /// 计算当前应当由 `ShellEngine::panes` 维护的活跃逻辑槽位表（包含常驻后台与保活终端）。
+    /// 计算当前应当由 `ShellEngine::panes` 维护的活跃逻辑槽位表（包含常驻后台与全部工作区保活终端）。
     ///
     /// - 首次启动默认打开：`SLOT_SIDEBAR`（工作区树）、`SLOT_CHAT`（主对话流）、`SLOT_NEEDS`（后台红点监听）；
     /// - 绝不默认打开 `finyard.manager` 或 `finyard.example`；
-    /// - 终端一旦打开过，切回 `Collapsed` 仍保留 `SLOT_TERM`，绝不杀死运行中的伪终端进程。
+    /// - 按工作区隔离的所有已开终端标签槽位（`SLOT_TERM_BASE..`）均保留在集合中，切换工作区或收起终端不发 `ViewClose`、不杀 PTY。
     pub fn desired_slots(&self) -> BTreeMap<u64, String> {
         let mut map = BTreeMap::new();
         map.insert(SLOT_SIDEBAR, PLUGIN_WORKSPACES.to_string());
         map.insert(SLOT_CHAT, PLUGIN_CHAT.to_string());
         map.insert(SLOT_NEEDS, PLUGIN_NEEDS.to_string());
-        if self.term_ever_opened || self.terminal_dock.is_open() {
-            map.insert(SLOT_TERM, PLUGIN_TERM.to_string());
+        for grp in self.worktree_terms.values() {
+            for tab in &grp.tabs {
+                map.insert(tab.slot, PLUGIN_TERM.to_string());
+            }
         }
         if self.settings_plugins_opened || self.main_view == MainView::Settings(SettingsTab::Plugins) {
             map.insert(SLOT_SETTINGS_PLUGINS, PLUGIN_MANAGER.to_string());
@@ -681,8 +848,8 @@ impl WorkbenchState {
             };
             visible_slots.push((stage_slot, slot_rect));
         }
-        if let Some(tc) = term_content_rect {
-            visible_slots.push((SLOT_TERM, tc));
+        if let (Some(tc), Some(active_term)) = (term_content_rect, self.active_term_slot()) {
+            visible_slots.push((active_term, tc));
         }
 
         WorkbenchLayout {
@@ -968,17 +1135,76 @@ mod tests {
         let mut st = WorkbenchState::default();
         st.set_terminal_dock(TerminalDock::BottomDrawer { ratio: 0.95 });
         assert_eq!(st.terminal_dock, TerminalDock::BottomDrawer { ratio: TERM_RATIO_MAX });
-        assert!(st.desired_slots().contains_key(&SLOT_TERM));
+        let first_slot = st.active_term_slot().expect("首开终端应自动分配标签槽位");
+        assert_eq!(first_slot, SLOT_TERM_BASE);
+        assert!(st.desired_slots().contains_key(&first_slot));
 
         st.set_terminal_dock(TerminalDock::RightSplit { ratio: 0.05 });
         assert_eq!(st.terminal_dock, TerminalDock::RightSplit { ratio: TERM_RATIO_MIN });
 
-        // 收起后 SLOT_TERM 继续保活在 desired_slots 中，但不进入 visible_slots
+        // 收起后已建终端标签继续保活在 desired_slots 中，但不进入 visible_slots
         st.set_terminal_dock(TerminalDock::Collapsed);
-        assert!(st.desired_slots().contains_key(&SLOT_TERM));
+        assert!(st.desired_slots().contains_key(&first_slot));
         let lay = st.arrange((1440.0, 810.0));
         assert!(lay.term_rect.is_none());
-        assert!(!lay.visible_slots.iter().any(|(id, _)| *id == SLOT_TERM));
+        assert!(!lay.visible_slots.iter().any(|(id, _)| *id == first_slot));
+    }
+
+    #[test]
+    fn per_worktree_terminal_groups_isolate_and_preserve_tabs() {
+        let mut st = WorkbenchState::default();
+        // 选中工作区 A 并展开终端 -> 槽位 100
+        st.select_context(ActiveContext {
+            repo_root: Some("/tmp/repo".into()),
+            wt_id: Some("wt-a".into()),
+            cwd: Some("/tmp/repo".into()),
+            branch: Some("main".into()),
+            ..Default::default()
+        });
+        st.set_terminal_dock(TerminalDock::BottomDrawer { ratio: 0.35 });
+        let a1 = st.active_term_slot().unwrap();
+        assert_eq!(a1, SLOT_TERM_BASE);
+        let a2 = st.open_term_tab(None).slot;
+        assert_eq!(a2, SLOT_TERM_BASE + 1);
+        assert_eq!(st.active_term_slot(), Some(a2));
+        assert_eq!(st.term_tab_info(a2).unwrap().1.cwd.as_deref(), Some("/tmp/repo"));
+
+        // 切到工作区 B -> 自动切到 B 的标签组（槽位 102），工作区 A 的两个槽位后台保活
+        st.select_context(ActiveContext {
+            repo_root: Some("/tmp/repo".into()),
+            wt_id: Some("wt-b".into()),
+            cwd: Some("/tmp/repo-b".into()),
+            branch: Some("feat/b".into()),
+            ..Default::default()
+        });
+        let b1 = st.active_term_slot().unwrap();
+        assert_eq!(b1, SLOT_TERM_BASE + 2);
+        assert_eq!(st.term_tab_info(b1).unwrap().1.cwd.as_deref(), Some("/tmp/repo-b"));
+
+        let desired = st.desired_slots();
+        assert!(desired.contains_key(&a1) && desired.contains_key(&a2) && desired.contains_key(&b1));
+
+        // 仅当前工作区 B 的活跃标签进入 visible_slots
+        let lay = st.arrange((1440.0, 810.0));
+        assert!(lay.visible_slots.iter().any(|(id, _)| *id == b1));
+        assert!(!lay.visible_slots.iter().any(|(id, _)| *id == a1 || *id == a2));
+
+        // 切回工作区 A -> 自动恢复 A 原先激活的标签 a2
+        st.select_context(ActiveContext {
+            repo_root: Some("/tmp/repo".into()),
+            wt_id: Some("wt-a".into()),
+            cwd: Some("/tmp/repo".into()),
+            branch: Some("main".into()),
+            ..Default::default()
+        });
+        assert_eq!(st.active_term_slot(), Some(a2));
+        assert!(st.switch_term_tab(a1));
+        assert_eq!(st.active_term_slot(), Some(a1));
+
+        // 移除标签后自动回退到剩余标签
+        let removed = st.remove_term_tab(a1).unwrap();
+        assert_eq!(removed.0, "wt-a");
+        assert_eq!(st.active_term_slot(), Some(a2));
     }
 
     #[test]
@@ -1015,11 +1241,12 @@ mod tests {
 
         // 底抽屉终端
         st.set_terminal_dock(TerminalDock::BottomDrawer { ratio: 0.35 });
+        let term_slot = st.active_term_slot().unwrap();
         let l1 = st.arrange((1440.0, 810.0));
         assert!(l1.term_rect.is_some());
         assert!(!l1.term_divider.unwrap().lr);
         assert_eq!(l1.visible_slots.len(), 3);
-        assert_eq!(l1.visible_slots[2].0, SLOT_TERM);
+        assert_eq!(l1.visible_slots[2].0, term_slot);
         assert!(l1.stage_rect.h >= STAGE_MIN_H);
         assert!(l1.term_rect.unwrap().h >= TERM_MIN_H);
 
@@ -1032,7 +1259,7 @@ mod tests {
         assert!(l2.term_divider.unwrap().lr);
         assert_eq!(l2.visible_slots.len(), 2);
         assert_eq!(l2.visible_slots[0].0, SLOT_CHAT);
-        assert_eq!(l2.visible_slots[1].0, SLOT_TERM);
+        assert_eq!(l2.visible_slots[1].0, term_slot);
     }
 
     #[test]

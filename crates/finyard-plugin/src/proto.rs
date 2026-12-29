@@ -6,6 +6,9 @@ use serde_json::{Map, Value};
 /// 协议版本（C2）。只加可选字段不改它；改了已有字段的意思才加一。
 pub const PROTOCOL: u32 = 1;
 
+/// 壳层向已打开视图下发最新工作台上下文时约定的保留回调名（经 `HostMsg::Cb` 传递）。
+pub const HOST_CONTEXT_CB: &str = "_host_context";
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
@@ -93,6 +96,9 @@ pub enum HostMsg {
         /// 「布局号-分区号」。老的主程序不带
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane: Option<String>,
+        /// 工作台壳层下发的初始上下文（如侧栏模式、工作台模式、终端绑定目录等）。老的主程序不带
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Value>,
     },
     ViewResize {
         view: u64,
@@ -353,6 +359,12 @@ pub enum PluginMsg {
         state: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unknown: bool,
+    },
+    /// 插件请求工作台壳层执行定向导航（如选中工作区、打开会话、新建对话、跳代理管理）。
+    Navigate {
+        action: String,
+        #[serde(default)]
+        payload: Value,
     },
 }
 

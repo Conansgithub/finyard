@@ -12,8 +12,8 @@ use finyard_core::home::SetAside;
 use finyard_core::host::{self, Request};
 use finyard_core::log::log;
 use finyard_core::plugins::{Action, Event};
-use finyard_core::proto::{HostMsg, Level, Limits, ListOp, PluginMsg};
-use serde_json::Value as J;
+use finyard_core::proto::{HOST_CONTEXT_CB, HostMsg, Level, Limits, ListOp, PluginMsg};
+use serde_json::{Value as J, json};
 
 use crate::canvas::{self, BoardState, GeomAction, PixelStrip, Place};
 use crate::closing::{ClosingAction, ClosingManager, Opened, Target};
@@ -25,8 +25,8 @@ use crate::session::CoreSession;
 use crate::theme::{self, Theme};
 use crate::wire::{self, BUDGET, BUSY_FOR, ErrNote, OpenArrivalInfo, PUMP_BUSY, PUMP_EVERY, PaneVisual, PluginRegistry, TICK_EVERY, Warned};
 use crate::workbench::{
-    self, ActiveContext, AgentSummary, MainView, SIDEBAR_MIN_WIDTH, SLOT_CHAT, SLOT_NEEDS, SLOT_SIDEBAR, SLOT_TERM, TerminalDock, WorkbenchLayout,
-    WorkbenchSaved, WorkbenchState,
+    self, ActiveContext, AgentSummary, MainView, PLUGIN_CHAT, PLUGIN_WORKSPACES, SIDEBAR_MIN_WIDTH, SLOT_CHAT, SLOT_NEEDS, SLOT_SIDEBAR,
+    TERM_BOTTOM_DEFAULT_RATIO, TerminalDock, WorkbenchLayout, WorkbenchSaved, WorkbenchState,
 };
 
 /// 壳层统一输入命令：界面回调与外部控制协议共用。
@@ -62,6 +62,10 @@ pub enum ShellCommand {
     UpdateNeedsCount(u64),
     SetIdleStopSecs(u64),
     SetDefaultBackend(Option<String>),
+    // W3 按工作区隔离的多标签终端命令
+    OpenTerminalTab,
+    SwitchTerminalTab(u64),
+    CloseTerminalTab(u64),
 }
 
 /// 画布像素条带帧交付载荷（供 GPUI 将 RGBA/BGRA 像素上传到对应纹理）。
@@ -304,9 +308,9 @@ impl<S: CoreSession> ShellEngine<S> {
             if let Some((_, r)) = lay.visible_slots.iter().find(|(id, _)| *id == pane) {
                 return (r.w.max(0.0).round() as u32, r.h.max(0.0).round() as u32);
             }
-            // 后台常驻或已折叠保活的槽位（如 SLOT_NEEDS、收起的 SLOT_TERM）返回非零兜底尺寸，
+            // 后台常驻或已折叠保活的槽位（如 SLOT_NEEDS、隐藏工作区终端槽位）返回非零兜底尺寸，
             // 防止插件收到 0x0 尺寸而停摆。
-            if pane == SLOT_TERM {
+            if WorkbenchState::is_term_slot(pane) {
                 return (lay.stage_rect.w.max(320.0).round() as u32, 260);
             }
             return (lay.stage_rect.w.max(320.0).round() as u32, lay.stage_rect.h.max(240.0).round() as u32);
@@ -370,12 +374,158 @@ impl<S: CoreSession> ShellEngine<S> {
             return;
         }
         let desired = self.workbench.desired_slots();
+        self.panes.retain(|slot, _| desired.contains_key(slot));
         for (slot, pid) in desired {
             self.panes.entry(slot).or_insert(pid);
         }
         self.sync_views(sink);
         self.note_resizes(sink);
         sink.on_layout_changed();
+    }
+
+    fn sidebar_context_json(&self) -> J {
+        json!({
+            "mode": "sidebar",
+            "active_wt": self.workbench.context.wt_id,
+            "active_conv": self.workbench.context.conv,
+            "cwd": self.workbench.context.cwd,
+        })
+    }
+
+    fn chat_context_json(&self, action: &str, provider_conv: Option<(&str, &str)>) -> J {
+        let mut obj = json!({
+            "mode": "workbench",
+            "action": action,
+            "repo_root": self.workbench.context.repo_root,
+            "wt_id": self.workbench.context.wt_id,
+            "cwd": self.workbench.context.cwd,
+            "branch": self.workbench.context.branch,
+            "conv": self.workbench.context.conv,
+            "active_agent": self.workbench.context.active_agent,
+        });
+        if let Some((provider, conv)) = provider_conv {
+            obj["provider"] = json!(provider);
+            obj["conv_id"] = json!(conv);
+        }
+        obj
+    }
+
+    fn initial_view_context(&self, pane: u64) -> Option<J> {
+        if !self.workbench_mode {
+            return None;
+        }
+        if pane == SLOT_SIDEBAR {
+            return Some(self.sidebar_context_json());
+        }
+        if pane == SLOT_CHAT {
+            return Some(self.chat_context_json("init", None));
+        }
+        if WorkbenchState::is_term_slot(pane) {
+            let (group_key, cwd) = self
+                .workbench
+                .term_tab_info(pane)
+                .map(|(k, tab)| (k.to_string(), tab.cwd.clone()))
+                .unwrap_or_else(|| (self.workbench.active_term_group_key(), self.workbench.context.cwd.clone()));
+            return Some(json!({
+                "wt_id": group_key,
+                "cwd": cwd,
+            }));
+        }
+        None
+    }
+
+    fn send_host_context(&self, pane: u64, payload: J) {
+        let Some(o) = self.open.get(&pane) else { return };
+        if self.reg.gens.get(&o.id) != Some(&o.generation) {
+            return;
+        }
+        if let Some(s) = &self.session {
+            s.send(
+                &o.id,
+                o.generation,
+                &HostMsg::Cb {
+                    view: o.view,
+                    name: HOST_CONTEXT_CB.into(),
+                    args: vec![payload],
+                },
+            );
+        }
+    }
+
+    fn apply_context_navigation(&mut self, action: &str, ctx: ActiveContext, provider_conv: Option<(String, String)>, sink: &mut dyn ShellSink) {
+        self.workbench.select_context(ctx);
+        self.workbench.switch_main_view(MainView::WorkspaceChat);
+        self.sync_workbench_slots(sink);
+        let pc_ref = provider_conv.as_ref().map(|(p, c)| (p.as_str(), c.as_str()));
+        self.send_host_context(SLOT_CHAT, self.chat_context_json(action, pc_ref));
+        self.send_host_context(SLOT_SIDEBAR, self.sidebar_context_json());
+        self.focus(SLOT_CHAT, sink);
+        sink.on_layout_changed();
+    }
+
+    fn handle_plugin_navigate(&mut self, id: &str, action: &str, payload: J, sink: &mut dyn ShellSink) {
+        if !self.workbench_mode || (id != PLUGIN_WORKSPACES && id != PLUGIN_CHAT) {
+            return;
+        }
+        let str_opt = |k: &str| payload.get(k).and_then(J::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        match action {
+            "select_workspace" => {
+                let ctx = ActiveContext {
+                    repo_root: str_opt("repo_root"),
+                    wt_id: str_opt("wt_id"),
+                    cwd: str_opt("cwd"),
+                    branch: str_opt("branch"),
+                    conv: str_opt("conv"),
+                    active_agent: str_opt("active_agent").or_else(|| self.workbench.context.active_agent.clone()),
+                };
+                self.apply_context_navigation("select_workspace", ctx, None, sink);
+            }
+            "open_conv" => {
+                let provider = str_opt("provider");
+                let conv_id = str_opt("conv");
+                let conv_key = match (&provider, &conv_id) {
+                    (Some(p), Some(c)) => Some(format!("{p}/{c}")),
+                    _ => conv_id.clone(),
+                };
+                let ctx = ActiveContext {
+                    repo_root: str_opt("repo_root").or_else(|| self.workbench.context.repo_root.clone()),
+                    wt_id: str_opt("wt_id").or_else(|| self.workbench.context.wt_id.clone()),
+                    cwd: str_opt("cwd").or_else(|| self.workbench.context.cwd.clone()),
+                    branch: str_opt("branch").or_else(|| self.workbench.context.branch.clone()),
+                    conv: conv_key,
+                    active_agent: str_opt("active_agent"),
+                };
+                let pc = provider.zip(conv_id);
+                self.apply_context_navigation("open_conv", ctx, pc, sink);
+            }
+            "new_conv" => {
+                let ctx = ActiveContext {
+                    repo_root: str_opt("repo_root").or_else(|| self.workbench.context.repo_root.clone()),
+                    wt_id: str_opt("wt_id").or_else(|| self.workbench.context.wt_id.clone()),
+                    cwd: str_opt("cwd").or_else(|| self.workbench.context.cwd.clone()),
+                    branch: str_opt("branch").or_else(|| self.workbench.context.branch.clone()),
+                    conv: None,
+                    active_agent: str_opt("active_agent"),
+                };
+                self.apply_context_navigation("new_conv", ctx, None, sink);
+            }
+            "workspace_removed" => {
+                let removed_wt = str_opt("wt_id");
+                if removed_wt.is_some() && self.workbench.context.wt_id == removed_wt {
+                    self.workbench.context = ActiveContext::default();
+                    self.send_host_context(SLOT_CHAT, self.chat_context_json("workspace_cleared", None));
+                    self.send_host_context(SLOT_SIDEBAR, self.sidebar_context_json());
+                    sink.on_layout_changed();
+                }
+            }
+            "open_agents" => {
+                self.workbench.switch_main_view(MainView::AgentManager);
+                self.refresh_agents_summary();
+                self.sync_workbench_slots(sink);
+                sink.schedule_layout_save();
+            }
+            _ => {}
+        }
     }
 
     /// 该分区上当前需要优先展示的确认框（关闭事务 > 插件确认框 > 分区启用确认框）。
@@ -492,12 +642,48 @@ impl<S: CoreSession> ShellEngine<S> {
                 self.workbench.set_terminal_dock(dock);
                 self.sync_workbench_slots(sink);
                 if self.workbench.terminal_dock.is_open() {
-                    self.focus(SLOT_TERM, sink);
-                } else if was_open && self.focused == SLOT_TERM {
+                    if let Some(slot) = self.workbench.active_term_slot() {
+                        self.focus(slot, sink);
+                    }
+                } else if was_open && WorkbenchState::is_term_slot(self.focused) {
                     let fallback = self.workbench.main_view.stage_slot().unwrap_or(SLOT_CHAT);
                     self.focus(fallback, sink);
                 }
                 sink.schedule_layout_save();
+            }
+            ShellCommand::OpenTerminalTab => {
+                let was_open = self.workbench.terminal_dock.is_open();
+                let had_tabs = self.workbench.active_term_group().is_some_and(|g| !g.tabs.is_empty());
+                if !was_open {
+                    let ratio = self.workbench.last_bottom_ratio.clamp(workbench::TERM_RATIO_MIN, workbench::TERM_RATIO_MAX);
+                    let dock = TerminalDock::BottomDrawer {
+                        ratio: if ratio.is_finite() { ratio } else { TERM_BOTTOM_DEFAULT_RATIO },
+                    };
+                    self.workbench.set_terminal_dock(dock);
+                    if had_tabs {
+                        self.workbench.open_term_tab(None);
+                    }
+                } else {
+                    self.workbench.open_term_tab(None);
+                }
+                self.sync_workbench_slots(sink);
+                if let Some(slot) = self.workbench.active_term_slot() {
+                    self.focus(slot, sink);
+                }
+                sink.schedule_layout_save();
+            }
+            ShellCommand::SwitchTerminalTab(slot) => {
+                if !self.workbench.switch_term_tab(slot) {
+                    return Err(format!("找不到终端标签槽位 {slot}"));
+                }
+                self.sync_workbench_slots(sink);
+                self.focus(slot, sink);
+            }
+            ShellCommand::CloseTerminalTab(slot) => {
+                if self.workbench.term_tab_info(slot).is_none() {
+                    return Err(format!("找不到终端标签槽位 {slot}"));
+                }
+                self.request_close(Target::Pane(slot), sink);
             }
             ShellCommand::ResizeSidebar(width) => {
                 self.workbench.resize_sidebar(width);
@@ -523,8 +709,7 @@ impl<S: CoreSession> ShellEngine<S> {
                 }
             }
             ShellCommand::SelectContext(ctx) => {
-                self.workbench.context = ctx;
-                sink.on_layout_changed();
+                self.apply_context_navigation("select_workspace", ctx, None, sink);
             }
             ShellCommand::UpdateNeedsCount(n) => {
                 if self.workbench.sidebar.pending_needs_count != n {
@@ -901,6 +1086,7 @@ impl<S: CoreSession> ShellEngine<S> {
         for (pane, id, generation) in open_todo {
             let size = self.content_size(pane);
             let view = wire::next_view();
+            let context = self.initial_view_context(pane);
             let _ = canvas::open_view(&id, generation, view, &[]);
             if let Some(s) = &self.session {
                 s.send(
@@ -911,6 +1097,7 @@ impl<S: CoreSession> ShellEngine<S> {
                         w: size.0,
                         h: size.1,
                         pane: Some(format!("{}-{pane}", self.layout_id)),
+                        context,
                     },
                 );
             }
@@ -953,6 +1140,11 @@ impl<S: CoreSession> ShellEngine<S> {
             PluginMsg::Notify { level, text } => {
                 let (level, text) = (*level, text.clone());
                 self.plugin_notice(id, generation, level, &text, sink);
+                return;
+            }
+            PluginMsg::Navigate { action, payload } => {
+                let (action, payload) = (action.clone(), payload.clone());
+                self.handle_plugin_navigate(id, &action, payload, sink);
                 return;
             }
             _ => return,
@@ -1874,7 +2066,25 @@ impl<S: CoreSession> ShellEngine<S> {
     fn commit_close(&mut self, t: Target, sink: &mut dyn ShellSink) {
         match t {
             Target::Pane(p) => {
-                self.close_pane(p, sink);
+                if self.workbench_mode && WorkbenchState::is_term_slot(p) {
+                    let _ = self.workbench.remove_term_tab(p);
+                    self.panes.remove(&p);
+                    if self.workbench.active_term_slot().is_none() {
+                        self.workbench.terminal_dock = TerminalDock::Collapsed;
+                        if self.focused == p {
+                            let fallback = self.workbench.main_view.stage_slot().unwrap_or(SLOT_CHAT);
+                            self.focus(fallback, sink);
+                        }
+                    } else if self.focused == p
+                        && let Some(next_slot) = self.workbench.active_term_slot()
+                    {
+                        self.focus(next_slot, sink);
+                    }
+                    self.sync_workbench_slots(sink);
+                    sink.schedule_layout_save();
+                } else {
+                    self.close_pane(p, sink);
+                }
             }
             Target::Swap(p, pid) => {
                 let _ = self.pick_plugin(p, &pid, sink);
@@ -2350,17 +2560,18 @@ mod tests {
         engine.handle_event(Event::NeedsCount(2), &mut sink);
         assert_eq!(engine.workbench.sidebar.pending_needs_count, 2);
 
-        // 3. 展开终端 -> SLOT_TERM 打开；收起终端 -> 隐藏但不发送 ViewClose，退出仍发 CloseCheck 保护前台进程
+        // 3. 展开终端 -> SLOT_TERM_BASE 自动打开；收起终端 -> 隐藏但不发送 ViewClose，退出仍发 CloseCheck 保护前台进程
         engine
             .handle_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.35 }), &mut sink)
             .unwrap();
-        assert!(engine.open.contains_key(&SLOT_TERM));
-        let term_view = engine.open[&SLOT_TERM].view;
+        let term_slot = engine.workbench.active_term_slot().expect("展开终端应分配首个标签槽位");
+        assert!(engine.open.contains_key(&term_slot));
+        let term_view = engine.open[&term_slot].view;
 
         engine
             .handle_command(ShellCommand::SetTerminalDock(TerminalDock::Collapsed), &mut sink)
             .unwrap();
-        assert!(engine.open.contains_key(&SLOT_TERM), "收起终端绝不能杀死或关闭 SLOT_TERM 视图");
+        assert!(engine.open.contains_key(&term_slot), "收起终端绝不能杀死或关闭终端标签视图");
         assert!(
             !engine
                 .session
@@ -2373,7 +2584,7 @@ mod tests {
             "收起终端不应发送 ViewClose"
         );
 
-        // 请求退出：即使终端已收起，仍向 SLOT_TERM 发送 CloseCheck
+        // 请求退出：即使终端已收起，仍向保活终端槽位发送 CloseCheck
         engine.handle_command(ShellCommand::RequestClose(Target::Quit), &mut sink).unwrap();
         assert!(engine.closing.is_open());
         assert!(
@@ -2399,5 +2610,187 @@ mod tests {
             .handle_command(ShellCommand::SwitchMainView(MainView::Settings(SettingsTab::Example)), &mut sink)
             .unwrap();
         assert!(engine.open.contains_key(&SLOT_SETTINGS_EXAMPLE));
+    }
+
+    #[test]
+    fn workbench_w3_navigate_per_worktree_tabs_and_close_check_guard() {
+        let mut engine = ShellEngine::new_workbench(PathBuf::from("/tmp"), Theme::builtin_light(), WorkbenchSaved::default());
+        let mut session = MockSession::new();
+        for (key, id, close_check) in [
+            ("b/ws", "finyard.workspaces", false),
+            ("b/chat", "finyard.chat", false),
+            ("b/needs", "finyard.needs", false),
+            ("b/term", "finyard.term", true),
+        ] {
+            session.events.push_back(Event::Changed(json!({
+                "key": key,
+                "id": id,
+                "name": id,
+                "kind": "ui",
+                "state": "running",
+                "generation": 1
+            })));
+            session.events.push_back(Event::Host(host::Event::Handshake {
+                id: id.into(),
+                generation: 1,
+                dir: PathBuf::from("/nonexistent"),
+                close_check,
+                ms: 0.0,
+            }));
+        }
+        let mut sink = MockSink::default();
+        engine.attach_session(session, &mut sink);
+        engine.pump(&mut sink);
+
+        // 1. 首次 ViewOpen 应给侧栏发 mode=sidebar，给主对话发 mode=workbench
+        {
+            let sent = engine.session.as_ref().unwrap().sent.borrow();
+            assert!(
+                sent.iter()
+                    .any(|(id, _, m)| id == "finyard.workspaces" && matches!(m, HostMsg::ViewOpen { context: Some(ctx), .. } if ctx["mode"] == "sidebar"))
+            );
+            assert!(
+                sent.iter()
+                    .any(|(id, _, m)| id == "finyard.chat" && matches!(m, HostMsg::ViewOpen { context: Some(ctx), .. } if ctx["mode"] == "workbench"))
+            );
+        }
+
+        // 2. 侧栏发出 PluginMsg::Navigate(select_workspace) -> 更新上下文、发 _host_context、展开终端按 cwd 建标签
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.workspaces".into(),
+            1,
+            PluginMsg::Navigate {
+                action: "select_workspace".into(),
+                payload: json!({
+                    "repo_root": "/tmp/demo-repo",
+                    "wt_id": "wt-alpha",
+                    "cwd": "/tmp/demo-repo",
+                    "branch": "main",
+                }),
+            },
+        ));
+        engine.pump(&mut sink);
+        assert_eq!(engine.workbench.context.wt_id.as_deref(), Some("wt-alpha"));
+        assert_eq!(engine.workbench.context.display_title().as_deref(), Some("demo-repo · main"));
+        assert!(engine.session.as_ref().unwrap().sent.borrow().iter().any(|(id, _, m)| {
+            id == "finyard.chat" && matches!(m, HostMsg::Cb { name, args, .. } if name == HOST_CONTEXT_CB && args[0]["wt_id"] == "wt-alpha")
+        }));
+
+        // 展开终端并在 wt-alpha 新建第 2 个标签
+        engine
+            .handle_command(ShellCommand::SetTerminalDock(TerminalDock::BottomDrawer { ratio: 0.35 }), &mut sink)
+            .unwrap();
+        let a1 = engine.workbench.active_term_slot().unwrap();
+        engine.handle_command(ShellCommand::OpenTerminalTab, &mut sink).unwrap();
+        let a2 = engine.workbench.active_term_slot().unwrap();
+        assert_ne!(a1, a2);
+        assert!(engine.open.contains_key(&a1) && engine.open.contains_key(&a2));
+
+        // 3. 切到 wt-beta -> 自动为 wt-beta 开独立终端槽位并携带 cwd，wt-alpha 的两个终端后台保活不发 ViewClose
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.workspaces".into(),
+            1,
+            PluginMsg::Navigate {
+                action: "select_workspace".into(),
+                payload: json!({
+                    "repo_root": "/tmp/demo-repo",
+                    "wt_id": "wt-beta",
+                    "cwd": "/tmp/demo-beta",
+                    "branch": "feat/beta",
+                }),
+            },
+        ));
+        engine.pump(&mut sink);
+        let b1 = engine.workbench.active_term_slot().unwrap();
+        assert_ne!(b1, a1);
+        assert_ne!(b1, a2);
+        assert!(engine.open.contains_key(&a1) && engine.open.contains_key(&a2) && engine.open.contains_key(&b1));
+        {
+            let sent = engine.session.as_ref().unwrap().sent.borrow();
+            let b1_view = engine.open[&b1].view;
+            assert!(sent.iter().any(|(id, _, m)| id == "finyard.term"
+                && matches!(m, HostMsg::ViewOpen { view, context: Some(ctx), .. } if *view == b1_view && ctx["cwd"] == "/tmp/demo-beta")));
+        }
+
+        // 4. 关闭单标签 b1 -> 先发 CloseCheck，有前台命令弹确认框，用户点「关闭」才发 ViewClose 并移除槽位
+        let b1_view = engine.open[&b1].view;
+        engine.handle_command(ShellCommand::CloseTerminalTab(b1), &mut sink).unwrap();
+        assert!(engine.closing.is_open());
+        let req = engine
+            .session
+            .as_ref()
+            .unwrap()
+            .sent
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(_, _, m)| match m {
+                HostMsg::CloseCheck { view, req } if *view == b1_view => Some(*req),
+                _ => None,
+            })
+            .expect("关闭终端标签必须先发 CloseCheck");
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.term".into(),
+            1,
+            PluginMsg::CloseGuard {
+                view: b1_view,
+                req,
+                text: Some("里面还在跑 sleep，关掉会结束它。".into()),
+                state: Some("s1-99".into()),
+                unknown: false,
+            },
+        ));
+        engine.pump(&mut sink);
+        let cf = engine.pane_confirm(b1).expect("有前台命令时应弹出确认框").clone();
+        // 先点取消(1) -> 保留标签
+        engine
+            .handle_command(
+                ShellCommand::ConfirmAnswer {
+                    key: cf.key,
+                    button: 1,
+                    had_focus: true,
+                },
+                &mut sink,
+            )
+            .unwrap();
+        assert!(engine.open.contains_key(&b1));
+
+        // 再次关 b1 并回空（无前台命令）-> 立即提交移除 b1
+        engine.handle_command(ShellCommand::CloseTerminalTab(b1), &mut sink).unwrap();
+        let req2 = engine
+            .session
+            .as_ref()
+            .unwrap()
+            .sent
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(_, _, m)| match m {
+                HostMsg::CloseCheck { view, req } if *view == b1_view => Some(*req),
+                _ => None,
+            })
+            .unwrap();
+        engine.session.as_ref().unwrap().msgs.borrow_mut().push_back((
+            "finyard.term".into(),
+            1,
+            PluginMsg::CloseGuard {
+                view: b1_view,
+                req: req2,
+                text: None,
+                state: None,
+                unknown: false,
+            },
+        ));
+        engine.pump(&mut sink);
+        assert!(!engine.open.contains_key(&b1));
+        assert!(engine.open.contains_key(&a1) && engine.open.contains_key(&a2));
+
+        // 5. 整窗退出 -> 仍向后台保活的 wt-alpha 全部终端槽位（a1、a2）发送 CloseCheck
+        let a1_view = engine.open[&a1].view;
+        let a2_view = engine.open[&a2].view;
+        engine.handle_command(ShellCommand::RequestClose(Target::Quit), &mut sink).unwrap();
+        let sent = engine.session.as_ref().unwrap().sent.borrow();
+        assert!(sent.iter().any(|(_, _, m)| matches!(m, HostMsg::CloseCheck { view, .. } if *view == a1_view)));
+        assert!(sent.iter().any(|(_, _, m)| matches!(m, HostMsg::CloseCheck { view, .. } if *view == a2_view)));
     }
 }
