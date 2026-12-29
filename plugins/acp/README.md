@@ -5,19 +5,20 @@
 
 ## 支持的代理
 
+内置后端仅保留以下两项：
+
 | `backend` | 怎么起 | 要先装什么 |
 |---|---|---|
 | `agy`（默认） | `agy acp` | `agy`，并在终端里登录过 |
-| `claude` | `claude-agent-acp`，它再去起本机的 `claude` | `claude`（登录过），和它的 ACP 桥：`npm install -g @agentclientprotocol/claude-agent-acp`（Apache-2.0） |
 | `freehand` | 不起进程，就在本插件里跑 | 什么都不用装。要有 ChatGPT 订阅、API Key 或者本机的模型，见[下面](#内置的-freehand) |
 
-别的代理不用改代码：写进 `agents.json`，或者从官方 ACP 注册表里点名，见 [REGISTRY.md](REGISTRY.md)。
+包括 Claude Code（`claude-acp`）、Codex（`codex-acp`）、Pi、OpenCode 在内的其他 ACP 代理均不再作为独立插件或内置后端随包分发；不用改代码，统一写进 `agents.json`，或者从官方 ACP 注册表里点名启用，见 [REGISTRY.md](REGISTRY.md)。
 
 - 可执行文件在登录 shell 的 `PATH` 里找。找不到、没登录时会话的 `state` 是 `broken`，原因和办法写在对话里。
-- 登录、模型、权限规则、代理自己挂的 MCP 服务都和终端里一样。插件不写 `~/.claude`、`~/.gemini` 里的配置。
-- 从 finyard 继承来的 `FINYARD_*`、`ORCA_*`、`CLAUDECODE`、`CLAUDE_CODE_*` 环境变量不传给代理。
+- 登录、模型、权限规则、代理自己挂的 MCP 服务都和终端里一样。插件不写 `~/.claude`、`~/.gemini` 等外部代理原生配置目录。
+- 作为通用宿主隔离护栏，从宿主继承来的 `FINYARD_*`、`ORCA_*`、`CLAUDECODE`、`CLAUDE_CODE_*` 环境变量不传给代理。
 
-环境变量可以改起法（`<名字>` 是大写的 `AGY`、`CLAUDE`；`freehand` 没有可执行文件，前两个对它没用）：
+环境变量可以改起法（`<名字>` 为大写的后端 ID，例如 `AGY`；`freehand` 没有可执行文件，前两个对它没用）：
 
 | 变量 | 作用 |
 |---|---|
@@ -103,6 +104,6 @@ cargo test --release -p finyard-acp --test plugin -- --nocapture memory_budget  
 cargo test -p finyard-acp --test real -- --ignored --nocapture --test-threads 1  # 真代理，要联网、用本机的登录和额度
 ```
 
-插件自己的常驻内存（发行版，Apple 芯片）：空载约 2 MB；10 个空闲会话，代理都开着时约 5 MB，全回收后约 4 MB。代理进程的内存不算在里面：`agy` 连同子进程约 200 MB，Claude Code 约 240 MB，所以闲着的要停。
+插件自己的常驻内存（发行版，Apple 芯片）：空载约 2 MB；10 个空闲会话，代理都开着时约 5 MB，全回收后约 4 MB。代理进程的内存不算在里面：外部 ACP 代理（例如 `agy` 或经注册表接入的其他代理）连同子进程常达 200 MB 以上，所以闲着的要停。
 
 `freehand` 没有代理进程，下面就是全部（同样是发行版）：10 个会话都开着约 4.5 MB；第一次走 https 要装上系统的根证书，之后约 8.4 MB，会话全停了约 8 MB。正在跑的命令另算。

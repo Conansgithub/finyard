@@ -161,7 +161,7 @@ impl Core {
         freehand(&h.dir.join("data"), &srv.url);
         let link = h.link.clone().unwrap();
         let _ = self.link.set(link.clone());
-        link.up(vec!["agy".into(), "claude".into(), "freehand".into()]);
+        link.up(vec!["agy".into(), "freehand".into()]);
         h
     }
 

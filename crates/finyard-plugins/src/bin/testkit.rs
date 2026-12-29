@@ -15,7 +15,7 @@
 //!   `badui` 就是 `form` 加一个写错的界面文件；`flood` 用上面那个。
 //!
 //! - 插件给插件：`p2p`（直接说协议）、`sdkprov`、`sdkcons`（用小库）；
-//!   后一半加了 `agentcons`（调 Claude Code 插件的 `agent`）。
+//!   后一半加了 `agentcons`（调外部代理插件的 `agent`）。
 //! - 递描述符的通道：`fdrecv`、`fdsdk`、`fdlist`。
 //! - 声明式界面：`decl`、`needprov`（decl_roles.rs）。
 //! - 跟住后代：`forker`、`forker-r`、`forker-sleep`。

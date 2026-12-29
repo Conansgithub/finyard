@@ -256,7 +256,7 @@ mod tests {
             payload: json!({"to": {"backend": "agy", "conv": "c2"}}),
             ..ev.clone()
         };
-        assert!(to.about("conv", "c2") && to.about("backend", "agy") && !to.about("backend", "claude"));
+        assert!(to.about("conv", "c2") && to.about("backend", "agy") && !to.about("backend", "freehand"));
         assert!(Event::from_line("{\"seq\":1}").is_err());
         assert!(Event::from_line(&line.replace("task_sent", "task_approved")).is_err());
         let big = Event {

@@ -29,7 +29,7 @@ pub struct Backend {
     pub extra: registry::Extra,
 }
 
-/// 内置的三份。第一个是默认的。
+/// 内置的两份。第一个是默认的。
 pub fn builtin() -> Vec<Backend> {
     let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
     vec![
@@ -42,20 +42,6 @@ pub fn builtin() -> Vec<Backend> {
             env_bins: vec![],
             missing: "找不到 agy。终端里能用的话，看看 `which agy` 的结果".into(),
             login: "agy 没登录：在终端里跑一次 `agy login`，再发一次".into(),
-            open: acp::open,
-            inside: false,
-            extra: Default::default(),
-        },
-        // Claude Code 自己不讲 ACP，经它的桥。桥默认用自带的 claude，这里指到本机装的那个，登录和版本跟终端里一致
-        Backend {
-            name: "claude".into(),
-            title: "Claude Code".into(),
-            bins: strs(&["claude-agent-acp", "claude-code-acp"]),
-            bin: None,
-            args: vec![],
-            env_bins: vec![("CLAUDE_CODE_EXECUTABLE".into(), "claude".into())],
-            missing: "找不到 Claude Code 的 ACP 桥 claude-agent-acp。装法：npm install -g @agentclientprotocol/claude-agent-acp".into(),
-            login: "Claude Code 没登录：在终端里跑一次 `claude`，按提示登录，再发一次".into(),
             open: acp::open,
             inside: false,
             extra: Default::default(),
@@ -131,18 +117,16 @@ mod tests {
     #[test]
     fn templates_and_lookup() {
         let all = builtin();
-        assert_eq!(all.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["agy", "claude", "freehand"]);
+        assert_eq!(all.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["agy", "freehand"]);
         assert!(all.iter().all(|b| finyard_plugin::proto::short_ok(&b.name)));
         assert_eq!(all[0].args, ["acp"]);
-        assert!(all[2].find("/nonexistent-finyard").is_ok(), "不用装东西");
-        for b in &all[..2] {
-            let why = b.find("/nonexistent-finyard").unwrap_err();
-            assert!(why.starts_with("找不到"), "{why}");
-        }
+        assert!(all[1].find("/nonexistent-finyard").is_ok(), "不用装东西");
+        let why = all[0].find("/nonexistent-finyard").unwrap_err();
+        assert!(why.starts_with("找不到"), "{why}");
         let sh = Backend {
             bins: vec!["no-such-fy".into(), "sh".into()],
             env_bins: vec![("X_BIN".into(), "ls".into()), ("Y_BIN".into(), "no-such-fy".into())],
-            ..all[1].clone()
+            ..all[0].clone()
         };
         let (bin, env) = sh.find("/bin").unwrap();
         assert_eq!(bin, PathBuf::from("/bin/sh"));

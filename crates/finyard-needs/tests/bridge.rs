@@ -155,7 +155,7 @@ impl Host {
         STOPS.with(|s| s.borrow_mut().push(weak));
         h.run(|c| {
             now(c.c.needs_call(&UI, 1, "watch", &json!({}))).unwrap();
-            now(c.c.coord_call(&PROVIDER, 1, "watch", &json!({"backends": ["agy", "claude"]}))).unwrap();
+            now(c.c.coord_call(&PROVIDER, 1, "watch", &json!({"backends": ["agy", "freehand"]}))).unwrap();
         });
         h
     }
@@ -187,7 +187,7 @@ impl Host {
         let conv = conv.to_string();
         self.run(move |c| {
             c.serve += 1;
-            let mut a = json!({"cwd": "/work/repo", "text": "hi", "backend": "claude"});
+            let mut a = json!({"cwd": "/work/repo", "text": "hi", "backend": "freehand"});
             c.c.agent_forward(PROVIDER.id, PROVIDER.generation, true, c.serve, "start", &mut a);
             c.c.agent_served(c.serve, &Outcome::Ok(json!({"conv": conv, "qid": 1})));
             a["coord_env"].clone()

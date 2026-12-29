@@ -466,12 +466,12 @@ mod tests {
         }
         let r = rec(&ev(
             "task_sent",
-            json!({"title": "跑\n测试", "body": "背景", "from": {"provider": "finyard.claude", "backend": "claude"},
+            json!({"title": "跑\n测试", "body": "背景", "from": {"provider": "finyard.acp", "backend": "freehand"},
             "to": {"provider": "finyard.acp", "conv": "c2", "backend": "agy"}}),
         ));
         assert_eq!(
             (r.title.as_str(), r.conv.as_str(), r.agent.as_str()),
-            ("claude 交办给 agy：跑 测试", "c2", "agy")
+            ("freehand 交办给 agy：跑 测试", "c2", "agy")
         );
         assert_eq!(r.sub, "t7 · agy · 背景");
         let r = rec(&ev("task_returned", json!({"text": "过了", "evidence": ["日志第 3 行"]})));

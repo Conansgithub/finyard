@@ -1,6 +1,6 @@
 # 接更多代理：`agents.json` 和官方 ACP 注册表
 
-`finyard.acp` 内置 `agy`、`claude`、`freehand` 三种代理（见 [README](README.md)）。讲 ACP 的别的代理不用改代码，两条路：
+`finyard.acp` 内置 `agy`、`freehand` 两种代理（见 [README](README.md)）。包括 Claude Code（`claude-acp`）、Codex（`codex-acp`）、Pi、OpenCode 在内的其他 ACP 代理均不再随包内置，不用改代码，统一走两条路按需启用：
 
 - 在 `agents.json` 里写一条，指到本机的程序；
 - 用[官方 ACP 注册表](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json)里的（46 个以上），在 `agents.json` 里点名。
@@ -17,8 +17,9 @@
   "agents": [
     { "id": "my-agent", "name": "我的代理", "command": "~/bin/my-agent", "args": ["acp"], "env": { "MY_API_KEY": "…" } },
     { "id": "codex-acp" },
+    { "id": "claude-acp" },
     { "id": "goose", "command": "goose", "extra_args": ["--verbose"] },
-    { "id": "claude", "enabled": false }
+    { "id": "freehand", "enabled": false }
   ]
 }
 ```
@@ -43,7 +44,7 @@
 - 密钥写在 `env` 里，不要写在 `args` 里：每次启动会把参数记进插件日志，环境变量的值不记。
 - 注册表里有和内置的同名的，用内置的。要换成别的程序，在这里给它写 `command`。
 - `freehand` 在插件里跑，没有命令行：`args`、`extra_args` 对它没用，`env` 只给它跑的命令用，API Key 写在它自己的 `api_keys.json` 里。写了 `command` 就换成那个程序，和别的代理一样照 ACP 起。
-- `agy`、`claude` 还认 `FINYARD_ACP_AGY_BIN` 这几个环境变量，它们比 `agents.json` 优先。停用了的不受它们影响。
+- `agy`（以及 `agents.json` / 注册表启用的其他代理）仍认 `FINYARD_ACP_<名字>_BIN` / `FINYARD_ACP_<名字>_ARGS` 这几个环境变量（例如 `FINYARD_ACP_AGY_BIN`），它们比 `agents.json` 优先。停用了的不受它们影响。
 - 一条写得不对，那个代理照样列着，起的时候说明错在哪，不会悄悄换成原来的起法。整个文件读不懂时只剩内置的（写在 `agents.json` 里的停用也不算数），原因在插件日志里。
 
 ## 列出哪些

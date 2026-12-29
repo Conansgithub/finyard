@@ -562,7 +562,7 @@ mod tests {
         f.event(
             2,
             "info",
-            &json!({"provider": "acp", "backends": ["agy", "claude"], "today_usd": 9.0,
+            &json!({"provider": "acp", "backends": ["agy", "freehand"], "today_usd": 9.0,
                 "capabilities": {"resume": true, "idle_stop_cfg": true}}),
         )
         .unwrap();
@@ -573,7 +573,7 @@ mod tests {
     fn discovers_providers_and_backends() {
         let mut f = two();
         let keys: Vec<String> = f.agents().iter().map(Agent::key).collect();
-        assert_eq!(keys, ["a.v1", "b.acp/agy", "b.acp/claude"]);
+        assert_eq!(keys, ["a.v1", "b.acp/agy", "b.acp/freehand"]);
         for a in f.agents() {
             assert_eq!(Agent::from_key(&a.key()), a);
         }
@@ -648,9 +648,9 @@ mod tests {
         f.event(
             2,
             "summaries",
-            &json!({"list": [{"conv": "n", "rev": 1, "updated_ms": 9, "backend": "claude"}]}),
+            &json!({"list": [{"conv": "n", "rev": 1, "updated_ms": 9, "backend": "freehand"}]}),
         );
-        assert_eq!(f.default_agent().unwrap().key(), "b.acp/claude");
+        assert_eq!(f.default_agent().unwrap().key(), "b.acp/freehand");
         // 那个后端没了：同一个提供方的第一个
         f.event(2, "info", &json!({"backends": ["agy"], "capabilities": {}}));
         assert_eq!(f.default_agent().unwrap().key(), "b.acp/agy");

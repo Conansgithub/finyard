@@ -54,10 +54,7 @@ fn turn_streams_and_reports() {
     assert_eq!((x.provider.as_deref(), x.backend.as_deref()), (Some("acp"), Some("agy")), "默认是第一个");
     let info = h.events(1).into_iter().rfind(|e| e.0 == "info").unwrap().1;
     let x = InfoExt::from_info(&info);
-    assert_eq!(
-        (x.provider.as_deref(), x.backends),
-        (Some("acp"), vec!["agy".into(), "claude".into(), "freehand".into()])
-    );
+    assert_eq!((x.provider.as_deref(), x.backends), (Some("acp"), vec!["agy".into(), "freehand".into()]));
     let want = Capabilities {
         resume: true,
         set_model: true,
@@ -79,12 +76,31 @@ fn turn_streams_and_reports() {
 /// 可选字段：选代理、工作区；参数不对的说得出是哪一项；没有的会话回 `no_conv`。思考不出条目。
 #[test]
 fn start_options_and_bad_args() {
-    let h = H::new("args", quick(), &[]);
-    let c = h.start_with("fake:think", json!({"backend": "claude", "worktree": "wt-00112233aabbccdd"}));
+    let dir = tmp("args");
+    let args: Vec<String> = vec![
+        "--fake-state".into(),
+        dir.join("state").display().to_string(),
+        "--fake-log".into(),
+        dir.join("fake.log").display().to_string(),
+    ];
+    let mut backends: Vec<finyard_acp::backend::Backend> = finyard_acp::backend::builtin()
+        .into_iter()
+        .map(|b| finyard_acp::backend::Backend {
+            bin: Some(fake()),
+            args: args.clone(),
+            ..b
+        })
+        .collect();
+    let mut alt = backends[0].clone();
+    alt.name = "worker".into();
+    alt.title = "worker".into();
+    backends.push(alt);
+    let h = H::build(dir, quick(), backends, None);
+    let c = h.start_with("fake:think", json!({"backend": "worker", "worktree": "wt-00112233aabbccdd"}));
     let items = h.wait_turns(&c, 1);
     assert_eq!(texts(&items), ["想好了"]);
     let s = h.summary(&c);
-    assert_eq!((&s["backend"], &s["worktree"]), (&json!("claude"), &json!("wt-00112233aabbccdd")));
+    assert_eq!((&s["backend"], &s["worktree"]), (&json!("worker"), &json!("wt-00112233aabbccdd")));
     assert!(wt_id_ok(s["worktree"].as_str().unwrap()));
     for bad in [
         json!({"text": "hi"}),

@@ -106,7 +106,7 @@ pub fn blocks(text: &str) -> Vec<Value> {
 }
 
 /// 跨条目接着认代码块用的：上一段停在代码块里没有；上一段最后没换行的那半行，和它是不是已经当成了围栏。
-/// 长的代码块会被 Claude 插件按 16 KiB 切成几个 `text` 条目，第二段没有开头的 ```（Q4）。
+/// 长的代码块会被外部代理按 16 KiB 切成几个 `text` 条目，第二段没有开头的 ```（Q4）。
 #[derive(Default, Clone)]
 pub struct Fence {
     pub mono: bool,
@@ -776,8 +776,8 @@ mod tests {
         let ids: Vec<&str> = v.iter().map(|x| s(x, "conv")).collect();
         assert_eq!(ids, vec!["c", "b", "a"]);
         assert_eq!(recent_folders(&v), vec!["/x", "/y"]);
-        let row = |sm: &Value, st, now, ch| sess_row("k", sm, st, "Claude Code", now, ch);
-        assert_eq!(row(&b, State5::Idle, 10, false)["sub"], "Claude Code · 后台有 2 个命令在跑");
+        let row = |sm: &Value, st, now, ch| sess_row("k", sm, st, "Mock Agent", now, ch);
+        assert_eq!(row(&b, State5::Idle, 10, false)["sub"], "Mock Agent · 后台有 2 个命令在跑");
         assert_eq!(row(&a, State5::WaitingHuman, 40_005, true)["hl"], "等你回答");
         assert_eq!(row(&a, State5::WaitingHuman, 40_005, true)["since"], "等了 40 秒");
     }

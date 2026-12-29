@@ -281,7 +281,7 @@ fn agents_json_adds_changes_and_disables() {
     cache(&data, &official());
     // 没写什么：内置的一个字不变，注册表里没装的不列
     let (all, logs) = list(&data, json!({}));
-    assert_eq!((names(&all), logs.len()), (vec!["agy", "claude", "freehand"], 0));
+    assert_eq!((names(&all), logs.len()), (vec!["agy", "freehand"], 0));
     for (a, b) in all.iter().zip(builtin()) {
         assert_eq!(
             (&a.title, &a.bins, &a.bin, &a.args, &a.missing),
@@ -301,11 +301,11 @@ fn agents_json_adds_changes_and_disables() {
             {"id": "claude-acp", "enabled": false},
             {"id": "nowhere"},
             // 内置的：停一个，改一个
-            {"id": "claude", "enabled": false},
+            {"id": "freehand", "enabled": false},
             {"id": "agy", "name": "我的 agy", "extra_args": ["--fast"], "env": {"AGY_X": "1"}}
         ]}),
     );
-    assert_eq!(names(&all), ["agy", "freehand", "mine", "full", "codex-acp", "fast-agent", "nowhere"]);
+    assert_eq!(names(&all), ["agy", "mine", "full", "codex-acp", "fast-agent", "nowhere"]);
     assert_eq!(logs, Vec::<String>::new());
     let agy = by(&all, "agy");
     assert_eq!((agy.title.as_str(), agy.args.join(" ").as_str()), ("我的 agy", "acp --fast"));
@@ -365,7 +365,7 @@ fn mistakes_in_agents_json_are_told() {
             {"id": "twice", "command": "/b"}
         ], "regsitry": {}}),
     );
-    assert_eq!(names(&all), ["agy", "claude", "freehand", "codex-acp", "rel", "typo", "twice"]);
+    assert_eq!(names(&all), ["agy", "freehand", "codex-acp", "rel", "typo", "twice"]);
     assert!(why(by(&all, "codex-acp"), &path).contains("enabled 不是 true 或 false"));
     assert!(why(by(&all, "agy"), &path).contains("args 不是字符串的数组"));
     assert!(why(by(&all, "rel"), &path).contains("完整路径"));
@@ -378,7 +378,7 @@ fn mistakes_in_agents_json_are_told() {
     for bad in ["{", "[]", r#"{"agents": {}}"#, r#"{"registry": {"all": 1}}"#] {
         fs::write(data.join(AGENTS), bad).unwrap();
         let c = Catalog::load(&data, &data.join(AGENTS), &log);
-        assert_eq!(names(&c.overlay(builtin())), ["agy", "claude", "freehand"]);
+        assert_eq!(names(&c.overlay(builtin())), ["agy", "freehand"]);
         assert!(c.registry.is_empty(), "分不清停用了哪些，注册表也不用");
         assert!(logs.lock().unwrap().pop().unwrap().contains("只用内置的"), "{bad}");
     }
@@ -396,15 +396,15 @@ fn list_fits_what_the_core_takes() {
     cache(&data, &json!({"version": "1.0.0", "agents": many}));
     let agents = json!([{"id": "r45"}, {"id": "mine", "command": "x"}, {"id": "r00", "enabled": false}]);
     let (all, _) = list(&data, json!({"agents": agents}));
-    assert_eq!(names(&all), ["agy", "claude", "freehand", "r45", "mine"], "没点名的不列");
+    assert_eq!(names(&all), ["agy", "freehand", "r45", "mine"], "没点名的不列");
     let (all, logs) = list(&data, json!({"registry": {"all": true}, "agents": agents}));
     assert_eq!(all.len(), MAX_BACKENDS);
-    assert_eq!(names(&all)[..7], ["agy", "claude", "freehand", "r45", "mine", "r01", "r02"]);
+    assert_eq!(names(&all)[..6], ["agy", "freehand", "r45", "mine", "r01", "r02"]);
     assert!(logs.last().unwrap().contains("r44") && !logs.last().unwrap().contains("r45"), "{logs:?}");
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 注册表里有和内置的 `freehand` 同名的：和 `agy`、`claude` 一样用内置的，只列一份；装好了、点了名、全列都抢不过它。
+/// 注册表里有和内置的 `freehand` 同名的：和 `agy` 一样用内置的，只列一份；装好了、点了名、全列都抢不过它。
 /// `agents.json` 停用了就哪个都不列，也不占 32 个里的位子；写了 `command` 才换成人指的程序。
 #[test]
 fn builtin_freehand_wins_over_the_registry() {
@@ -420,8 +420,8 @@ fn builtin_freehand_wins_over_the_registry() {
     exe(&data.join("bin/freehand/1/freehand"), "#!/bin/sh\n");
     let count = |all: &[Backend]| all.iter().filter(|b| b.name == "freehand").count();
     for (agents, len) in [
-        (json!({}), 3),
-        (json!({"agents": [{"id": "freehand"}]}), 3),
+        (json!({}), 2),
+        (json!({"agents": [{"id": "freehand"}]}), 2),
         (json!({"registry": {"all": true}}), MAX_BACKENDS),
     ] {
         let (all, _) = list(&data, agents);
@@ -437,7 +437,7 @@ fn builtin_freehand_wins_over_the_registry() {
     assert_eq!(b.find("").unwrap().1, [("X".to_string(), "1".to_string())]);
     // 停用：注册表里同名的不会顶上来
     let off = json!([{"id": "freehand", "enabled": false}]);
-    assert_eq!(names(&list(&data, json!({"agents": off})).0), ["agy", "claude"]);
+    assert_eq!(names(&list(&data, json!({"agents": off})).0), ["agy"]);
     let (all, _) = list(&data, json!({"registry": {"all": true}, "agents": off}));
     assert_eq!((all.len(), count(&all)), (MAX_BACKENDS, 0));
     for d in ["off/work", "mine/work"] {
@@ -551,7 +551,7 @@ fn picks_in_order_and_never_downloads() {
     // 全列一遍、每个都问一遍怎么起：数据目录不多一个文件，谁都没被运行
     let before = tree(&data);
     let (all, _) = list(&data, json!({"registry": {"all": true}}));
-    assert_eq!(all.len(), 7);
+    assert_eq!(all.len(), 6);
     for b in &all {
         let _ = (b.find(&path), b.find(""));
     }
@@ -575,15 +575,15 @@ fn only_installed_ones_come_unnamed() {
     cache(&data, &json!({"version": "1.0.0", "agents": [kilo]}));
     exe(&bin.join("npx"), "#!/bin/sh\n");
     exe(&bin.join("kilo"), "#!/bin/sh\n");
-    assert_eq!(names(&list(&data, json!({})).0), ["agy", "claude", "freehand"]);
+    assert_eq!(names(&list(&data, json!({})).0), ["agy", "freehand"]);
     let at = data.join("bin/kilo/7/kilo");
     exe(&at, "#!/bin/sh\n");
     let (all, _) = list(&data, json!({}));
-    assert_eq!(names(&all), ["agy", "claude", "freehand", "kilo"]);
+    assert_eq!(names(&all), ["agy", "freehand", "kilo"]);
     assert_eq!(by(&all, "kilo").find(&path).unwrap().0, at);
     assert_eq!(
         names(&list(&data, json!({"agents": [{"id": "kilo", "enabled": false}]})).0),
-        ["agy", "claude", "freehand"]
+        ["agy", "freehand"]
     );
     fs::remove_file(at).unwrap();
     assert!(why(by(&all, "kilo"), &path).contains("点名"));
@@ -966,7 +966,7 @@ fn third_party_agents_talk() {
         {"id": "gone", "command": "/nope/agent"}
     ]});
     let (all, _) = list(&data, agents);
-    assert_eq!(names(&all), ["agy", "claude", "freehand", "mine", "by-npx", "gone", "by-bin"]);
+    assert_eq!(names(&all), ["agy", "freehand", "mine", "by-npx", "gone", "by-bin"]);
     let h = H::build(dir.clone(), quick(), all, Some(shell));
     for (id, log) in [("mine", "mine"), ("by-npx", "npx"), ("by-bin", "bin")] {
         let c = h.start_with("你好", json!({"backend": id}));
@@ -993,7 +993,7 @@ fn plugin_reads_them_at_start() {
     cache(&data, &json!({"version": "1.0.0", "agents": many}));
     fs::write(data.join(AGENTS), "{").unwrap();
     let agents = json!({"registry": {"all": true}, "agents": [
-        {"id": "claude", "enabled": false},
+        {"id": "freehand", "enabled": false},
         {"id": "mine", "command": fake(), "env": {"FAKE_ACP_LOG": dir.join("fake.log"), "MY_KEY": "sk-secret"}}
     ]});
     fs::write(dir.join("mine.json"), agents.to_string()).unwrap();
@@ -1027,7 +1027,7 @@ fn plugin_reads_them_at_start() {
     }
     let watch = watch.unwrap();
     assert_eq!(watch.as_array().unwrap().len(), MAX_BACKENDS);
-    assert_eq!(watch.as_array().unwrap()[..4], ["agy", "freehand", "mine", "r00"], "停了 claude");
+    assert_eq!(watch.as_array().unwrap()[..3], ["agy", "mine", "r00"], "停了 freehand");
     assert!(started.as_ref().unwrap()["ok"]["conv"].is_string(), "{started:?}");
     let end = Instant::now() + Duration::from_secs(10);
     while !fs::read_to_string(dir.join("fake.log")).unwrap_or_default().contains("\"session/prompt\"") {

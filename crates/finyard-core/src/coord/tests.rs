@@ -78,13 +78,13 @@ impl Rig {
         Rig::at(root, None)
     }
 
-    /// 提供方上来：报能起 `agy`、`claude`。
+    /// 提供方上来：报能起 `agy`、`freehand`。
     fn up(&mut self) {
         self.up_gen(&PROVIDER);
     }
 
     fn up_gen(&mut self, c: &Caller) {
-        now(self.c.coord_call(c, 1, "watch", &json!({"backends": ["agy", "claude"]}))).unwrap();
+        now(self.c.coord_call(c, 1, "watch", &json!({"backends": ["agy", "freehand"]}))).unwrap();
         self.pull();
     }
 
@@ -103,7 +103,7 @@ impl Rig {
     /// 经 `agent` 的 `start` 起一个会话，拿到它的令牌。
     fn session(&mut self, conv: &str) -> String {
         self.serve += 1;
-        let mut a = json!({"cwd": "/work/repo", "text": "hi", "backend": "claude"});
+        let mut a = json!({"cwd": "/work/repo", "text": "hi", "backend": "freehand"});
         self.c.agent_forward(PROVIDER.id, PROVIDER.generation, true, self.serve, "start", &mut a);
         self.c.agent_served(self.serve, &Outcome::Ok(json!({"conv": conv, "qid": 1})));
         a["coord_env"]["token"].as_str().unwrap().to_string()
@@ -726,14 +726,14 @@ fn who_is_to() {
         generation: 9,
         ..PROVIDER
     };
-    now(r.c.coord_call(&other, 1, "watch", &json!({"backends": ["claude"]}))).unwrap();
+    now(r.c.coord_call(&other, 1, "watch", &json!({"backends": ["freehand"]}))).unwrap();
     let find = |r: &Rig, to: &str| r.c.find_party_for_test(to);
     assert_eq!(find(&r, "agy").unwrap(), ("finyard.acp".into(), None, Some("agy".into())));
-    assert_eq!(find(&r, "c0").unwrap(), ("finyard.acp".into(), Some("c0".into()), Some("claude".into())));
+    assert_eq!(find(&r, "c0").unwrap(), ("finyard.acp".into(), Some("c0".into()), Some("freehand".into())));
     assert_eq!(find(&r, "other").unwrap(), ("finyard.other".into(), None, None));
-    assert_eq!(find(&r, "finyard.other/claude").unwrap().0, "finyard.other");
-    let e = find(&r, "claude").unwrap_err();
-    assert!(e.code == "ambiguous" && e.text.unwrap().contains("finyard.acp/claude"));
+    assert_eq!(find(&r, "finyard.other/freehand").unwrap().0, "finyard.other");
+    let e = find(&r, "freehand").unwrap_err();
+    assert!(e.code == "ambiguous" && e.text.unwrap().contains("finyard.acp/freehand"));
     let e = r.tool(&a, "assign", json!({"to": "nobody", "title": "t", "body": "b"})).unwrap_err();
     assert!(e.code == "not_found" && e.text.unwrap().contains("agy"));
     assert_eq!(
@@ -744,7 +744,7 @@ fn who_is_to() {
     assert_eq!(r.tool(&a, "assign", bad).unwrap_err().code, "bad_args");
     // 只有一家在跑的，就是它
     r.c.gen_end(other.id, other.generation);
-    assert_eq!(find(&r, "claude").unwrap().0, "finyard.acp");
+    assert_eq!(find(&r, "freehand").unwrap().0, "finyard.acp");
     // 新开的会话和交办的一方同一个目录
     r.assign(&a, json!({}));
     assert_eq!(r.got.pop().unwrap()["cwd"], "/work/repo");
@@ -857,7 +857,7 @@ fn records_and_tasks() {
     for k in ["need_answered", "need_opened", "task_progress", "task_delivered", "task_sent"] {
         assert_eq!(l.iter().filter(|x| *x == k).count(), 1, "{k} {l:?}");
     }
-    let l = kinds(r.records(json!({"agent": "claude"})));
+    let l = kinds(r.records(json!({"agent": "freehand"})));
     assert_eq!(l, ["need_opened", "task_sent", "session_opened"], "它交办出去的也算它的");
     r.done();
 }

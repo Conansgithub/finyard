@@ -209,7 +209,7 @@ impl Coord {
             };
             hits = self.backends.iter().filter(|(b, p)| b == name && ok(p)).map(|(b, p)| new(p, Some(b))).collect();
             if hits.is_empty() && only.is_none() {
-                // 整个 id，或者最后一段：`finyard.claude` 写 `claude` 也认
+                // 整个 id，或者最后一段：`finyard.other` 写 `other` 也认
                 let named = |p: &&String| *p == name || p.rsplit('.').next() == Some(name);
                 hits = self.providers().iter().filter(named).map(|p| new(p, None)).collect();
             }

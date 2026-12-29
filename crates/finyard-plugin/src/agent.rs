@@ -66,10 +66,10 @@ impl Capabilities {
 /// `info` 事件 v1.1 多带的字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfoExt {
-    /// 提供方是哪一类，例如 `"claude"`、`"acp"`
+    /// 提供方是哪一类，例如 `"acp"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// 这个提供方能起的外部代理，例如 `["claude", "agy"]`。`start` 的 `backend` 从里面取
+    /// 这个提供方能起的外部代理，例如 `["agy", "freehand"]`。`start` 的 `backend` 从里面取
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
     pub capabilities: Capabilities,
@@ -343,11 +343,11 @@ mod tests {
         let v1 = InfoExt::from_info(&json!({"today_usd": 0.5, "version": "2.1", "models": []}));
         assert_eq!((v1.provider, v1.backends.len(), v1.capabilities), (None, 0, Capabilities::V1));
         let v11 = InfoExt::from_info(&json!({
-            "provider": "acp", "backends": ["agy", "claude", "Bad Name"],
+            "provider": "acp", "backends": ["agy", "freehand", "Bad Name"],
             "capabilities": {"resume": true, "mcp_inject": true, "idle_stop_cfg": true, "later_added": true},
         }));
         assert_eq!(v11.provider.as_deref(), Some("acp"));
-        assert_eq!(v11.backends, ["agy", "claude"]);
+        assert_eq!(v11.backends, ["agy", "freehand"]);
         let c = v11.capabilities;
         assert!(c.resume && c.mcp_inject && c.idle_stop_cfg && !c.set_model && !c.budget_usd && !c.choices);
     }

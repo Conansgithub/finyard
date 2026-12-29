@@ -28,8 +28,7 @@ finyard 由三层底座与插件生态组成：
 | `crates/finyard-shell` | 库 | 零 GUI 依赖的纯逻辑壳层（布局树、主题、关闭守护、通知队列、声明式状态机、共享内存画布状态机、控制协议解析与格式化） |
 | `crates/finyard-app` | 库 + `finyard` | 基于 GPUI + GPUI Kit 的桌面主程序：多分区壳层、23 种声明式组件与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 与零泄漏纹理释放）、虚拟屏零抢焦点启动支持及 `#[gpui_kit::test]` 自动化交互测试套件 |
 | `crates/finyard-plugins` | `manager` / `example` / `testkit` | 内置插件管理、示例插件以及集成测试辅助插件 |
-| `crates/finyard-claude` | 库 + `finyard-claude` / `fake-claude` | Claude Code 能力提供方插件（无界面，`provides = ["agent"]`）及离线模拟测试二进制 |
-| `crates/finyard-acp` | 库 + `finyard-acp` | 统一的外部代理提供方插件（无界面，`provides = ["agent"]`）：经 ACP 接 `agy`、Claude Code 等多种编程代理，一个会话一个代理进程，按空闲时长回收与唤醒，并接 `host.coord` 收交办、报事实；内置的 `freehand` 不起代理进程，另可经 `agents.json` 和官方 ACP 注册表接更多代理 |
+| `crates/finyard-acp` | 库 + `finyard-acp` | 统一的外部代理提供方插件（无界面，`provides = ["agent"]`）：内置 `agy`（经 ACP 接入，默认）与 `freehand`（纯 Rust 零外部进程），一个会话一个代理进程，按空闲时长回收与唤醒，并接 `host.coord` 收交办、报事实；包括 Claude Code、Codex 等在内的其他 ACP 外部代理均经 `agents.json` 或官方 ACP 注册表按需接入，不再作为独立内置插件随包分发 |
 | `crates/finyard-freehand` | 库 | 极简编程智能体的核心：一个循环、一个 `bash` 工具、模型能改的上下文，直连模型的 API；由 `finyard-acp` 接成内置后端 `freehand` |
 | `crates/finyard-chat` | 库 + `finyard-chat` | 对话界面插件（`uses = ["agent", "host.worktree"]`），同时接多个提供方 |
 | `crates/finyard-workspaces` | 库 + `finyard-workspaces` | 工作区总览插件（`uses = ["agent", "host.worktree"]`）：按 5 态看全部会话，建、看、清理 git 工作区 |
@@ -68,7 +67,7 @@ finyard 由三层底座与插件生态组成：
 | 类型 | 清单声明 | 独立进程 | 典型示例 |
 |---|---|---|---|
 | **带进程带界面** | `[process]` + `[ui]`（`mode = "declarative"`） | 有 | 插件管理、示例插件、终端、SSH、工作区、待处理、对话插件（全部采用声明式 JSON） |
-| **纯进程能力方** | `[process]` | 有 | Claude Code 适配插件、统一外部代理插件 |
+| **纯进程能力方** | `[process]` | 有 | 统一外部代理插件（`finyard.acp`） |
 | **纯数据插件** | `[theme]` | 无 | 浅色/深色主题 |
 
 - 仅内置且声明 `uses = ["host.plugins"]` 的插件为**固定插件**（当前即插件管理），禁止停用或在正常运行时被重启，确保用户始终保有管理入口。
@@ -114,7 +113,7 @@ finyard 由三层底座与插件生态组成：
 
 ## 5. 插件间能力依赖（单层规则）
 
-核心支持插件向其他插件提供能力（例如 `finyard.acp`、`finyard.claude` 提供 `agent`，`finyard.chat`、`finyard.workspaces` 消费 `agent`），采用**严格单层依赖**：
+核心支持插件向其他插件提供能力（例如 `finyard.acp` 提供 `agent`，`finyard.chat`、`finyard.workspaces` 消费 `agent`），采用**严格单层依赖**：
 
 - **规则**：凡 `provides` 非空的插件，其 `uses` 中不得包含其他插件提供的能力（只允许使用底座能力）。
 - **双重校验**：读取 `plugin.toml` 时静态校验；运行期每次转发 `call`/`sub` 时按该代次启动时锁定的清单快照二次校验。
@@ -146,7 +145,7 @@ B 这一轮结束 ──▶ finyard.acp 停掉 B 的进程，收光它的后代�
 - **严格配额与降级保护**：层级深度（6 层）、节点数（500）、消息流节点数（2000）、画布数量（4 块）及每段文本字节数均在主程序侧强校验，不合规节点降级为安全占位并限频回发 `warn`。
 - **像素画布渲染与零泄漏释放**：共享内存像素经后台拷贝线程按行条带原子读出后异步唤醒 GPUI 界面线程，在 `ShmCanvasElement` 中增量合成 BGRA8 后备缓冲并以 1:1 物理像素（HiDPI 零模糊）提交 Metal 纹理；换帧、清零、离树、切换插件与退出 5 个出口均显式调用 `cx.drop_image` 释放旧纹理，杜绝显存泄漏。
 - **旧式界面清单门禁**：核心扫描用户插件目录时，若清单 `[ui]` 仍声明旧式界面文件路径（`file`），一律标记 `manifest_error` 并拒绝启动；界面层亦仅支持声明式视图。
-- **给界面让出 CPU**：外部代理（`finyard-acp` 起的各种代理、`finyard-claude` 起的 `claude`）启动时把自己的 CPU 优先级调低一档（`nice` 比起它的插件高 10），它们起的编译、测试跟着低，机器忙时先顾主程序和界面。系统不让调只记一行日志，不影响启动；主程序、界面线程和插件自己不降。
+- **给界面让出 CPU**：外部代理（`finyard-acp` 起的各种代理）启动时把自己的 CPU 优先级调低一档（`nice` 比起它的插件高 10），它们起的编译、测试跟着低，机器忙时先顾主程序和界面。系统不让调只记一行日志，不影响启动；主程序、界面线程和插件自己不降。
 - **非目标与能力边界**：
   - 不提供沙箱隔离（插件进程拥有与当前用户同等的本机权限，因此用户插件须显式确认启用）；
   - 不内置 WebView 或网页渲染引擎；

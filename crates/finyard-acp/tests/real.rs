@@ -1,7 +1,6 @@
 //! 真的外部代理各跑一遍：说一句、空闲停、唤醒、核对它还记得前面的话、进程和后代归零、它自己的配置文件没变。
 //! 要联网、用本机的登录和额度，所以默认不跑：
 //!   cargo test -p finyard-acp --test real -- --ignored --nocapture --test-threads 1 agy
-//! Claude Code 要先有它的 ACP 桥；不在 `PATH` 里的用 `FINYARD_ACP_CLAUDE_BIN` 指。
 //! `FINYARD_REAL_ACP_MODEL` 可以指定用哪个模型（便宜的）。
 mod common;
 use common::*;
@@ -92,10 +91,4 @@ fn real(name: &str) {
 #[ignore = "真的 agy，要联网和额度"]
 fn agy() {
     real("agy");
-}
-
-#[test]
-#[ignore = "真的 Claude Code，要联网和额度"]
-fn claude() {
-    real("claude");
 }

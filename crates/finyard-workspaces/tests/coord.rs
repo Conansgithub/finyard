@@ -36,16 +36,26 @@ impl Base {
             let args = json!(["--fake-state", state(), "--fake-log", state().join("log")]).to_string();
             // SAFETY: 别的测试都在 `ONE` 外面等着，没有别的线程在读环境变量。
             unsafe {
-                for k in ["AGY", "CLAUDE"] {
-                    std::env::set_var(format!("FINYARD_ACP_{k}_BIN"), bin("fake-acp"));
-                    std::env::set_var(format!("FINYARD_ACP_{k}_ARGS"), &args);
-                }
+                std::env::set_var("FINYARD_ACP_AGY_BIN", bin("fake-acp"));
+                std::env::set_var("FINYARD_ACP_AGY_ARGS", &args);
                 // 不等本机登录 shell 的启动脚本；协调工具桥只许从摆好的那一套里找
                 std::env::set_var("SHELL", "");
                 std::env::remove_var("FINYARD_MCP_BIN");
             }
         });
         std::fs::create_dir_all(state()).unwrap();
+        // 通过 agents.json 注册第二个通用 ACP 模拟代理 `worker`，与内置 `agy`、`freehand` 一同验收跨代理交办与切换
+        let acp_data = b.dir().join("home/data").join(ACP);
+        std::fs::create_dir_all(&acp_data).unwrap();
+        let agents_cfg = json!({
+            "agents": [{
+                "id": "worker",
+                "name": "Worker",
+                "command": bin("fake-acp"),
+                "args": ["--fake-state", state(), "--fake-log", state().join("log")]
+            }]
+        });
+        std::fs::write(acp_data.join("agents.json"), agents_cfg.to_string()).unwrap();
         b
     }
 
@@ -261,7 +271,7 @@ fn permits_go_round() {
 
 // ───────────── 派活
 
-/// A（agy）经它挂的协调工具交办给 claude：核心新开一个一次性会话 B。B 汇报进展不叫醒 A，交回以后结果送回 A，
+/// A（agy）经它挂的协调工具交办给 worker：核心新开一个一次性会话 B。B 汇报进展不叫醒 A，交回以后结果送回 A，
 /// B 的进程马上停，连同它起的协调工具桥、脱离出去的后台命令，一个不剩。
 #[test]
 fn assign_goes_round() {
@@ -274,7 +284,7 @@ fn assign_goes_round() {
         "fake:sleep 3000",
         "fake:mcpcall report_result {\"task_id\":\"$TASK\",\"summary\":\"只有一个文件 a.txt\",\"evidence\":[\"a.txt:1\"]}",
     ];
-    let args = json!({"to": "claude", "title": "看仓库", "body": body.join("\n")});
+    let args = json!({"to": "worker", "title": "看仓库", "body": body.join("\n")});
     say(&c, 1, &format!("fake:mcpcall assign {args}"));
     c.until("B 汇报了进展", |c| of(c, Kind::TaskProgress).len() == 1);
     // 索引晚一秒写
@@ -340,11 +350,11 @@ fn a_stopped_one_shot_wakes_for_the_answer() {
         "fake:next fake:mcpcall report_result {\"task_id\":\"$TASK\",\"summary\":\"照人说的做了\"}",
         "fake:mcpcall ask {\"question\":\"用哪一种？\",\"options\":[\"甲\",\"乙\"]}",
     ];
-    let args = json!({"to": "claude", "title": "要问人的", "body": ask.join("\n")});
+    let args = json!({"to": "worker", "title": "要问人的", "body": ask.join("\n")});
     say(&c, 1, &format!("fake:mcpcall assign {args}"));
     let k = card(&mut c, "用哪一种");
     assert_eq!(opts(&k), ["甲", "乙"]);
-    let is_b = |s: &Value| s["backend"] == "claude";
+    let is_b = |s: &Value| s["backend"] == "worker";
     c.until("B 停了，等人", |c| {
         sum(c, is_b).is_some_and(|s| s["state_5"] == "stopped") && agents().len() == 1
     });
@@ -356,7 +366,7 @@ fn a_stopped_one_shot_wakes_for_the_answer() {
     assert_eq!(sums(&c).len(), 2, "是原来那个会话接着做的");
     c.until("B 又停了", |_| agents().len() == 1);
 
-    let args = json!({"to": "claude", "title": "会崩的", "body": "fake:crash"});
+    let args = json!({"to": "worker", "title": "会崩的", "body": "fake:crash"});
     say(&c, 1, &format!("fake:mcpcall assign {args}"));
     let k = card(&mut c, "会崩的");
     assert!(k["title"].as_str().unwrap().contains("退了"), "{k}");
@@ -395,15 +405,15 @@ fn worktrees_backends_and_idle() {
     // 选另一种代理
     c.cb(CHAT, "pick-open", json!([1]));
     c.until("三种代理都在", |c| c.prop(CHAT, "picks").as_array().is_some_and(|p| p.len() == 3));
-    let claude = c
+    let worker = c
         .prop(CHAT, "picks")
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["value"].as_str().unwrap().contains("claude"))
+        .find(|p| p["value"].as_str().unwrap().contains("worker"))
         .unwrap()["value"]
         .clone();
-    c.cb(CHAT, "pick", json!([claude]));
+    c.cb(CHAT, "pick", json!([worker]));
     say(&c, 1, "fake:sleep 1200");
     let row = |c: &Core| c.row("task/e2e").map(|r| (r["status"].clone(), r["sub"].as_str().unwrap().to_string()));
     c.until("工作区那一行在干活", |c| {
@@ -411,7 +421,7 @@ fn worktrees_backends_and_idle() {
     });
     c.until("会话开在新工作区里", |c| sum(c, |s| s["cwd"] == json!(path)).is_some());
     let s = sum(&c, |s| s["cwd"] == json!(path)).unwrap();
-    assert_eq!((&s["backend"], &s["provider"]), (&json!("claude"), &json!("acp")));
+    assert_eq!((&s["backend"], &s["provider"]), (&json!("worker"), &json!("acp")));
     assert_eq!(s["worktree"], json!(finyard_core::worktree::wt_id(Path::new(&path))));
     c.until("说完了", |c| lines(c, 1).contains("slept"));
 

@@ -68,7 +68,7 @@ pub fn tmp(name: &str) -> PathBuf {
 }
 
 impl H {
-    /// `agy`、`claude` 两份模板都指到 `fake-acp`，带上 `extra` 参数；会话记在 `<目录>/state`，续得上。
+    /// `agy` 模板指到 `fake-acp`，带上 `extra` 参数；会话记在 `<目录>/state`，续得上。
     pub fn new(name: &str, t: Timing, extra: &[&str]) -> H {
         Self::open(tmp(name), t, extra)
     }

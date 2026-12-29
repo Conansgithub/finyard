@@ -274,7 +274,7 @@ fn coord_token_stays_inside() {
     // 头一次没准备好的隔 250 毫秒再报
     std::thread::sleep(Duration::from_millis(600));
     p.serve("list", json!({}), false);
-    let up = json!({"backends": ["agy", "claude", "freehand"]});
+    let up = json!({"backends": ["agy", "freehand"]});
     assert_eq!(p.calls("watch"), [&up, &up]);
     let ends: Vec<&Value> = p.calls("turn_end").iter().map(|a| &a["turn_seq"]).collect();
     assert_eq!(ends, [&json!(1), &json!(1), &json!(2)], "第一轮的报了两次，第二轮的照报");

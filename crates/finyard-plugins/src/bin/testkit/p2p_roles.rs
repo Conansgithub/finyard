@@ -17,7 +17,7 @@
 //! - `sdkcons`：用小库的使用方。`cb`：`sub [to, method, 参数]`（同步等接通，写回 `subbed`）；
 //!   `call [to, method, 参数, 超时秒]`（同步等，写回 `called` 和自己的内存）；`then [to, method, 参数]`（不等）。
 //!   `on_sub_event` 只数条数、记最后一条的经过；`on_unsub`、`on_peer` 写回。`count` 写回收到的事件数和内存。
-//! - `agentcons`：用小库调 Claude Code 插件（`finyard.claude`）的 `agent`（第 2 步工序 4 的检查用）。`cb`：
+//! - `agentcons`：用小库调外部代理插件（默认 `finyard.acp`）的 `agent` 能力。`cb`：
 //!   `call [method, 参数, 记号]`（不等，回包写回 `{t:"reply", tag, ok}` 或 `{t:"reply", tag, code}`）；
 //!   `sub [method, 参数, 记号]`（同步等接通，写回 `{t:"subbed", tag, sub}` 或 `code`）；`unsub [号]`。
 //!   每条订阅事件原样写回 `{t:"event", sub, name, data}`；`delta` 的字里有「@<单调钟毫秒>;」的，
@@ -296,7 +296,7 @@ pub fn sdkcons() {
         .run();
 }
 
-const CLAUDE: &str = "finyard.claude";
+const AGENT_PEER: &str = "finyard.acp";
 
 /// 出字里的「@<毫秒>;」记号，到现在过了多少毫秒。
 fn marks_lat(text: &str) -> Vec<f64> {
@@ -319,19 +319,26 @@ pub fn agentcons() {
     App::new(())
         .on("call", |_, cx, _, a| {
             let tag = a.get(2).cloned().unwrap_or(Value::Null);
-            // 60 秒：第一次起 claude 要等登录 shell 的 PATH（最多 15 秒）
-            cx.call_to_then_timeout(CLAUDE, "agent", a[0].as_str().unwrap_or(""), &a[1], Duration::from_secs(60), move |_, cx, r| {
-                match r {
-                    Ok(v) => set(cx, json!({"t": "reply", "tag": tag, "ok": v})),
-                    Err(e) => set(cx, json!({"t": "reply", "tag": tag, "code": code_of(&e)})),
-                }
-                Ok(())
-            })?;
+            // 60 秒：第一次起外部代理可能要等登录 shell 的 PATH（最多 15 秒）
+            cx.call_to_then_timeout(
+                AGENT_PEER,
+                "agent",
+                a[0].as_str().unwrap_or(""),
+                &a[1],
+                Duration::from_secs(60),
+                move |_, cx, r| {
+                    match r {
+                        Ok(v) => set(cx, json!({"t": "reply", "tag": tag, "ok": v})),
+                        Err(e) => set(cx, json!({"t": "reply", "tag": tag, "code": code_of(&e)})),
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(())
         })
         .on("sub", |_, cx, _, a| {
             let tag = a.get(2).cloned().unwrap_or(Value::Null);
-            match cx.sub(CLAUDE, "agent", a[0].as_str().unwrap_or(""), &a[1]) {
+            match cx.sub(AGENT_PEER, "agent", a[0].as_str().unwrap_or(""), &a[1]) {
                 Ok(id) => set(cx, json!({"t": "subbed", "tag": tag, "sub": id})),
                 Err(e) => set(cx, json!({"t": "subbed", "tag": tag, "code": code_of(&e)})),
             }

@@ -6,7 +6,6 @@ members = [
     "crates/finyard-shell",
     "crates/finyard-app",
     "crates/finyard-plugins",
-    "crates/finyard-claude",
     "crates/finyard-chat",
     "crates/finyard-term",
     "crates/finyard-ssh",

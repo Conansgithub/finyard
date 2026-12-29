@@ -1,5 +1,5 @@
 //! 几个 `agent` 提供方一起在时的对话插件：发现、合并、切换，v1 和 v1.1 各按各的能力来。
-//! 一个 v1 提供方（照现在的 `finyard.claude`：`info` 里没有 `capabilities`），一个 v1.1 提供方（统一的 ACP，两个后端）。
+//! 一个 v1 提供方（`info` 里没有 `capabilities` 的模拟提供方），一个 v1.1 提供方（统一的 ACP，两个后端）。
 mod common;
 use common::*;
 use finyard_chat::fleet::Id;
@@ -8,7 +8,7 @@ use finyard_plugin::serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_finyard-chat");
-const V1: &str = "finyard.claude";
+const V1: &str = "mock.v1";
 const ACP: &str = "finyard.acp";
 
 fn sum(conv: &str, state: &str, updated: u64, rev: u64) -> Value {
@@ -28,7 +28,7 @@ fn v1_info() -> Value {
 }
 
 fn acp_info() -> Value {
-    json!({"provider": "acp", "backends": ["agy", "claude"], "today_usd": 100.0, "models": [],
+    json!({"provider": "acp", "backends": ["agy", "freehand"], "today_usd": 100.0, "models": [],
         "capabilities": {"resume": true, "set_model": false, "budget_usd": false, "choices": false, "mcp_inject": true, "idle_stop_cfg": true}})
 }
 
@@ -48,7 +48,7 @@ fn come_up(r: &mut Rig, id: &str, name: &str, sums: Vec<Value>, info: Value) {
 fn both(v1: Vec<Value>, acp: Vec<Value>) -> Rig {
     let mut r = Rig::start(BIN, "finyard.chat", None);
     r.open(1);
-    come_up(&mut r, V1, "Claude Code", v1, v1_info());
+    come_up(&mut r, V1, "Mock V1", v1, v1_info());
     come_up(&mut r, ACP, "ACP", acp, acp_info());
     r
 }
@@ -94,7 +94,7 @@ fn merges_sessions_in_five_groups() {
                 sum("b-ask", "idle", 20, 1),
                 json!({"state_5": "waiting_human", "backend": "agy", "provider": "acp"}),
             ),
-            with(sum("b-sub", "idle", 30, 2), json!({"state_5": "waiting_agent", "backend": "claude"})),
+            with(sum("b-sub", "idle", 30, 2), json!({"state_5": "waiting_agent", "backend": "freehand"})),
             with(sum("b-off", "idle", 40, 3), json!({"state_5": "stopped", "backend": "agy"})),
         ],
     );
@@ -102,23 +102,23 @@ fn merges_sessions_in_five_groups() {
         "#等你 1",
         "b-ask|agy（ACP）|等你批准",
         "#在干活 1",
-        "a-run|Claude Code · 在干活|",
+        "a-run|Mock V1 · 在干活|",
         "#等别的代理 1",
-        "b-sub|claude（ACP） · 等别的代理|",
+        "b-sub|freehand（ACP） · 等别的代理|",
         "#空闲 1",
-        "a-idle|Claude Code · 空闲|",
+        "a-idle|Mock V1 · 空闲|",
         "#已停 2",
         "b-off|agy（ACP） · 已停|",
-        "a-bad|Claude Code|接不上",
+        "a-bad|Mock V1|接不上",
     ];
     assert_eq!(rows(&r, 1), want);
     assert_eq!((r.str(1, "count"), r.str(1, "banner")), ("6 个".into(), "".into()));
     assert_eq!(r.str(1, "today"), "今天花了 $1.25", "不按美元记的提供方不算进来");
-    // ACP 的进程没了：它名下的全是已停，Claude 的照旧，也不重拿
+    // ACP 的进程没了：它名下的全是已停，v1 提供方的照旧，也不重拿
     r.peer(ACP, "ACP", "down");
     r.drain(50);
     let got = rows(&r, 1);
-    assert_eq!(&got[..4], ["#在干活 1", "a-run|Claude Code · 在干活|", "#空闲 1", "a-idle|Claude Code · 空闲|"]);
+    assert_eq!(&got[..4], ["#在干活 1", "a-run|Mock V1 · 在干活|", "#空闲 1", "a-idle|Mock V1 · 空闲|"]);
     assert_eq!(got[4], "#已停 4");
     assert_eq!(r.str(1, "banner"), "ACP 插件在重启");
     // 回来以后只向它重拿
@@ -173,7 +173,7 @@ fn idle_deadline_and_state_events() {
 fn calls_go_to_the_owner() {
     let mut r = both(vec![sum("same", "idle", 1, 1), sum("only-a", "idle", 3, 2)], vec![sum("same", "idle", 2, 1)]);
     let keys: Vec<String> = rows(&r, 1).iter().map(|x| x.split('|').next().unwrap().to_string()).collect();
-    assert_eq!(keys, ["#空闲 3", "only-a", "finyard.acp/same", "finyard.claude/same"]);
+    assert_eq!(keys, ["#空闲 3", "only-a", "finyard.acp/same", "mock.v1/same"]);
     // 没带提供方的「same」说不清是谁的：不开，提醒再点
     r.cb(1, "open", json!(["same"]));
     r.no_call(ACP, "history", 100);
@@ -202,7 +202,7 @@ fn calls_go_to_the_owner() {
 fn v1_only_stays_v1_on_the_wire() {
     let mut r = Rig::start(BIN, "finyard.chat", None);
     r.open(1);
-    come_up(&mut r, V1, "Claude Code", vec![sum("a", "idle", 1, 1)], v1_info());
+    come_up(&mut r, V1, "Mock V1", vec![sum("a", "idle", 1, 1)], v1_info());
     r.cb(1, "new-conv", json!([]));
     r.cb(1, "folder", json!(["/"]));
     r.drain(50);
@@ -244,11 +244,11 @@ fn start_with_backend_workspace_and_idle() {
             .collect()
     };
     // 默认用最近动过的会话的那个代理（v1 的）：它没有空闲时间可调
-    assert_eq!(texts(&r), ["Claude Code", "工作区 main"]);
+    assert_eq!(texts(&r), ["Mock V1", "工作区 main"]);
     r.cb(1, "pick-open", json!([1]));
     r.drain(50);
     let names: Vec<Value> = r.prop(1, "picks").as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
-    assert_eq!(names, ["agy（ACP）", "claude（ACP）", "Claude Code"]);
+    assert_eq!(names, ["agy（ACP）", "freehand（ACP）", "Mock V1"]);
     r.cb(1, "pick", json!([format!("{ACP}/agy")]));
     // 换成 ACP：问一次它的默认空闲时间
     let p = r.call(ACP, "set_policy");
@@ -308,7 +308,7 @@ fn first_words_wait_for_workspace() {
     }
 }
 
-/// 按 `capabilities` 显示：ACP 不能换模型、不按美元记、能调空闲时间；Claude（v1）反过来。
+/// 按 `capabilities` 显示：ACP 不能换模型、不按美元记、能调空闲时间；v1 提供方反过来。
 /// 空闲时间显示提供方回的实际值；说了支持又回不支持的，这一项拿掉。
 #[test]
 fn capabilities_and_idle_policy() {
@@ -322,7 +322,7 @@ fn capabilities_and_idle_policy() {
     );
     open(&mut r, V1, "a", "a", vec![end.clone()]);
     assert_eq!((r.prop(1, "no-model"), r.prop(1, "bar")), (json!(false), json!([])));
-    assert_eq!(r.str(1, "meta"), "Claude Code · 第 2 轮 · 已花 $0.50");
+    assert_eq!(r.str(1, "meta"), "Mock V1 · 第 2 轮 · 已花 $0.50");
     assert_eq!(r.prop(1, "lines")[0]["text"], "这一轮 $0.04 · 18 秒");
     assert!(!r.calls.iter().any(|c| c["method"] == "set_policy"), "v1 的不问");
     r.cb(1, "back", json!([]));

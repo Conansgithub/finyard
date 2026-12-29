@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 pub use screen::*;
 
 const BIN: &str = env!("CARGO_BIN_EXE_finyard-workspaces");
-const V1: &str = "finyard.claude";
+const V1: &str = "mock.v1";
 const ACP: &str = "finyard.acp";
 const REPOS: usize = 4;
 const WTS: usize = 5;
@@ -80,7 +80,7 @@ fn sess(i: usize, rev: u64, state: usize) -> Value {
         v["state"] = json!(["waiting", "running", "idle", "off", "broken"][state % 5]);
     } else {
         v["state_5"] = json!(["waiting_human", "working", "waiting_agent", "idle", "stopped"][state % 5]);
-        (v["worktree"], v["branch"], v["backend"]) = (json!(wt_id(r, w)), json!(BRANCHES[w]), json!(["agy", "claude"][i % 4 / 2]));
+        (v["worktree"], v["branch"], v["backend"]) = (json!(wt_id(r, w)), json!(BRANCHES[w]), json!(["agy", "freehand"][i % 4 / 2]));
         if state % 5 == 3 {
             v["idle_deadline_ms"] = json!(now + i as u64 * 9000);
         }
@@ -144,14 +144,14 @@ fn main() {
     r.auto = Some(Box::new(fake_git));
     r.open(1);
     let (a, b): (Vec<_>, Vec<_>) = (0..SESSIONS).map(|i| sess(i, 1, i / 3)).partition(|s| s.get("state").is_some());
-    come_up(&mut r, V1, "Claude Code", a, json!({"today_usd": 4.12, "version": "2", "models": []}));
+    come_up(&mut r, V1, "Mock V1", a, json!({"today_usd": 4.12, "version": "2", "models": []}));
     let caps = json!({"resume": true, "budget_usd": false, "idle_stop_cfg": true});
     come_up(
         &mut r,
         ACP,
         "ACP",
         b,
-        json!({"provider": "acp", "backends": ["agy", "claude"], "capabilities": caps}),
+        json!({"provider": "acp", "backends": ["agy", "freehand"], "capabilities": caps}),
     );
     r.drain(1200);
     let rows = r.prop(1, "rows");
@@ -191,7 +191,7 @@ fn main() {
         ACP,
         "ACP",
         b,
-        json!({"provider": "acp", "backends": ["agy", "claude"], "capabilities": caps}),
+        json!({"provider": "acp", "backends": ["agy", "freehand"], "capabilities": caps}),
     );
     ui.resize(588, 660);
     ui.set(&r.prop(1, "ui"));

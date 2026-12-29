@@ -28,8 +28,7 @@
 | **纯逻辑壳层** | `crates/finyard-shell` | 零 GUI 依赖的布局切分树、主题令牌映射、关闭守护事务、通知队列、声明式状态机（离树草稿、消息流、光标状态）、共享内存画布状态机与外部探针控制协议解析 |
 | **桌面界面层** | `crates/finyard-app` | 基于 GPUI + GPUI Kit 的桌面主程序：任意切分的多分区窗口与稳定分区号持久化、浅/深色主题实时切换、全部 23 种声明式 JSON 组件、Markdown 语法高亮与虚拟化消息流、共享内存像素画布（BGRA8 1:1 HiDPI 绘制与纹理零泄漏释放）、中文输入法适配、确认框/通知条、原生文件与文件夹选择框及虚拟屏测试支持 |
 | **内置基础插件** | `crates/finyard-plugins` | 插件管理（`manager`：状态/启停/重启/日志/内存监控与主题切换）、示例插件（`example`）、测试工具插件（`testkit`） |
-| **Claude Code 适配插件** | `crates/finyard-claude` | 无界面能力提供方（`provides = ["agent"]`），对接本地 `claude` CLI，支持流式事件解析、会话持久化与续接、排队/打断、权限请求与选择题转发、模型切换 |
-| **统一外部代理插件** | `crates/finyard-acp` | 经 ACP（Agent Client Protocol）接 `agy`、Claude Code 等多种编程代理的能力提供方；一个会话一个代理进程，一次性交办交回即停，长期会话空闲到点自动停、说话就唤醒，会话记录落盘可续接（见 [plugins/acp/README.md](plugins/acp/README.md)）。讲 ACP 的别的代理不用改代码：写进 `agents.json`，或者从官方 ACP 注册表里点名（见 [plugins/acp/REGISTRY.md](plugins/acp/REGISTRY.md)） |
+| **统一外部代理插件** | `crates/finyard-acp` | 经 ACP（Agent Client Protocol）统一提供 `agent` 能力：内置 `agy`（默认）与纯 Rust `freehand`；一个会话一个代理进程，一次性交办交回即停，长期会话空闲到点自动停、说话就唤醒，会话记录落盘可续接（见 [plugins/acp/README.md](plugins/acp/README.md)）。包括 Claude Code、Codex、Pi、OpenCode 在内的其他 ACP 代理均不作为独立内置插件随包分发，按需写进 `agents.json` 或从官方 ACP 注册表点名启用（见 [plugins/acp/REGISTRY.md](plugins/acp/REGISTRY.md)） |
 | **内置智能体 `freehand`** | `crates/finyard-freehand` | 纯 Rust 的极简编程智能体，就在统一外部代理插件里跑，不用装命令行工具；用 ChatGPT 订阅、API Key 或本机的模型，默认每条命令跑之前都先问（见 [crates/finyard-freehand/README.md](crates/finyard-freehand/README.md)） |
 | **对话界面插件** | `crates/finyard-chat` | 消费 `agent` 能力的对话 UI，同时接多个提供方：会话分组列表、选代理与工作区、空闲时长设置、工具调用折叠、权限/选择题交互卡片与流式输出 |
 | **工作区总览插件** | `crates/finyard-workspaces` | 按「等你、在干活、等别的代理、空闲、已停」看全部会话；登记仓库，为任务建独立的 git 工作区并就地开对话，安全清理 |
@@ -50,8 +49,7 @@
 ### 环境要求
 - macOS（仅需 Apple CommandLineTools，无需完整 Xcode；底层进程回收、目录监听与 Metal 渲染针对 macOS 实现）
 - Rust 工具链（支持 `edition = "2024"`，推荐最新 stable）
-- 如需使用内置 Claude Code 插件，本机需已安装可用的 `claude` CLI
-- 如需使用统一外部代理插件，本机需已安装并登录对应的代理：`agy`，或 `claude` 加它的 ACP 桥 `claude-agent-acp`；内置的 `freehand` 不用另装（见 [plugins/acp/README.md](plugins/acp/README.md)）
+- 如需使用统一外部代理插件，内置 `freehand` 无需另装；使用内置默认后端 `agy` 时需本机已安装并登录 `agy`；包括 Claude Code、Codex 在内的其他外部 ACP 代理可通过官方 ACP 注册表或 `agents.json` 按需启用（见 [plugins/acp/README.md](plugins/acp/README.md) 与 [plugins/acp/REGISTRY.md](plugins/acp/REGISTRY.md)）
 - 如需运行 SSH 集成测试，本机需可用的 Docker（见 `docker/test-sshd/` 与 `scripts/test-sshd.sh`）
 
 ### 构建并运行
@@ -110,13 +108,13 @@ cargo test --workspace
 ## 路线图
 
 - [x] **底座与插件机制**：多分区窗口、主题热切换、独立进程插件、看门进程、插件管理与示例插件
-- [x] **插件间能力协作与 Claude Code 对话**：`provides`/`uses` 单层依赖、调用与订阅转发、Claude Code 插件与对话插件
+- [x] **插件间能力协作与多代理对话**：`provides`/`uses` 单层依赖、调用与订阅转发、统一代理提供方与对话插件
 - [x] **本地终端与 SSH 插件**：共享内存像素画布、文件描述符转交、后代追踪、本地终端与远程 SSH 会话
 - [x] **统一事件记录与待处理中心**：跨会话权限审批、提问汇聚与操作记录查询
 - [x] **多 Agent 适配与协调**：经 ACP 统一接入外部代理，跨代理交办、交回、上报与 git 工作区总览
 - [x] **声明式 JSON 插件界面与全内置插件统一**：23 种组件、Markdown 语法高亮、虚拟化对话流与共享内存画布全面开放
 - [x] **GPUI + GPUI Kit 纯 Rust 原生渲染架构**：零 WebView、零外部 GUI 解释器、零 GPL 依赖，三层彻底解耦
-- [ ] **更多外部代理**：接入 Codex 等，统一提供方替换 `finyard-claude`
+- [x] **外部代理全面 ACP 化**：内置保留 `agy` 与 `freehand`，其余外部代理（含 Claude Code、Codex 等）统一通过官方 ACP 注册表或 `agents.json` 按需接入
 - [ ] **数据库与更多开发插件**：基于 SSH 隧道的数据库查询与设置中心
 
 ---

@@ -1,7 +1,7 @@
 #!/bin/bash
 # 编译发行版并组装可直接运行的完整目录 <目录>：
 # finyard（GPUI + GPUI Kit 主程序）、finyard-watcher、finyard-mcp、
-# plugins/（9 个内置进程插件 + 2 个内置主题）、samples/hello/（拖入用户插件示例）。
+# plugins/（8 个内置进程插件 + 2 个内置主题）、samples/hello/（拖入用户插件示例）。
 # 用法：scripts/stage.sh <目录>
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,7 +15,6 @@ taskpolicy -b cargo build -j "$CARGO_BUILD_JOBS" --release \
     -p finyard-app --bin finyard \
     -p finyard-core --bin finyard-watcher \
     -p finyard-plugins --bin manager --bin example \
-    -p finyard-claude --bin finyard-claude \
     -p finyard-chat --bin finyard-chat \
     -p finyard-term --bin finyard-term \
     -p finyard-ssh --bin finyard-ssh \
@@ -35,8 +34,6 @@ mkdir -p "$to/plugins/manager/bin"
 cp target/release/manager "$to/plugins/manager/bin/manager"
 mkdir -p "$to/plugins/example/bin"
 cp target/release/example "$to/plugins/example/bin/example"
-mkdir -p "$to/plugins/claude/bin"
-cp target/release/finyard-claude "$to/plugins/claude/bin/finyard-claude"
 mkdir -p "$to/plugins/chat/bin"
 cp target/release/finyard-chat "$to/plugins/chat/bin/finyard-chat"
 mkdir -p "$to/plugins/term/bin"

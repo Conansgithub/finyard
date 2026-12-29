@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_finyard-workspaces");
-const V1: &str = "finyard.claude";
+const V1: &str = "mock.v1";
 const ACP: &str = "finyard.acp";
 const WT: &str = "host.worktree";
 
@@ -45,12 +45,12 @@ fn sum(conv: &str, cwd: &str, extra: Value) -> Value {
 
 fn come_up(r: &mut Rig, id: &str, sums: Vec<Value>) {
     let (name, info) = if id == V1 {
-        ("Claude Code", json!({"today_usd": 1.25, "version": "2.1", "models": []}))
+        ("Mock V1", json!({"today_usd": 1.25, "version": "2.1", "models": []}))
     } else {
         let caps = json!({"resume": true, "set_model": false, "budget_usd": false, "choices": false, "mcp_inject": true, "idle_stop_cfg": true});
         (
             "ACP",
-            json!({"provider": "acp", "backends": ["agy", "claude"], "today_usd": 0, "models": [], "capabilities": caps}),
+            json!({"provider": "acp", "backends": ["agy", "freehand"], "today_usd": 0, "models": [], "capabilities": caps}),
         )
     };
     r.peer(id, name, "up");
@@ -319,7 +319,7 @@ fn three_worktrees_at_once_stay_apart() {
     // 两个挂 v1.1 的会话（带 wt_id），一个挂 v1 的（只有文件夹，而且是子文件夹）
     let at = |i: usize| mine[i].2.to_str().unwrap().to_string();
     let v11 = |i: usize, b: &str| json!({"worktree": mine[i].1, "backend": b, "state_5": "working", "branch": mine[i].0});
-    come_up(&mut r, ACP, vec![sum("s0", &at(0), v11(0, "agy")), sum("s1", &at(1), v11(1, "claude"))]);
+    come_up(&mut r, ACP, vec![sum("s0", &at(0), v11(0, "agy")), sum("s1", &at(1), v11(1, "freehand"))]);
     come_up(&mut r, V1, vec![sum("s2", &format!("{}/sub", at(2)), json!({"state": "waiting"}))]);
     let sub = |r: &Rig, b: &str| rows(r, 1).into_iter().find(|x| x.starts_with(&format!("{b}|"))).unwrap();
     assert_eq!(sub(&r, names[0]), format!("{}||干净 · 1 个在干活", names[0]));
@@ -336,7 +336,7 @@ fn three_worktrees_at_once_stay_apart() {
     select(&mut r, 1, names[2]);
     let here = r.prop(1, "d")["here"].clone();
     assert_eq!((here.as_array().unwrap().len(), &here[0]["title"]), (1, &json!("对话 s2")));
-    assert_eq!((&here[0]["hl"], &here[0]["sub"]), (&json!("等你"), &json!("Claude Code · $0.50")));
+    assert_eq!((&here[0]["hl"], &here[0]["sub"]), (&json!("等你"), &json!("Mock V1 · $0.50")));
     r.cb(1, "find", json!([here[0]["key"]]));
     wait(&mut r, "总览里选中", 3000, |r| {
         r.prop(1, "tab") == 0 && r.prop(1, "d")["name"] == "对话 s2"
@@ -367,7 +367,7 @@ fn five_states_follow_events_and_exits() {
             "#空闲 1",
             "对话 x||shop/main · agy（ACP） · 常驻 · 2 轮",
             "#已停 1",
-            "对话 old||lib · Claude Code · 已回收 · $0.50"
+            "对话 old||lib · Mock V1 · 已回收 · $0.50"
         ]
     );
     let looks = |r: &Rig| sent(r, "status").len();
@@ -430,7 +430,7 @@ fn five_states_follow_events_and_exits() {
         json!({"list": [sum("old", "/elsewhere/lib", json!({"state": "broken", "rev": 9}))]}),
     );
     wait(&mut r, "接不上", 2000, |r| {
-        rows(r, 1).contains(&"对话 old|接不上|lib · Claude Code · $0.50".to_string())
+        rows(r, 1).contains(&"对话 old|接不上|lib · Mock V1 · $0.50".to_string())
     });
 }
 

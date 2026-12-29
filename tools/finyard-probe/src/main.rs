@@ -20,7 +20,6 @@ type R = Result<(), String>;
 const BUILTIN_PROCS: &[&str] = &[
     "finyard.acp",
     "finyard.chat",
-    "finyard.claude",
     "finyard.example",
     "finyard.manager",
     "finyard.needs",
@@ -118,6 +117,13 @@ fn wait_builtin_plugins(s: &mut Session, timeout: Duration) -> Result<BTreeMap<S
         let procs_ok = BUILTIN_PROCS.iter().all(|id| map.get(*id).is_some_and(|(st, _)| st == "running"));
         let themes_ok = BUILTIN_THEMES.iter().all(|id| map.get(*id).is_some_and(|(st, _)| st == "enabled"));
         if procs_ok && themes_ok {
+            let unexpected: Vec<&String> = map
+                .keys()
+                .filter(|id| !BUILTIN_PROCS.contains(&id.as_str()) && !BUILTIN_THEMES.contains(&id.as_str()))
+                .collect();
+            if !unexpected.is_empty() {
+                return Err(format!("检测到预期之外的内置插件残留：{unexpected:?}"));
+            }
             return Ok(map);
         }
         if Instant::now() >= until {
@@ -136,7 +142,7 @@ fn wait_builtin_plugins(s: &mut Session, timeout: Duration) -> Result<BTreeMap<S
                     _ => {}
                 }
             }
-            return Err(format!("等待全部 9 插件 + 2 主题就绪超时：{missing:?}"));
+            return Err(format!("等待全部 8 插件 + 2 主题就绪超时：{missing:?}"));
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -267,10 +273,10 @@ fn accept(dist: &Path, tmp: &Path, scope: &str) -> R {
     let run_all = scope == "all";
     let want = |name: &str| run_all || scope == name;
 
-    // 1. 9 个内置进程插件 + 2 个内置主题发现与启动
+    // 1. 8 个内置进程插件 + 2 个内置主题发现与启动
     let status = wait_builtin_plugins(&mut s, Duration::from_secs(20))?;
     println!(
-        "[plugins] 全部 9/9 内置进程插件 running + 2/2 内置主题 enabled（总计 {} 条记录），前台={}",
+        "[plugins] 全部 8/8 内置进程插件 running + 2/2 内置主题 enabled（总计 {} 条记录），前台={}",
         status.len(),
         s.assert_no_focus_theft("plugins")?
     );
@@ -533,7 +539,7 @@ fn preview_check(exe: &Path, tmp: &Path) -> R {
     s.quit()?;
     let (front1_pid, front1_name) = cg::frontmost_app()?;
     println!(
-        "[preview-check] 独立启动成功：{}，窗口={w:.0}×{h:.0}，插件=9/9 running + 2/2 themes（总 {} 条），mem={mem_mib:.2} MiB，前台 {front0_name}(pid={front0_pid}) → {front_mid} → {front1_name}(pid={front1_pid})",
+        "[preview-check] 独立启动成功：{}，窗口={w:.0}×{h:.0}，插件=8/8 running + 2/2 themes（总 {} 条），mem={mem_mib:.2} MiB，前台 {front0_name}(pid={front0_pid}) → {front_mid} → {front1_name}(pid={front1_pid})",
         exe.display(),
         status.len()
     );

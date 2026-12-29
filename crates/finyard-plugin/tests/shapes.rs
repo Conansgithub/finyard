@@ -113,7 +113,7 @@ fn p2p_shapes() {
         json!({"t":"event","sub":6,"name":"items","data":{"a":1}}),
         json!({"t":"event","cap":"host.plugins","name":"changed","data":{}}),
         json!({"t":"unsub","sub":6,"reason":"down"}),
-        json!({"t":"peer","id":"finyard.claude","name":"Claude Code","caps":["agent"],"state":"up"}),
+        json!({"t":"peer","id":"finyard.acp","name":"外部代理","caps":["agent"],"state":"up"}),
         json!({"t":"serve","id":88,"from":"finyard.chat","from_gen":3,"cap":"agent","method":"send","args":{}}),
         json!({"t":"serve","id":89,"from":"finyard.chat","from_gen":3,"cap":"agent","method":"conv","args":{},"sub":true}),
         // V3：转交连接
@@ -125,10 +125,10 @@ fn p2p_shapes() {
         assert_eq!(serde_json::to_value(&m).unwrap(), v, "来回不一样");
     }
     let plugin = [
-        json!({"t":"call","id":5,"cap":"agent","to":"finyard.claude","method":"send","args":{}}),
+        json!({"t":"call","id":5,"cap":"agent","to":"finyard.acp","method":"send","args":{}}),
         json!({"t":"call","id":5,"cap":"host.plugins","method":"list","args":{}}),
         json!({"t":"call","id":5,"cap":"ssh.shell","to":"finyard.ssh","method":"open","args":{},"conn":true}),
-        json!({"t":"sub","id":6,"cap":"agent","to":"finyard.claude","method":"conv","args":{}}),
+        json!({"t":"sub","id":6,"cap":"agent","to":"finyard.acp","method":"conv","args":{}}),
         json!({"t":"unsub","sub":6}),
         json!({"t":"unsub","sub":88,"reason":"no_conv"}),
         json!({"t":"served","id":88,"ok":{"x":1}}),

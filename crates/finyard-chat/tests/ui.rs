@@ -9,7 +9,7 @@ use finyard_plugin::serde_json::{Value, json};
 pub use screen::*;
 
 const BIN: &str = env!("CARGO_BIN_EXE_finyard-chat");
-const V1: &str = "finyard.claude";
+const V1: &str = "mock.v1";
 const ACP: &str = "finyard.acp";
 
 fn main() {
@@ -39,7 +39,7 @@ fn main() {
     for (id, name, sums, info) in [
         (
             V1,
-            "Claude Code",
+            "Mock V1",
             vec![
                 sum("a", "支付回调重试", 3, json!({"state": "running"})),
                 sum("b", "周报草稿", 4000, json!({"state": "off"})),
@@ -56,7 +56,7 @@ fn main() {
                     40,
                     json!({"state_5": "waiting_human", "backend": "agy", "branch": "task/export"}),
                 ),
-                sum("d", "拆分结算任务", 90, json!({"state_5": "waiting_agent", "backend": "claude"})),
+                sum("d", "拆分结算任务", 90, json!({"state_5": "waiting_agent", "backend": "freehand"})),
                 sum(
                     "e",
                     "首页文案",
@@ -64,7 +64,7 @@ fn main() {
                     json!({"state_5": "idle", "backend": "agy", "idle_deadline_ms": now + 750_000}),
                 ),
             ],
-            json!({"provider": "acp", "backends": ["agy", "claude"], "today_usd": 0, "models": [], "capabilities": caps}),
+            json!({"provider": "acp", "backends": ["agy", "freehand"], "today_usd": 0, "models": [], "capabilities": caps}),
         ),
     ] {
         r.peer(id, name, "up");

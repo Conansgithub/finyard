@@ -511,7 +511,7 @@ detached = "keep"   # 默认是 "reap"：收掉
 提供方调过 `watch` 以后，核心把要交给代理的东西发给它。没调过的收不到，交给它的 60 秒以后进待处理：
 
 ```json
-{"t":"event","cap":"host.coord","name":"deliver","data":{"id":"t12:task","what":"task","conv":null,"backend":"claude","cwd":"/path/to/repo","worktree":"wt-…","ephemeral":true,"task_id":"t12","text":"…","coord_env":{…}}}
+{"t":"event","cap":"host.coord","name":"deliver","data":{"id":"t12:task","what":"task","conv":null,"backend":"agy","cwd":"/path/to/repo","worktree":"wt-…","ephemeral":true,"task_id":"t12","text":"…","coord_env":{…}}}
 ```
 
 | 键 | 有没有 | 是什么 |
@@ -571,14 +571,14 @@ uses = ["agent"]       # 我要用的
 ### 用别人的（使用方）
 
 ```json
-{"t":"call","id":5,"cap":"agent","to":"finyard.claude","method":"send","args":{}}
+{"t":"call","id":5,"cap":"agent","to":"finyard.acp","method":"send","args":{}}
 {"t":"reply","id":5,"ok":{}}
-{"t":"sub","id":6,"cap":"agent","to":"finyard.claude","method":"conv","args":{}}
+{"t":"sub","id":6,"cap":"agent","to":"finyard.acp","method":"conv","args":{}}
 {"t":"reply","id":6,"ok":{}}
 {"t":"event","sub":6,"name":"items","data":{}}
 {"t":"unsub","sub":6}
 {"t":"unsub","sub":6,"reason":"down"}
-{"t":"peer","id":"finyard.claude","name":"Claude Code","caps":["agent"],"state":"up"}
+{"t":"peer","id":"finyard.acp","name":"外部代理","caps":["agent"],"state":"up"}
 ```
 
 - `call` 带 `to` 是调插件，不带是调主程序。`sub` 是订阅：回 `ok` 就接通了，之后的事件带 `"sub":<你的 id>`。`id` 和 `call` 用同一个号段。
@@ -654,7 +654,7 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 | 字段 | 值 | 不写 |
 |---|---|---|
 | `worktree` | `host.worktree` 给的 `wt_id`。目录还是看 `cwd` | 不绑工作区 |
-| `backend` | 起哪个外部代理，取自 `info` 的 `backends`，例如 `"agy"`、`"claude"` | 提供方的默认 |
+| `backend` | 起哪个外部代理，取自 `info` 的 `backends`，例如 `"agy"`、`"freehand"` 或注册表里的代理 ID | 提供方的默认 |
 | `idle_stop_secs` | 这个会话空闲多久停进程，1 到 86400 | 提供方的默认，900（15 分钟） |
 | `ephemeral` | `true`：一次性交办，这一轮交回就停进程 | `false` |
 | `coord_env` | `{"token":…,"endpoint":…}`，协调通道 | 不挂协调工具 |
@@ -667,8 +667,8 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 
 | 字段 | 值 |
 |---|---|
-| `provider` | 提供方是哪一类，例如 `"claude"`、`"acp"` |
-| `backends` | 能起的外部代理，例如 `["claude","agy"]` |
+| `provider` | 提供方是哪一类，例如 `"acp"` |
+| `backends` | 能起的外部代理，例如 `["agy","freehand"]` |
 | `capabilities` | `{"resume":…,"set_model":…,"budget_usd":…,"choices":…,"mcp_inject":…,"idle_stop_cfg":…}`，都是布尔值，没写的算假 |
 
 `info` 里没有 `capabilities` 的是 v1 提供方：按前四项真、后两项假算。界面照它把不支持的按钮变灰或藏起来。
@@ -687,7 +687,7 @@ v1.1 只加可选字段和一个方法：v1 的提供方不认识新字段照旧
 - **`set_policy`**：不带 `conv` 改的是提供方的默认（之后新起的会话用），带了只改那一个会话；两个时间都不写是只问不改。回的是实际生效的值。不支持的提供方回 `unsupported`（v1 提供方回的是 `bad_args`，两种都当不支持）。`unload_secs` 是进程停了以后多久把会话从内存卸掉，默认 300。
 - **`answer` 的 `agent_gen`、`turn_seq`**：卡片条目里带了这两项的，回答时原样带回；带了又对不上现在这张卡（代理子进程换过、轮次过了），提供方回 `stale`，不把回答交给代理。不带不查。`agent_gen` 是代理子进程的代次，不是提供方插件的（那个叫 `provider_gen`，在 `host.needs` 和事件流里）。
 
-用统一的 ACP 提供方替换 `finyard.claude` 期间两个提供方并存，都提供 `agent`；使用方按 `peer` 发现它们，按 `info` 的 `capabilities` 区分。
+当底座中存在多个 `agent` 提供方（例如内置的 `finyard.acp` 与第三方 `agent` 插件）时，使用方统一按 `peer` 发现它们，并按 `info` 的 `capabilities` 区分各自支持的能力。
 
 ## 外部记忆挂载口
 

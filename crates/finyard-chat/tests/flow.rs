@@ -1,5 +1,5 @@
-//! 对话插件的进程级检查（第 2 步工序 6 修改 C）：起真的 `finyard-chat`，测试自己当主程序和 Claude Code 插件，
-//! 一条一条按协议回，能把回包的先后、迟到、断订阅摆成想要的样子。不开窗口、不起 claude。
+//! 对话插件的进程级检查：起真的 `finyard-chat`，测试自己当主程序和模拟 `agent` 提供方插件，
+//! 一条一条按协议回，能把回包的先后、迟到、断订阅摆成想要的样子。不开窗口、不起真实外部代理。
 //! 每项有总时限；插件是这一项自己起的子进程，结束时关它的标准输入，等它退出，2 秒不退按进程号杀掉。
 mod common;
 use finyard_plugin::serde_json::{self, Value, json};
@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_finyard-chat");
-const PEER: &str = "finyard.claude";
+const PEER: &str = "mock.v1";
 
 /// 一个视图上插件发来的属性、列表（照主程序的做法拼起来）。
 #[derive(Default, Debug)]
@@ -160,7 +160,7 @@ impl Plug {
     }
 
     fn peer(&mut self, state: &str) {
-        self.send(json!({"t":"peer","id":PEER,"name":"Claude Code","caps":["agent"],"state":state}));
+        self.send(json!({"t":"peer","id":PEER,"name":"Mock V1","caps":["agent"],"state":state}));
     }
 
     fn open(&mut self, view: u64) {
@@ -197,7 +197,7 @@ impl Plug {
             .collect()
     }
 
-    /// 起来、Claude 插件 up、开视图 1，回掉会话列表的第一页和订阅（空的）。返回会话列表订阅的号。
+    /// 起来、提供方插件 up、开视图 1，回掉会话列表的第一页和订阅（空的）。返回会话列表订阅的号。
     fn up_with_list(sums: Vec<Value>) -> (Plug, u64) {
         let mut p = Plug::start();
         p.peer("up");
@@ -460,7 +460,7 @@ fn sessions_slow_resubscribes_from_rev() {
 // ---------------- p4 第 6 条：插件的缓存有上限 ----------------
 
 /// 一直开着的对话不停地来新条目：插件记着的条目有上限（按 `sizes` 测试命令看不到，改看往前翻要不要再拿）。
-/// 来 600 个 20 KiB 的回答（12 MiB）以后往前翻，最前面那些要重新向 Claude 插件拿（说明放掉过）。
+/// 来 600 个 20 KiB 的回答（12 MiB）以后往前翻，最前面那些要重新向提供方拿（说明放掉过）。
 #[test]
 fn cache_is_bounded() {
     let (mut p, _) = Plug::up_with_list(vec![sum("a", 1, 1)]);
@@ -608,7 +608,7 @@ fn snapshot_resets_views() {
     p.ok(&h, json!({"items": items(601, 800), "rev": 1000, "more": true}));
     p.drain(100);
     assert_eq!(line_ns(&p, 1).first(), Some(&601));
-    // Claude 插件重启：从头拿，只拿回最后那些
+    // 提供方重启：从头拿，只拿回最后那些
     p.peer("down");
     p.drain(50);
     p.peer("up");
@@ -686,13 +686,13 @@ fn resub_keeps_new_lower_items() {
 // ---------------- 第 2 轮 q4 第 2 条：收起的工具的全文也受缓存上限管 ----------------
 
 /// 一轮里 300 个收起的工具，每个输出 16 KiB（合起来 4.8 MiB，超过 4 MiB）。工具行收着，只画摘要：
-/// 插件要把全文放掉（点开时向 Claude 插件再拿）。改之前整段都在「这一屏」里受保护，一条都不放，点开也不会去拿。
+/// 插件要把全文放掉（点开时向提供方再拿）。改之前整段都在「这一屏」里受保护，一条都不放，点开也不会去拿。
 #[test]
 fn collapsed_tools_bounded() {
     collapsed_tools(false);
 }
 
-/// 同上，工具都带 Claude 插件给的 `cut: true`（输出截短过，Q4）。插件放掉全文用自己的记号，不看也不改这个字段：
+/// 同上，工具都带提供方给的 `cut: true`（输出截短过，Q4）。插件放掉全文用自己的记号，不看也不改这个字段：
 /// 照样放掉、点开时去拿；拿回来的还带 `cut: true`，不许当成没拿，同一页只拿一次，拿完就停（第 3 轮 v3 第 2 条）。
 #[test]
 fn collapsed_cut_tools_bounded() {
@@ -722,7 +722,7 @@ fn collapsed_tools(cut: bool) {
     let h = p.call("history", 5000);
     let before = h["args"]["before"].as_u64().unwrap();
     assert!(before > 5 && before <= 12, "补全文从第一个工具往后拿：{}", h["args"]);
-    // 照 Claude 插件那样回（`before` 前面的 `max` 条），直到插件不再要
+    // 照提供方那样回（`before` 前面的 `max` 条），直到插件不再要
     let mut h = Some(h);
     let mut trips = 0;
     let mut pages = BTreeSet::new();

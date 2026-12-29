@@ -5,7 +5,7 @@ fn fleet(sums: Vec<Value>) -> Fleet {
     let mut f = Fleet::default();
     let p = Peer {
         id: "a.v1".into(),
-        name: "Claude Code".into(),
+        name: "Mock V1".into(),
         caps: vec!["agent".into()],
         state: "up".into(),
     };

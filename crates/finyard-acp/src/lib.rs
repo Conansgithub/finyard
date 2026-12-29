@@ -1,4 +1,4 @@
-//! 统一的外部代理插件（`finyard.acp`）：把 `agy`、Claude Code 这类编程代理当子进程托管，向界面插件提供 `agent` 能力。
+//! 统一的外部代理插件（`finyard.acp`）：内置 `agy` 与 `freehand`，并通过官方 ACP 注册表或 `agents.json` 按需托管其他外部编程代理，向界面插件提供 `agent` 能力。
 //!
 //! - [`engine`]：会话引擎，一个线程串行做全部的事。方法、订阅见 `docs/protocol.md` 的「`agent` 能力（v1.1）」；
 //! - [`conv`]：一个会话的状态和摘要；

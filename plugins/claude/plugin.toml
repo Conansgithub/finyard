@@ -1,9 +1,0 @@
-id = "finyard.claude"
-name = "Claude Code"
-version = "0.1.0"
-protocol = 1
-provides = ["agent"]
-uses = ["host.procs"]
-description = "在 finyard 里用 Claude Code。"
-[process]
-exec = "bin/finyard-claude"
